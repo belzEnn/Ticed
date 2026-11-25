@@ -84,6 +84,75 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
 }
 
 #[test]
+fn authorization_screens_follow_backend_events() {
+    use crate::domain::{AuthorizationState, BackendEvent};
+
+    let (mut state, _) = app::boot(crate::tg::Adapter::for_tests(), ColorScheme::Light);
+    let renderer = renderer();
+    let limits = Limits::new(Size::ZERO, m::WINDOW_SIZE);
+    let mut tree = Tree::empty();
+    for (authorization, input, submit) in [
+        (
+            AuthorizationState::WaitPhoneNumber,
+            app::Message::PhoneChanged("+10000000000".into()),
+            app::Message::SubmitPhone,
+        ),
+        (
+            AuthorizationState::WaitCode,
+            app::Message::CodeChanged("00000".into()),
+            app::Message::SubmitCode,
+        ),
+        (
+            AuthorizationState::WaitPassword,
+            app::Message::PasswordChanged("synthetic password".into()),
+            app::Message::SubmitPassword,
+        ),
+    ] {
+        drop(app::update(
+            &mut state,
+            app::Message::BackendEvent(BackendEvent::AuthorizationChanged(authorization)),
+        ));
+        drop(app::update(&mut state, input));
+        let mut screen = view(&state);
+        tree.diff(&screen);
+        let node = screen.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(Layout::new(&node).child(0).children().len(), 5);
+        drop(screen);
+        assert!(app::update(&mut state, submit).units() > 0);
+    }
+    drop(app::update(
+        &mut state,
+        app::Message::BackendEvent(BackendEvent::AuthorizationChanged(
+            AuthorizationState::Ready,
+        )),
+    ));
+    assert_eq!(state.authorization_state(), Some(AuthorizationState::Ready));
+    assert!(state.phone().is_empty() && state.code().is_empty() && state.password().is_empty());
+}
+
+#[test]
+fn forwarding_can_select_a_destination_and_finish() {
+    let mut state = fixture(ColorScheme::Light);
+    drop(app::update(&mut state, app::Message::StartForward(3)));
+    drop(app::update(
+        &mut state,
+        app::Message::SelectForwardDestination(2),
+    ));
+    assert_eq!(state.forward_selection().unwrap().destination, Some(2));
+    assert!(app::update(&mut state, app::Message::ConfirmForward).units() > 0);
+    assert!(state.forward_pending());
+    drop(app::update(
+        &mut state,
+        app::Message::BackendEvent(crate::domain::BackendEvent::ForwardFinished {
+            result: Ok(()),
+            discarded_message: None,
+        }),
+    ));
+    assert!(!state.forward_pending());
+    assert!(state.forward_selection().is_none());
+}
+
+#[test]
 #[ignore = "writes screenshot artifacts to UI_BASELINE_DIR"]
 fn capture_visual_baseline() {
     let directory =
@@ -326,4 +395,305 @@ fn measure_scrolling_at_scale() {
         .find(|line| line.starts_with("VmRSS:"))
         .unwrap();
     println!("messages={message_count} layout_ms={layout_ms:.3} {rss}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "reports synthetic UI timings and Linux process memory"]
+fn measure_interactive_ui() {
+    use crate::domain::{AuthorizationState, BackendEvent};
+    use iced::{Point, advanced::Renderer as _, widget::text_editor};
+    use std::{sync::Arc, time::Duration};
+
+    let count: i64 = std::env::var("UI_PERF_MESSAGES")
+        .map_or(250, |count| count.parse().expect("valid message count"));
+    let scenario = std::env::var("UI_PERF_SCENARIO").unwrap_or_else(|_| "scroll".into());
+    let latin_only = std::env::var_os("UI_PERF_LATIN_ONLY").is_some();
+    let long_line = if latin_only {
+        "A long formatted line with English, Ellinika and CJK. "
+    } else {
+        "A long formatted line with English, Ελληνικά and 日本語. "
+    };
+    let template = fixture(ColorScheme::Light);
+    let chats: Vec<_> = (1..=50)
+        .map(|id| {
+            let mut chat = template.chats()[(id - 1) % template.chats().len()].clone();
+            chat.id = id as i64;
+            chat
+        })
+        .collect();
+    let messages = || {
+        (1..=count)
+            .map(|id| {
+                let mut entry =
+                    template.messages()[(id - 1) as usize % template.messages().len()].clone();
+                entry.id = id;
+                entry.date = 1_761_819_240 + id as i32 * 30;
+                if id % 11 == 0 {
+                    entry.text = long_line.repeat(18);
+                    entry.text_runs = Box::new([TextRun {
+                        end: entry.text.len(),
+                        style: TextStyle::BOLD,
+                    }]);
+                }
+                entry
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut older_page = if scenario == "typing-page" {
+        template
+            .messages()
+            .iter()
+            .cycle()
+            .take(50)
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut entry = entry.clone();
+                entry.id = index as i64 - 50;
+                entry.date = 1_761_819_240 - (50 - index as i32) * 30;
+                entry
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let startup = Instant::now();
+    let mut state = if scenario == "startup" {
+        let (mut state, _) = app::boot(crate::tg::Adapter::for_tests(), ColorScheme::Light);
+        drop(app::update(
+            &mut state,
+            app::Message::BackendEvent(BackendEvent::AuthorizationChanged(
+                AuthorizationState::WaitPhoneNumber,
+            )),
+        ));
+        state
+    } else {
+        app::visual_fixture(ColorScheme::Light, chats, messages())
+    };
+    let mut renderer = renderer();
+    let mut tree = Tree::empty();
+    let mut size = m::WINDOW_SIZE;
+    let mut timings = Vec::new();
+    let mut max_history_children = 0;
+    let mut relayouts = 0;
+    let mut history_events = 0;
+    let long_draft = Arc::new("A long draft containing several words.\n".repeat(100));
+    let mut switch_pages =
+        (0..55)
+            .map(|_| messages())
+            .take(if scenario == "switch" { 55 } else { 0 });
+    let cpu_ticks = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        stat.rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .map(|ticks| ticks.parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    let cpu_start = cpu_ticks();
+    let warmup = if scenario == "startup" { 0 } else { 5 };
+    let samples = if scenario == "startup" { 1 } else { 50 };
+
+    for step in 0..warmup + samples {
+        let frame_start = if scenario == "startup" {
+            startup
+        } else {
+            Instant::now()
+        };
+        let mut event_work = Duration::ZERO;
+        let mut layout_work = Duration::ZERO;
+
+        let event_start = Instant::now();
+        match scenario.as_str() {
+            "scroll" | "startup" => {}
+            "typing" | "typing-page" => {
+                if scenario == "typing-page" && step == 25 {
+                    app::visual_history_page(&mut state, std::mem::take(&mut older_page));
+                }
+                let edit = if step == 0 {
+                    text_editor::Edit::Paste(Arc::clone(&long_draft))
+                } else {
+                    text_editor::Edit::Insert('x')
+                };
+                drop(app::update(
+                    &mut state,
+                    app::Message::ComposerAction(text_editor::Action::Edit(edit)),
+                ));
+            }
+            "switch" => {
+                let chat_id = if step % 2 == 0 { 2 } else { 1 };
+                drop(app::update(&mut state, app::Message::OpenChat(chat_id)));
+                drop(app::update(
+                    &mut state,
+                    app::Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
+                        chat_id,
+                        messages: switch_pages.next().unwrap(),
+                        has_older_messages: false,
+                    }),
+                ));
+            }
+            "resize" => {
+                size = Size::new(900.0 + (step % 15) as f32 * 9.0, m::WINDOW_SIZE.height);
+            }
+            _ => panic!("unknown UI_PERF_SCENARIO: {scenario}"),
+        }
+        event_work += event_start.elapsed();
+
+        let started = Instant::now();
+        let mut element = view(&state);
+        tree.diff(&element);
+        let build_work = started.elapsed();
+
+        let viewport = Rectangle::with_size(size);
+        let limits = Limits::new(Size::ZERO, size);
+        let started = Instant::now();
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        layout_work += started.elapsed();
+        let cursor = mouse::Cursor::Available(Point::new(size.width - 100.0, 300.0));
+        let mut events = Vec::new();
+        let mut shell = Shell::new(&mut events);
+        if scenario == "scroll" {
+            if step % 11 != 10 {
+                let started = Instant::now();
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 70.0 },
+                    }),
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut shell,
+                    &viewport,
+                );
+                event_work += started.elapsed();
+            } else {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut snap_to(
+                        app::CHAT_HISTORY_SCROLL_ID.into(),
+                        RelativeOffset::END.into(),
+                    ),
+                );
+            }
+        }
+        for event in [0, 1] {
+            if shell.is_layout_invalid() {
+                let started = Instant::now();
+                node = element
+                    .as_widget_mut()
+                    .layout(&mut tree, &renderer, &limits);
+                layout_work += started.elapsed();
+                if step >= warmup {
+                    relayouts += 1;
+                }
+                shell = Shell::new(&mut events);
+            }
+            if event == 0 {
+                let started = Instant::now();
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut shell,
+                    &viewport,
+                );
+                event_work += started.elapsed();
+            }
+        }
+        let layout = Layout::new(&node);
+        if scenario != "startup" && step >= warmup {
+            max_history_children = max_history_children.max(
+                layout
+                    .child(0)
+                    .child(0)
+                    .child(2)
+                    .child(1)
+                    .child(0)
+                    .child(0)
+                    .children()
+                    .len(),
+            );
+            history_events += events
+                .iter()
+                .filter(|event| matches!(event, app::Message::HistoryScrolled(_)))
+                .count();
+        }
+        let theme = theme::iced_theme(state.color_scheme());
+        let started = Instant::now();
+        renderer.reset(viewport);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &Style {
+                text_color: theme.palette().text,
+            },
+            layout,
+            cursor,
+            &viewport,
+        );
+        let draw_work = started.elapsed();
+        let started = Instant::now();
+        std::hint::black_box(renderer.screenshot(
+            Size::new(size.width as u32, size.height as u32),
+            1.0,
+            theme.palette().background,
+        ));
+        let render_work = started.elapsed();
+        if step >= warmup {
+            timings.push([
+                frame_start.elapsed(),
+                event_work,
+                build_work,
+                layout_work,
+                draw_work,
+                render_work,
+            ]);
+        }
+    }
+    let total_cpu = cpu_ticks() - cpu_start;
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss = |field: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+    };
+    print!(
+        "scenario={scenario} messages={count} frames={samples} rows_with_spacers={max_history_children} layouts={} history_events={history_events} cpu_ticks={total_cpu} rss_kib={} peak_kib={}",
+        samples + relayouts,
+        rss("VmRSS:"),
+        rss("VmHWM:")
+    );
+    for (index, label) in ["total", "events", "build_diff", "layout", "draw", "raster"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut values = timings
+            .iter()
+            .map(|sample| sample[index])
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        print!(
+            " {label}_p50_ms={:.3} {label}_p95_ms={:.3}",
+            values[samples / 2].as_secs_f64() * 1000.0,
+            values[(samples * 95).div_ceil(100) - 1].as_secs_f64() * 1000.0
+        );
+    }
+    println!();
 }

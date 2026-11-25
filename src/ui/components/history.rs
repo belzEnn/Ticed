@@ -163,15 +163,17 @@ impl<'a> History<'a> {
         &mut self,
         source: HistorySource<'a>,
         state: &mut HistoryViewport,
+        row_trees: &mut Vec<Tree>,
         renderer: &Renderer,
         limits: &layout::Limits,
-    ) -> (f32, bool) {
+    ) -> f32 {
         const ESTIMATED_ROW_HEIGHT: f32 = 48.0;
         let padding = f32::from(m::CONVERSATION_PADDING);
         let width = (limits.max().width - 2.0 * padding).max(0.0);
         let height = limits.max().height;
         let history_end_revision = source.state.history_end_revision();
         if state.chat_id != Some(source.chat.id) {
+            row_trees.clear();
             *state = HistoryViewport {
                 chat_id: Some(source.chat.id),
                 history_end_revision,
@@ -200,14 +202,15 @@ impl<'a> History<'a> {
         }
         let mut status = source.status(HistoryEdge::Older);
         let mut newer_status = source.status(HistoryEdge::Newer);
-        let newer_status_height = newer_status
-            .as_mut()
-            .map_or(0.0, |status| measure_height(status, renderer, width));
-        let status_height = status
-            .as_mut()
-            .map_or(0.0, |status| measure_height(status, renderer, width));
+        let measure_status = |status: &mut Element<'_, HistoryEvent>| {
+            let mut tree = Tree::new(&*status);
+            measure_height(status, &mut tree, renderer, width)
+        };
+        let newer_status_height = newer_status.as_mut().map_or(0.0, measure_status);
+        let status_height = status.as_mut().map_or(0.0, measure_status);
         let private_chat = source.chat.last_read_outbox_message_id.is_some();
         let link = colors::link(source.state.color_scheme());
+        let mut measured_trees = HashMap::new();
         let mut measure = |index: usize| {
             let entry = &messages[index];
             let grouped = index
@@ -215,20 +218,31 @@ impl<'a> History<'a> {
                 .is_some_and(|previous| continues_group(&messages[previous], entry, private_chat));
             let mut row = message::view(source.chat, entry, link, grouped);
             let signature = message::layout_signature(source.chat, entry, grouped);
-            let measurement = state
-                .heights
-                .entry(entry.id)
-                .or_insert_with(|| RowMeasurement {
-                    signature,
-                    height: measure_height(&mut row, renderer, width),
-                });
-            if measurement.signature != signature {
-                *measurement = RowMeasurement {
-                    signature,
-                    height: measure_height(&mut row, renderer, width),
-                };
+            let measurement = state.heights.entry(entry.id);
+            if let std::collections::hash_map::Entry::Occupied(cached) = &measurement
+                && cached.get().signature == signature
+            {
+                return (entry.id, row, cached.get().height);
             }
-            (entry.id, row, measurement.height)
+            // The temporary height pass can prepare the same paragraph that
+            // the column will lay out and draw.
+            let prefix = 1 + usize::from(state.has_status);
+            let previous = state
+                .visible_ids
+                .iter()
+                .position(|id| *id == entry.id)
+                .and_then(|index| row_trees.get_mut(prefix + index));
+            let tree = if let Some(tree) = previous {
+                tree.diff(&row);
+                tree
+            } else {
+                measured_trees
+                    .entry(entry.id)
+                    .or_insert_with(|| Tree::new(&row))
+            };
+            let height = measure_height(&mut row, tree, renderer, width);
+            measurement.insert_entry(RowMeasurement { signature, height });
+            (entry.id, row, height)
         };
 
         // A scrolled history is anchored to a message and an intra-row offset.
@@ -290,14 +304,13 @@ impl<'a> History<'a> {
             offsets.push(offsets.last().copied().unwrap_or(row_origin) + height);
         }
         let has_status = status.is_some();
-        let visible_ids = messages[start..end].iter().map(|message| message.id);
-        let rows_changed = state.has_status != has_status
-            || state.visible_ids.iter().copied().ne(visible_ids.clone());
-        if rows_changed {
-            state.has_status = has_status;
-            state.visible_ids.clear();
-            state.visible_ids.extend(visible_ids);
-        }
+        reconcile_rows(
+            row_trees,
+            state,
+            &messages[start..end],
+            has_status,
+            measured_trees,
+        );
         // Keep both spacer nodes even when their heights are zero.
         let mut children = Vec::with_capacity(
             end - start + 2 + usize::from(has_status) + usize::from(newer_status.is_some()),
@@ -334,12 +347,11 @@ impl<'a> History<'a> {
                 first_message: 1 + usize::from(has_status),
                 messages: &messages[start..end],
             });
-        let target = if state.anchor.is_some() {
+        if state.anchor.is_some() {
             offsets[anchor_index] + inset
         } else {
             f32::INFINITY
-        };
-        (target, rows_changed)
+        }
     }
 
     fn scroll_translation(
@@ -360,12 +372,48 @@ impl<'a> History<'a> {
     }
 }
 
-fn measure_height(element: &mut Element<'_, HistoryEvent>, renderer: &Renderer, width: f32) -> f32 {
-    let mut tree = Tree::new(&*element);
+// A scrollable contains one column. Align its row state by message ID before
+// the column's positional diff so overlapping rows keep their text paragraphs.
+fn reconcile_rows(
+    rows: &mut Vec<Tree>,
+    viewport: &mut HistoryViewport,
+    messages: &[ChatMessage],
+    has_status: bool,
+    mut measured: HashMap<i64, Tree>,
+) {
+    let ids = messages.iter().map(|message| message.id);
+    if viewport.has_status == has_status && viewport.visible_ids.iter().copied().eq(ids.clone()) {
+        return;
+    }
+    let prefix = 1 + usize::from(viewport.has_status);
+    let mut previous: HashMap<_, _> = viewport
+        .visible_ids
+        .iter()
+        .copied()
+        .zip(rows.drain(..).skip(prefix))
+        .collect();
+    rows.resize_with(1 + usize::from(has_status), Tree::empty);
+    rows.extend(ids.clone().map(|id| {
+        previous
+            .remove(&id)
+            .or_else(|| measured.remove(&id))
+            .unwrap_or_else(Tree::empty)
+    }));
+    viewport.visible_ids.clear();
+    viewport.visible_ids.extend(ids);
+    viewport.has_status = has_status;
+}
+
+fn measure_height(
+    element: &mut Element<'_, HistoryEvent>,
+    tree: &mut Tree,
+    renderer: &Renderer,
+    width: f32,
+) -> f32 {
     let limits = layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY));
     element
         .as_widget_mut()
-        .layout(&mut tree, renderer, &limits)
+        .layout(tree, renderer, &limits)
         .size()
         .height
 }
@@ -484,13 +532,9 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let target = if let Some(source) = self.source {
-            let (target, rows_changed) =
-                self.layout_rows(source, tree.state.downcast_mut(), renderer, limits);
-            if rows_changed {
-                // A recycled row must not inherit another message's mouse state.
-                tree.children[0].children.clear();
-            }
-            Some(target)
+            // Scrollable stores its column as its only child.
+            let rows = &mut tree.children[0].children[0].children;
+            Some(self.layout_rows(source, tree.state.downcast_mut(), rows, renderer, limits))
         } else {
             None
         };
@@ -672,6 +716,46 @@ mod tests {
         Fill, Point,
         widget::{mouse_area, space},
     };
+
+    #[test]
+    fn scrolling_reuses_only_matching_row_state() {
+        let mut viewport = HistoryViewport {
+            visible_ids: vec![2, 3],
+            ..HistoryViewport::default()
+        };
+        let mut retained = Tree::empty();
+        retained.state = tree::State::new(3_i64);
+        let mut rows = vec![Tree::empty(), Tree::empty(), retained, Tree::empty()];
+
+        let row = |id| ChatMessage {
+            id,
+            date: 0,
+            sender_name: String::new(),
+            text: String::new(),
+            text_runs: Box::default(),
+            is_outgoing: false,
+            can_reference: true,
+            is_text: true,
+            is_edited: false,
+            spoilers_revealed: false,
+            reply: None,
+            forwarded_from: None,
+        };
+        let mut prepared = Tree::empty();
+        prepared.state = tree::State::new(4_i64);
+        reconcile_rows(
+            &mut rows,
+            &mut viewport,
+            &[row(3), row(4), row(5)],
+            true,
+            HashMap::from([(4, prepared)]),
+        );
+
+        assert_eq!(viewport.visible_ids, [3, 4, 5]);
+        assert_eq!(*rows[2].state.downcast_ref::<i64>(), 3);
+        assert_eq!(*rows[3].state.downcast_ref::<i64>(), 4);
+        assert!(matches!(rows[4].state, tree::State::None));
+    }
 
     #[test]
     fn large_history_keeps_its_anchor_on_prepend_and_jumps_to_end_on_send() {

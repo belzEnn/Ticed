@@ -280,3 +280,121 @@ than 32 MiB of growth in a process that allocated a 32 MiB buffer.
 
 Authenticated test-DC RSS after login, after opening a chat, and after one
 hour of operation remains pending.
+
+## Phase 7.5 — Performance Optimization I
+
+Targets are idle CPU near zero, 60 Hz presentation with frame intervals at
+or below 16.7 ms, input and chat switching below 100 ms, and RSS substantially
+below Telegram Desktop on the same account. History and dialog caches must
+remain bounded during long sessions.
+
+### Environment and workloads
+
+- Arch Linux x86-64, Linux 7.2.15-arch1-1, AMD Ryzen 5 6600H with Radeon
+  Graphics, 6 cores / 12 threads, approximately 14.8 GiB of RAM.
+- Rust stable 1.98.0, iced 0.14.0, iced_tiny_skia 0.14.1, tiny-skia
+  0.11.4, cosmic-text 0.15.0, and TDLib 1.8.61. Both variants used
+  Cargo's release profile with the pinned dependencies.
+- Headless software rasterization, 1024 × 768 logical pixels at 1× scale.
+  The resize test varies width from 900 to 1026 pixels. Fontconfig matched
+  Noto Sans for sans-serif and reported no Japanese-capable font.
+- Baseline `920345c` and the optimized build use the same probe, invoked as
+  `UI_PERF_SCENARIO=scroll UI_PERF_MESSAGES=250 cargo +stable test --release --locked measure_interactive_ui -- --ignored --nocapture`.
+  See the [measurement guide](performance-guide.md) for the other commands,
+  the Latin-only control, and how to prepare the baseline.
+- 50 dialogs in each simulated workspace fixture. Each interactive
+  result contains 50 timed iterations after five warmup iterations.
+  The scroll scenario moves upward by 70 pixels and periodically returns
+  to the end. It intentionally builds the root each iteration and counts
+  further layouts requested by widget events. The 1,000- and
+  10,000-message fixtures bypass production history eviction. No accounts,
+  server requests, or compositor presentation are involved.
+- The stress fixture mixes ordinary rows, replies and rich text, including
+  a long Latin/Greek/Japanese line repeated in every eleventh message.
+  The Latin-only control replaces those scripts with Latin text of
+  comparable length. Typing starts after a draft with 100 lines has been
+  pasted. The older-page variant injects a synthetic page midway through
+  the same typing sequence. Switching uses fresh 50-message pages delivered
+  through simulated backend events.
+- Startup times one login-screen layout and screenshot from application
+  boot in a test process. CPU time is process user plus system ticks
+  with `CLK_TCK=100`, including warmup. Linux RSS and peak RSS are
+  `VmRSS` and `VmHWM` sampled at the end of each run.
+
+### Synthetic timings
+
+Total includes event handling, root view and diff, workspace construction
+within layout, draw preparation, and full-frame screenshot rasterization
+with readback. Times are p50 / p95 in milliseconds. Startup is a single
+sample. Each row shows one run of each binary.
+
+| Scenario | Total before | Total after | Layout before | Layout after |
+| --- | ---: | ---: | ---: | ---: |
+| Startup, login screen | 8.055 / 8.055 | 6.987 / 6.987 | 0.343 / 0.343 | 0.340 / 0.340 |
+| Scroll, 100 messages | 224.047 / 449.939 | 10.413 / 246.812 | 215.622 / 439.642 | 0.524 / 237.160 |
+| Scroll, 250 messages | 231.285 / 467.163 | 10.146 / 241.733 | 223.716 / 458.019 | 0.519 / 230.807 |
+| Scroll, 1,000 messages | 232.384 / 252.263 | 8.907 / 10.550 | 224.685 / 244.062 | 0.565 / 1.036 |
+| Scroll, 10,000 messages | 232.275 / 451.740 | 10.823 / 250.925 | 224.093 / 443.037 | 0.895 / 240.223 |
+| Typing, 250 messages | 8.703 / 9.043 | 8.978 / 9.258 | 0.254 / 0.347 | 0.266 / 0.322 |
+| Typing + older page, 250 messages | 8.824 / 9.613 | 8.787 / 9.463 | 0.241 / 0.295 | 0.245 / 0.308 |
+| Resize, 250 messages | 236.512 / 246.828 | 9.830 / 10.625 | 226.906 / 237.434 | 0.389 / 0.570 |
+| Switch chats, 50 messages | 457.993 / 551.927 | 246.808 / 254.351 | 448.370 / 542.554 | 237.249 / 243.690 |
+| Latin-only scroll, 250 messages | 9.726 / 11.151 | 8.454 / 10.020 | 1.443 / 2.125 | 0.403 / 1.053 |
+| Latin-only switch, 50 messages | 11.687 / 12.637 | 9.465 / 10.433 | 2.182 / 2.786 | 1.221 / 1.532 |
+
+### Synthetic process CPU and memory
+
+CPU is cumulative process seconds for the run, with 10 ms resolution.
+RSS and peak RSS are in KiB.
+
+| Scenario | CPU before → after (s) | RSS / peak before | RSS / peak after |
+| --- | ---: | ---: | ---: |
+| Startup, login screen | 0.00 → 0.00 | 9,104 / 15,740 | 8,992 / 15,356 |
+| Scroll, 100 messages | 13.02 → 3.18 | 226,196 / 232,524 | 225,884 / 232,120 |
+| Scroll, 250 messages | 14.48 → 2.23 | 233,380 / 233,380 | 226,120 / 232,288 |
+| Scroll, 1,000 messages | 12.08 → 0.83 | 233,780 / 233,780 | 233,132 / 233,132 |
+| Scroll, 10,000 messages | 13.67 → 3.26 | 236,504 / 236,504 | 229,372 / 236,076 |
+| Typing, 250 messages | 1.04 → 0.84 | 227,020 / 233,368 | 226,916 / 232,988 |
+| Typing + older page, 250 messages | 1.02 → 0.81 | 226,472 / 232,668 | 226,732 / 233,224 |
+| Resize, 250 messages | 13.26 → 0.88 | 226,256 / 232,864 | 226,256 / 232,744 |
+| Switch chats, 50 messages | 25.72 → 13.50 | 226,056 / 232,336 | 225,328 / 231,904 |
+| Latin-only scroll, 250 messages | 0.56 → 0.50 | 19,812 / 19,812 | 19,664 / 19,664 |
+| Latin-only switch, 50 messages | 0.68 → 0.54 | 12,340 / 18,896 | 19,292 / 19,292 |
+
+At 250 stress messages the median scroll iteration took about 23 times less
+wall time. CPU work fell by approximately 85%. RSS varied with font loading
+and screenshot buffers. The upper bounds on widget and message counts stayed
+the same. In all scroll runs the busiest sampled frame contained at most 12
+message rows plus two spacers, even when 10,000 messages were loaded. Each
+scroll run performed 100 layouts and emitted 45 history viewport messages.
+The optimized build did less text work per pass.
+
+For the 250-message scroll, median event dispatch was 0.068 → 0.022 ms,
+root view plus diff was 0.002 → 0.002 ms, draw preparation was
+0.035 → 0.022 ms, and screenshot rasterization was 8.282 → 9.569 ms.
+The rasterization timings varied across runs. The Latin-only control uses
+substantially less memory in both builds. The stress tail still exceeds
+100 ms on some frames entering long formatted messages. Typing and
+startup show no consistent improvement.
+
+A second paired run of the 250-message stress scroll gave 230.172 →
+9.947 ms total p50, 448.236 → 226.452 ms total p95, and 14.16 → 2.14 seconds
+of process CPU. Its RSS was 233,980 → 225,684 KiB and peak RSS
+233,980 → 231,424 KiB.
+
+### Native measurements still open
+
+| Metric | Before | After | Constraint |
+| --- | --- | --- | --- |
+| Cold process start, first presented frame and first usable input | Not measured | Not measured | No usable X11 or Wayland session in the sandbox. |
+| Idle CPU, redraw frequency and background CPU | Not measured | Not measured | Requires an open native window and settled TDLib session. |
+| Frame intervals, 60 Hz pacing and key-to-present input latency | Not measured | Not measured | The probe rasterizes offscreen and does not present frames. |
+| Login and backend latency, RSS after login and after opening a chat | Not measured | Not measured | No authenticated Test-DC run. |
+| After one hour, RSS and growth relative to Telegram Desktop | Not measured | Not measured | Requires matching native sessions and account workloads. |
+| Current wgpu comparison | Not measured | Not measured | No usable display or exposed GPU device. |
+
+The next native pass should measure those scenarios, compare text fallback
+with matching fonts installed, and profile the remaining first-layout cost.
+The prior renderer decision remains in
+[0002-renderer.md](decisions/0002-renderer.md). See the
+[investigation](performance-investigation.md) for causal checks and limits.

@@ -132,6 +132,20 @@ measurements.
 - **7.4 Bounded caches.** ✅ Size limits and eviction for chats, users and
   messages; a script that checks RSS growth over a long session.
 
+### Phase 7.5 — Performance Optimization I
+
+- ✅ Measure synthetic startup, scroll, typing, resize, and switching with
+  separate layout and raster timings.
+- ✅ Preserve visible message widget state by ID and reuse the prepared
+  paragraph between height measurement and drawing.
+- ✅ Verify scrolling anchors, bounded history widgets, and visual baselines.
+  See [measurements](docs/perf.md#phase-75--performance-optimization-i)
+  and the [investigation](docs/performance-investigation.md).
+- ☐ Measure native frame pacing, idle CPU, authenticated TDLib latency and
+  login, chat and one-hour RSS. Native wgpu comparison also remains open.
+- ☐ Investigate remaining latency when first shaping long formatted messages
+  that require font fallback.
+
 ## 8. Media inside the budget
 
 - **8.1 Avatars.** ☐ Small avatars with a bounded LRU cache.
