@@ -246,9 +246,26 @@ impl<'a> History<'a> {
                         message_id: entry.id,
                     })
                 });
-            let mut row =
-                message::view(source.chat, entry, link, grouped, preview, document_status);
-            let signature = message::layout_signature(source.chat, entry, grouped, document_status);
+            let voice_status = source.state.voice_status(MessageAddress {
+                chat_id: source.chat.id,
+                message_id: entry.id,
+            });
+            let mut row = message::view(
+                source.chat,
+                entry,
+                link,
+                grouped,
+                preview,
+                document_status,
+                voice_status,
+            );
+            let signature = message::layout_signature(
+                source.chat,
+                entry,
+                grouped,
+                document_status,
+                voice_status,
+            );
             let measurement = state.heights.entry(entry.id);
             if let std::collections::hash_map::Entry::Occupied(cached) = &measurement
                 && cached.get().signature == signature
@@ -1271,7 +1288,7 @@ mod tests {
         let mut column: Element<'_, HistoryEvent> = Column::from_vec(
             messages
                 .iter()
-                .map(|entry| message::view(&chat, entry, Color::BLACK, false, None, None))
+                .map(|entry| message::view(&chat, entry, Color::BLACK, false, None, None, None))
                 .collect(),
         )
         .width(Fill)

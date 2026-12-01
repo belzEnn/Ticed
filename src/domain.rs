@@ -411,6 +411,7 @@ pub enum MediaKind {
     Photo,
     Gif,
     Video { duration_seconds: u32 },
+    Voice { duration_seconds: u32 },
     Sticker,
     Document,
 }
@@ -421,6 +422,7 @@ impl MediaKind {
             Self::Photo => "Photo",
             Self::Gif => "GIF",
             Self::Video { .. } => "Video",
+            Self::Voice { .. } => "Voice message",
             Self::Sticker => "Sticker",
             Self::Document => "Document",
         }
@@ -436,11 +438,12 @@ pub struct VideoPreviewSource {
     pub height: u32,
 }
 
-/// A photo or video selected for opening from the conversation.
+/// An attachment selected for viewing or playback from the conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaViewSource {
     Photo { file_id: Option<i32> },
     Video { file_id: i32 },
+    Voice { file_id: i32 },
 }
 
 impl MediaViewSource {
@@ -448,6 +451,7 @@ impl MediaViewSource {
         match self {
             Self::Photo { .. } => "Photo",
             Self::Video { .. } => "Video",
+            Self::Voice { .. } => "Voice message",
         }
     }
 }

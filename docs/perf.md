@@ -1,5 +1,26 @@
 # Performance measurements
 
+## Voice messages
+
+The app starts one mpv process on demand and plays from TDLib's local file.
+It retains only the active playback state and does not keep audio buffers
+in the app process. On Linux, the player window uses a software video
+output even though only the audio track is played.
+
+Three runs on the Linux desktop used mpv 0.42.0 and a two-second synthetic
+Ogg/Opus recording. Timing runs used mpv's null audio output. Latency is the
+time from launching mpv to its audio-start marker. RSS is the player's
+process RSS at that marker.
+
+| Player output | Median latency | Median RSS |
+| --- | ---: | ---: |
+| Automatic video output | 1,002 ms | 345,300 KiB |
+| Software video output (Wayland) | 170 ms | 81,732 KiB |
+| Software video output (X11) | 143 ms | 84,616 KiB |
+
+End-to-end download-to-audio latency and app RSS after login, after opening
+a chat, and after one hour still require an authenticated Test DC session.
+
 ## Network recovery (Phase 5.1)
 
 TDLib drives reconnection through connection-state updates. The app uses no
