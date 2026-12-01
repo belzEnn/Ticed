@@ -519,15 +519,22 @@ async fn run_supervisor(
     let mut pending_forward = None;
     let mut background_requests = JoinSet::new();
     let mut history_page_job: Option<(u64, tokio::task::AbortHandle)> = None;
+    let mut open_history_job: Option<tokio::task::AbortHandle> = None;
     let mut chat_page_job: Option<tokio::task::AbortHandle> = None;
     loop {
         tokio::select! {
             Some(result) = background_requests.join_next(), if !background_requests.is_empty() => {
                 if let Ok(mut event) = result {
-                    if let BackendEvent::HistoryPageLoaded { messages, .. } = &mut event
-                        && let Some(chat_id) = open_chat_id
-                    {
-                        use_local_message_ids(chat_id, messages, &pending_message_ids);
+                    match &mut event {
+                        BackendEvent::ChatHistoryLoaded { chat_id, messages, .. } => {
+                            use_local_message_ids(*chat_id, messages, &pending_message_ids);
+                        }
+                        BackendEvent::HistoryPageLoaded { messages, .. } => {
+                            if let Some(chat_id) = open_chat_id {
+                                use_local_message_ids(chat_id, messages, &pending_message_ids);
+                            }
+                        }
+                        _ => {}
                     }
                     if events.send(event).await.is_err() {
                         break;
@@ -556,6 +563,9 @@ async fn run_supervisor(
                     }
                 }
                 Some(BackendCommand::LogOut) => {
+                    if let Some(job) = open_history_job.take() {
+                        job.abort();
+                    }
                     if let Some((_, job)) = history_page_job.take() {
                         job.abort();
                     }
@@ -616,6 +626,9 @@ async fn run_supervisor(
                     if let Some((_, job)) = history_page_job.take() {
                         job.abort();
                     }
+                    if let Some(job) = open_history_job.take() {
+                        job.abort();
+                    }
                     if open_chat_id != Some(chat_id) {
                         if let Some(previous) = open_chat_id.take() {
                             open_chat_type = None;
@@ -647,28 +660,9 @@ async fn run_supervisor(
                     if events.send(BackendEvent::ChatTextPermission { chat_id, allowed }).await.is_err() {
                         break;
                     }
-                    let result = tokio::time::timeout(
-                        HISTORY_TIMEOUT, load_initial_history(chat_id, client_id),
-                    ).await;
-                    tracing::debug!(
-                        target: "tg_desktop_rs::perf", event = "backend_open_finish",
-                        elapsed_us = started.elapsed().as_micros() as u64,
-                        ok = matches!(&result, Ok(Ok(_))),
-                    );
-                    let event = match result {
-                        Ok(Ok((mut messages, has_older_messages))) => {
-                            use_local_message_ids(chat_id, &mut messages, &pending_message_ids);
-                            BackendEvent::ChatHistoryLoaded { chat_id, messages, has_older_messages }
-                        }
-                        Ok(Err(error)) => BackendEvent::ChatHistoryError {
-                            chat_id,
-                            message: format!("Could not load chat history (error {}).", error.code),
-                        },
-                        Err(_) => BackendEvent::ChatHistoryError {
-                            chat_id, message: "Loading chat history timed out.".into(),
-                        },
-                    };
-                    let _ = events.send(event).await;
+                    open_history_job = Some(background_requests.spawn(
+                        load_open_history(chat_id, client_id, started),
+                    ));
                 }
                 Some(BackendCommand::LoadMediaPreview { chat_id, request_id, source }) => {
                     if !client_closed && (chat_id.is_none() || open_chat_id == chat_id) {
@@ -837,6 +831,9 @@ async fn run_supervisor(
                     }
                     if let Some(state) = mapping::authorization_state(&update) {
                         if state == AuthorizationState::Closed {
+                            if let Some(job) = open_history_job.take() {
+                                job.abort();
+                            }
                             if let Some((_, job)) = history_page_job.take() {
                                 job.abort();
                             }
@@ -1008,6 +1005,9 @@ async fn run_supervisor(
                         Ok(td_state) => {
                             let state = mapping::authorization_state_from_tdlib(&td_state);
                             if state == AuthorizationState::Closed {
+                                if let Some(job) = open_history_job.take() {
+                                    job.abort();
+                                }
                                 if let Some((_, job)) = history_page_job.take() {
                                     job.abort();
                                 }
@@ -1017,6 +1017,7 @@ async fn run_supervisor(
                                 client_closed = true;
                                 account_user_id = None;
                                 open_chat_id = None;
+                                open_chat_type = None;
                                 pending_message_ids.clear();
                                 pending_forward = None;
                             }
@@ -1416,6 +1417,31 @@ async fn read_chat_page(
         has_more,
         chats,
     })
+}
+
+async fn load_open_history(chat_id: i64, client_id: i32, started: Instant) -> BackendEvent {
+    let result =
+        tokio::time::timeout(HISTORY_TIMEOUT, load_initial_history(chat_id, client_id)).await;
+    tracing::debug!(
+        target: "tg_desktop_rs::perf", event = "backend_open_finish",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        ok = matches!(&result, Ok(Ok(_))),
+    );
+    match result {
+        Ok(Ok((messages, has_older_messages))) => BackendEvent::ChatHistoryLoaded {
+            chat_id,
+            messages,
+            has_older_messages,
+        },
+        Ok(Err(error)) => BackendEvent::ChatHistoryError {
+            chat_id,
+            message: format!("Could not load chat history (error {}).", error.code),
+        },
+        Err(_) => BackendEvent::ChatHistoryError {
+            chat_id,
+            message: "Loading chat history timed out.".into(),
+        },
+    }
 }
 
 fn use_local_message_ids(

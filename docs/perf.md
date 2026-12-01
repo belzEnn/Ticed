@@ -1,5 +1,13 @@
 # Performance measurements
 
+## Network recovery (Phase 5.1)
+
+TDLib drives reconnection through connection-state updates. The app uses no
+network polling, keeps the loaded history and draft, and retries interrupted
+dialog and history reads once when TDLib is online. Sends are never replayed by
+this recovery. Simulated coverage includes a timeout reported after reconnection.
+Authenticated Test DC RSS and reconnect latency still need a live measurement.
+
 ## Synthetic software-renderer UI
 
 Three release runs of the iced/tiny-skia synthetic chat screen. The screen has

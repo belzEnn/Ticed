@@ -64,6 +64,7 @@ pub(crate) struct State {
     has_newer_messages: bool,
     history_request: Option<(u64, HistoryEdge)>,
     history_failed: Option<HistoryEdge>,
+    retry_history_on_failure: bool,
     history_viewport: Option<HistoryViewport>,
     history_end_revision: u64,
     pending_sends: HashMap<i64, Option<i64>>,
@@ -122,6 +123,7 @@ struct ChatPages {
     pending: Option<(ChatPageQuery, ChatPageKind)>,
     viewport: Option<ChatListViewport>,
     retry: Option<ChatPageKind>,
+    retry_on_failure: bool,
     refresh_required: bool,
     error: Option<String>,
 }
@@ -394,6 +396,7 @@ pub(crate) fn boot(
         has_newer_messages: false,
         history_request: None,
         history_failed: None,
+        retry_history_on_failure: false,
         history_viewport: None,
         history_end_revision: 0,
         pending_sends: HashMap::new(),
@@ -478,6 +481,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::AuthorizationChanged(authorization_state)) => {
             if authorization_state == AuthorizationState::Closed {
                 state.authorization_state = None;
+                state.connection_state = None;
                 state.authorization_error = None;
                 state.logout_pending = false;
                 state.chats.clear();
@@ -502,6 +506,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.has_newer_messages = false;
                 state.history_request = None;
                 state.history_failed = None;
+                state.retry_history_on_failure = false;
                 state.history_viewport = None;
                 state.composer = text_editor::Content::new();
                 state.send_error = None;
@@ -541,7 +546,28 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::BackendEvent(BackendEvent::ConnectionChanged(connection)) => {
+            let reconnecting = state.connection_state.is_some_and(|previous| {
+                previous != ConnectionState::Online && connection == ConnectionState::Online
+            });
             state.connection_state = Some(connection);
+            if connection != ConnectionState::Online {
+                state.chat_pages.retry_on_failure = false;
+                state.retry_history_on_failure = false;
+            }
+            if reconnecting
+                && state.authorization_state == Some(AuthorizationState::Ready)
+                && !state.logout_pending
+            {
+                state.chat_pages.retry_on_failure = state.chat_pages.pending.is_some();
+                state.retry_history_on_failure =
+                    state.history_loading || state.history_request.is_some();
+                let dialog_task = if state.chat_pages.error.is_some() {
+                    retry_chat_page(state)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([dialog_task, retry_open_history(state)]);
+            }
         }
         Message::BackendEvent(BackendEvent::AuthorizationError(error)) => {
             state.authorization_error = Some(error);
@@ -585,6 +611,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 .filter(|(query, _)| query.request_id == request_id)
             {
                 state.chat_pages.pending = None;
+                state.chat_pages.retry_on_failure = false;
                 state.chat_pages.error = None;
                 state.chat_pages.retry = None;
                 let viewport = state.chat_pages.viewport;
@@ -669,7 +696,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             request_id,
             message,
         }) => {
-            fail_chat_page(state, request_id, message);
+            return fail_chat_page(state, request_id, message);
         }
         Message::BackendEvent(BackendEvent::ChatListInvalidated) => {
             state.chat_pages.refresh_required = true;
@@ -731,6 +758,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.message_menu = None;
                 merge_history_page(&mut state.messages, messages);
                 state.history_loading = false;
+                state.retry_history_on_failure = false;
                 state.history_error = None;
                 state.has_older_messages = has_older_messages;
                 state.has_newer_messages = false;
@@ -749,6 +777,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }) => {
             if let Some((_, edge)) = state.history_request.filter(|(id, _)| *id == request_id) {
                 state.history_request = None;
+                state.retry_history_on_failure = false;
                 state.history_error = None;
                 // If the user moved across the window while the request was in
                 // flight, leave that viewport intact and reload the page later.
@@ -777,12 +806,15 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             request_id,
             message,
         }) => {
-            fail_history_page(state, request_id, message);
+            return fail_history_page(state, request_id, message);
         }
         Message::BackendEvent(BackendEvent::ChatHistoryError { chat_id, message }) => {
             if state.open_chat_id == Some(chat_id) {
                 state.history_loading = false;
                 state.history_error = Some(message);
+                if std::mem::take(&mut state.retry_history_on_failure) {
+                    return retry_open_history(state);
+                }
             }
         }
         Message::BackendEvent(BackendEvent::NewMessage { chat_id, message }) => {
@@ -1034,15 +1066,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::RetryChatPage => {
-            return match state.chat_pages.retry {
-                Some(ChatPageKind::Previous) => request_previous_chat_page(state),
-                Some(ChatPageKind::Refresh) => refresh_chat_pages(state),
-                _ => request_next_chat_page(state),
-            };
+            return retry_chat_page(state);
         }
         Message::ChatPageQueued { request_id, result } => {
             if let Err(error) = result {
-                fail_chat_page(state, request_id, error.to_string());
+                return fail_chat_page(state, request_id, error.to_string());
             }
         }
         Message::OpenChat(chat_id) => {
@@ -1053,6 +1081,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
                 state.open_chat_summary = state.chat(chat_id).cloned();
                 state.open_chat_id = Some(chat_id);
+                state.retry_history_on_failure = false;
                 state.open_chat_can_send_text = false;
                 state.history_read = HistoryRead::default();
                 state.edit = None;
@@ -1077,16 +1106,15 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.send_error = None;
                 state.history_loading = true;
                 state.history_error = None;
-                let backend = state.backend.clone();
-                return Task::perform(
-                    async move { backend.open_chat(chat_id).await },
-                    Message::ChatOpenCommandSent,
-                );
+                return queue_open_history(state, chat_id);
             }
         }
         Message::ChatOpenCommandSent(Err(error)) => {
             state.history_loading = false;
             state.history_error = Some(error.to_string());
+            if std::mem::take(&mut state.retry_history_on_failure) {
+                return retry_open_history(state);
+            }
         }
         Message::ChatOpenCommandSent(Ok(())) => {}
         Message::WindowFocusChanged(focused) => {
@@ -1243,7 +1271,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::HistoryPageQueued { request_id, result } => {
             if let Err(error) = result {
-                fail_history_page(state, request_id, error.to_string());
+                return fail_history_page(state, request_id, error.to_string());
             }
         }
         Message::ComposerAction(action) => {
@@ -1583,11 +1611,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     );
                 }
                 if reload_history && state.history_loading {
-                    let backend = state.backend.clone();
-                    return Task::perform(
-                        async move { backend.open_chat(chat_id).await },
-                        Message::ChatOpenCommandSent,
-                    );
+                    return queue_open_history(state, chat_id);
                 }
             }
         }
@@ -1792,7 +1816,15 @@ fn request_chat_page(
     )
 }
 
-fn fail_chat_page(state: &mut State, request_id: u64, message: String) {
+fn retry_chat_page(state: &mut State) -> Task<Message> {
+    match state.chat_pages.retry {
+        Some(ChatPageKind::Previous) => request_previous_chat_page(state),
+        Some(ChatPageKind::Refresh) => refresh_chat_pages(state),
+        _ => request_next_chat_page(state),
+    }
+}
+
+fn fail_chat_page(state: &mut State, request_id: u64, message: String) -> Task<Message> {
     if let Some((_, kind)) = state
         .chat_pages
         .pending
@@ -1801,7 +1833,48 @@ fn fail_chat_page(state: &mut State, request_id: u64, message: String) {
         state.chat_pages.pending = None;
         state.chat_pages.retry = Some(kind);
         state.chat_pages.error = Some(message);
+        if std::mem::take(&mut state.chat_pages.retry_on_failure) {
+            return retry_chat_page(state);
+        }
     }
+    Task::none()
+}
+
+fn queue_open_history(state: &State, chat_id: i64) -> Task<Message> {
+    let backend = state.backend.clone();
+    Task::perform(
+        async move { backend.open_chat(chat_id).await },
+        Message::ChatOpenCommandSent,
+    )
+}
+
+fn retry_open_history(state: &mut State) -> Task<Message> {
+    if state.history_error.is_none()
+        || state.history_loading
+        || state.history_request.is_some()
+        || state.logout_pending
+    {
+        return Task::none();
+    }
+    if let Some(edge) = state.history_failed {
+        let Some(mut viewport) = state
+            .history_viewport
+            .filter(|viewport| viewport.near(edge))
+        else {
+            return Task::none();
+        };
+        viewport.direction = Some(match edge {
+            HistoryEdge::Older => HistoryScrollDirection::Up,
+            HistoryEdge::Newer => HistoryScrollDirection::Down,
+        });
+        return request_history_page(state, viewport, edge);
+    }
+    if let Some(chat_id) = state.open_chat_id {
+        state.history_loading = true;
+        state.history_error = None;
+        return queue_open_history(state, chat_id);
+    }
+    Task::none()
 }
 
 fn request_history_page(
@@ -1848,12 +1921,16 @@ fn request_history_page(
     )
 }
 
-fn fail_history_page(state: &mut State, request_id: u64, message: String) {
+fn fail_history_page(state: &mut State, request_id: u64, message: String) -> Task<Message> {
     if let Some((_, edge)) = state.history_request.filter(|(id, _)| *id == request_id) {
         state.history_request = None;
         state.history_failed = Some(edge);
         state.history_error = Some(message);
+        if std::mem::take(&mut state.retry_history_on_failure) {
+            return retry_open_history(state);
+        }
     }
+    Task::none()
 }
 
 fn request_read_receipt(state: &mut State) -> Task<Message> {
@@ -2735,6 +2812,41 @@ pub(crate) fn visual_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_retries_read_requests_once_and_preserves_the_draft() {
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(10)], vec![]);
+        state.composer = text_editor::Content::with_text("Unsent draft");
+        let connection = |value| Message::BackendEvent(BackendEvent::ConnectionChanged(value));
+        drop(update(&mut state, connection(ConnectionState::Offline)));
+        drop(request_next_chat_page(&mut state));
+        let original_page = state.chat_pages.pending.unwrap().0.request_id;
+        state.history_error = Some("History timed out".into());
+
+        assert_eq!(
+            update(&mut state, connection(ConnectionState::Online)).units(),
+            1
+        );
+        assert!(state.history_loading);
+        assert_eq!(state.composer().text(), "Unsent draft");
+        assert!(state.pending_sends.is_empty());
+
+        let page_failure = |request_id| {
+            Message::BackendEvent(BackendEvent::ChatPageFailed {
+                request_id,
+                message: "Dialogs timed out".into(),
+            })
+        };
+        assert_eq!(update(&mut state, page_failure(original_page)).units(), 1);
+        let retried_page = state.chat_pages.pending.unwrap().0.request_id;
+        assert_ne!(original_page, retried_page);
+        assert_eq!(update(&mut state, page_failure(retried_page)).units(), 0);
+        assert_eq!(
+            update(&mut state, connection(ConnectionState::Online)).units(),
+            0
+        );
+        assert!(state.chat_pages.pending.is_none());
+    }
 
     #[test]
     fn text_permission_only_changes_the_open_chat_and_blocks_sending() {

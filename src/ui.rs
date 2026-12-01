@@ -7,18 +7,13 @@ mod visual;
 #[cfg(feature = "native-perf")]
 pub(crate) use visual::run_perf_fixture;
 
-use crate::{
-    app,
-    config::ColorScheme,
-    domain::{AuthorizationState, ConnectionState},
-    tg::Adapter,
-};
+use crate::{app, config::ColorScheme, domain::AuthorizationState, tg::Adapter};
 use components::{composer, history, overlay, sidebar};
 use iced::{
     Element, Fill,
     widget::{
-        button, column, container, mouse_area, opaque, responsive, row, rule, scrollable, space,
-        stack, text, text_input,
+        button, column, mouse_area, opaque, responsive, row, rule, scrollable, space, stack, text,
+        text_input,
     },
     window,
 };
@@ -70,25 +65,6 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
         .height(Fill)
         .into()
     });
-    let banner = match state.connection_state() {
-        Some(ConnectionState::Offline) => Some("Waiting for network…"),
-        Some(ConnectionState::Connecting) => Some("Connecting to Telegram…"),
-        Some(ConnectionState::Updating) => Some("Updating messages…"),
-        Some(ConnectionState::Online) | None => None,
-    };
-    let main: Element<'_, _> = if let Some(banner) = banner {
-        column![
-            container(text(banner))
-                .center_x(Fill)
-                .padding(m::GAP_INLINE as f32),
-            main
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
-    } else {
-        main.into()
-    };
     let mut layers = stack![main].width(Fill).height(Fill);
     if let Some(viewer) = state.media_viewer() {
         layers = layers.push(overlay::media_viewer(

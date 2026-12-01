@@ -5,7 +5,7 @@ use super::{chat_avatar, delivery_mark, time_label};
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use crate::{
     app,
-    domain::{AVATAR_VISIBLE_LIMIT, ChatSummary},
+    domain::{AVATAR_VISIBLE_LIMIT, ChatSummary, ConnectionState},
 };
 use iced::{
     Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme, Vector,
@@ -48,18 +48,33 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
                 near_end: offset_y > 0.0 && remaining_y <= viewport_height,
             })
         });
-    container(Element::new(AvatarViewport {
+    let viewport = Element::new(AvatarViewport {
         list: list.into(),
         chats: state.chats(),
         open_avatar: state
             .open_chat_id()
             .and_then(|id| state.chat(id))
             .and_then(|chat| chat.avatar_file_id),
-    }))
-    .style(appearance::surface)
-    .width(width)
-    .height(Length::Fill)
-    .into()
+    });
+    let notice = match state.connection_state() {
+        Some(ConnectionState::Offline) => Some("Waiting for network…"),
+        Some(ConnectionState::Connecting) => Some("Connecting to Telegram…"),
+        Some(ConnectionState::Updating) => Some("Updating messages…"),
+        Some(ConnectionState::Online) | None => None,
+    };
+    let mut content = column![viewport].height(Fill);
+    if let Some(notice) = notice {
+        content = content.push(
+            container(text(notice))
+                .center_x(Fill)
+                .padding(m::SIDEBAR_INSET),
+        );
+    }
+    container(content)
+        .style(appearance::surface)
+        .width(width)
+        .height(Fill)
+        .into()
 }
 
 // Scrollable suppresses on_scroll when all rows fit. Inspect its layout on

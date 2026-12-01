@@ -91,7 +91,7 @@ measurements.
 
 ## 5. Stabilization and MVP gate
 
-- **5.1 Network loss and recovery.** ☐ Reconnect handling, banner, no panics
+- **5.1 Network loss and recovery.** ✅ Reconnect handling, banner, no panics
   while offline.
 - **5.2 Clean shutdown.** ☐ Backend closed properly on window close.
 - **5.3 MVP release.** ☐ README with build steps from a clean system,
