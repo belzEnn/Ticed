@@ -474,3 +474,11 @@ tab drops the previous chat and avatar list caches, retains the open chat,
 and reuses the existing 150-row list window. Only the active list is paged.
 Authenticated Test DC folder-switch latency and RSS after login, opening a
 chat, and one hour remain unmeasured.
+
+## Message links (Phase 9.4)
+
+Text without links allocates no link targets. The renderer reuses the
+message's styled runs and stores one target per clickable range, including
+on edited captions. The app runs at most one browser launcher and keeps one
+current Telegram link lookup. Authenticated Test DC link latency and RSS
+after login, opening a chat, and one hour remain unmeasured.

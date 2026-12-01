@@ -25,10 +25,10 @@ use tracing::{error, info, warn};
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage, ChatPageAnchor,
-    ChatPageQuery, DeleteScope, Document, DownloadProgress, HistoryEdge, HistoryLocation,
-    HistoryWindow, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat,
-    MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
-    SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
+    ChatPageQuery, ConversationTarget, DeleteScope, Document, DownloadProgress, HistoryEdge,
+    HistoryLocation, HistoryWindow, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES,
+    MediaFormat, MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
+    MessageAddress, SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
     VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
     VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
 };
@@ -89,6 +89,11 @@ enum BackendCommand {
     SubmitCode(String),
     SubmitPassword(String),
     OpenChat(i64, Option<HistoryLocation>),
+    ResolveLink {
+        request_id: u64,
+        url: Box<str>,
+        cancel: watch::Receiver<()>,
+    },
     Search {
         request: SearchRequest,
         cancel: watch::Receiver<()>,
@@ -349,6 +354,21 @@ impl Adapter {
     ) -> Result<(), AdapterCommandError> {
         self.send_command(BackendCommand::OpenChat(chat_id, location))
             .await
+    }
+
+    /// Resolves an in-app Telegram URL without invoking a browser.
+    pub(crate) async fn resolve_link(
+        &self,
+        request_id: u64,
+        url: Box<str>,
+        cancel: watch::Receiver<()>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::ResolveLink {
+            request_id,
+            url,
+            cancel,
+        })
+        .await
     }
 
     /// Queues a bounded search page, discardable when the query changes.
@@ -773,6 +793,19 @@ async fn run_supervisor(
                         load_chat_page(query, client_id, account_user_id),
                     ));
                 }
+                Some(BackendCommand::ResolveLink { request_id, url, mut cancel }) => {
+                    if cancel.has_changed().is_ok() {
+                        background_requests.spawn(async move {
+                            let result = tokio::select! {
+                                biased;
+                                _ = cancel.changed() => Err("Opening the link was cancelled."),
+                                result = tokio::time::timeout(HISTORY_TIMEOUT, resolve_link(url, client_id)) =>
+                                    result.unwrap_or(Err("Opening the Telegram link timed out.")),
+                            };
+                            BackendEvent::LinkResolved { request_id, result }
+                        });
+                    }
+                }
                 Some(BackendCommand::Search { request, mut cancel }) => {
                     if cancel.has_changed().is_ok() {
                         background_requests.spawn(async move {
@@ -966,7 +999,7 @@ async fn run_supervisor(
                                 let old_message_id = message.id;
                                 let message = map_message(message, client_id).await;
                                 let _ = events.send(BackendEvent::MessageSendResolved {
-                                    chat_id, old_message_id, local_message_id: Some(message_id), message,
+                                    chat_id, old_message_id, local_message_id: Some(message_id), message: Box::new(message),
                                 }).await;
                             }
                         }
@@ -1136,7 +1169,7 @@ async fn run_supervisor(
                             if open_chat_id == Some(chat_id) {
                                 let message = map_message(update.message, client_id).await;
                                 if events.send(BackendEvent::MessageSendResolved {
-                                    chat_id, old_message_id, local_message_id, message,
+                                    chat_id, old_message_id, local_message_id, message: Box::new(message),
                                 }).await.is_err() {
                                     break;
                                 }
@@ -1160,7 +1193,7 @@ async fn run_supervisor(
                             } else if open_chat_id == Some(chat_id) {
                                 let message = map_message(update.message, client_id).await;
                                 if events.send(BackendEvent::MessageSendResolved {
-                                    chat_id, old_message_id, local_message_id, message,
+                                    chat_id, old_message_id, local_message_id, message: Box::new(message),
                                 }).await.is_err() {
                                     break;
                                 }
@@ -1264,6 +1297,45 @@ async fn notification_candidate(address: MessageAddress, client_id: i32) -> Opti
         chat,
         default_mute_for,
     ))
+}
+
+async fn resolve_link(url: Box<str>, client_id: i32) -> Result<ConversationTarget, &'static str> {
+    use tdlib_rs::{enums::InternalLinkType, functions};
+
+    let error = "Telegram could not open this link.";
+    match functions::get_internal_link_type(url.into(), client_id)
+        .await
+        .map_err(|_| error)?
+    {
+        InternalLinkType::PublicChat(link) => {
+            functions::search_public_chat(link.chat_username, client_id)
+                .await
+                .map(mapping::link_chat)
+                .map_err(|_| error)
+        }
+        InternalLinkType::Message(link) => {
+            let info = functions::get_message_link_info(link.url, client_id)
+                .await
+                .map_err(|_| error)?;
+            mapping::link_message(info).ok_or("This Telegram message is unavailable.")
+        }
+        InternalLinkType::ChatInvite(link) => {
+            let info = functions::check_chat_invite_link(link.invite_link, client_id)
+                .await
+                .map_err(|_| error)?;
+            mapping::link_invite(info).ok_or("Joining chats by invite link is unavailable.")
+        }
+        InternalLinkType::UserPhoneNumber(link) => {
+            let user = functions::search_user_by_phone_number(link.phone_number, false, client_id)
+                .await
+                .map_err(|_| error)?;
+            functions::create_private_chat(mapping::user_id(user), false, client_id)
+                .await
+                .map(mapping::link_chat)
+                .map_err(|_| error)
+        }
+        _ => Err("This Telegram link type is unavailable."),
+    }
 }
 
 async fn search_page(request: SearchRequest, client_id: i32) -> Result<SearchPage, &'static str> {

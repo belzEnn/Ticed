@@ -71,6 +71,7 @@ pub(super) enum HistoryEvent {
     OpenMenu { chat_id: i64, message_id: i64 },
     RevealSpoilers(MessageAddress),
     OpenMedia(MessageAddress),
+    OpenLink(MessageAddress, usize),
     DownloadDocument(MessageAddress),
     CancelDocument(MessageAddress),
 }
@@ -707,6 +708,7 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         shell.merge(history, |message| match message {
             HistoryEvent::RevealSpoilers(address) => app::Message::RevealSpoilers(address),
             HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
+            HistoryEvent::OpenLink(address, index) => app::Message::OpenLink(address, index),
             HistoryEvent::DownloadDocument(address) => app::Message::DownloadDocument(address),
             HistoryEvent::CancelDocument(address) => app::Message::CancelDocument(address),
             HistoryEvent::OpenMenu {
@@ -852,6 +854,7 @@ mod tests {
             date: 0,
             sender_name: String::new(),
             text: String::new(),
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: false,
             send_status: crate::domain::SendStatus::Sent,
@@ -912,6 +915,7 @@ mod tests {
             } else {
                 "First line\nSecond line\nThird line".into()
             },
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: false,
             send_status: crate::domain::SendStatus::Sent,
@@ -965,10 +969,13 @@ mod tests {
                     chat_id: chat.id,
                     message_id: 550,
                 },
-                text: "Shortened message".into(),
-                text_runs: Box::default(),
-                is_text: true,
-                media: None,
+                body: crate::domain::MessageBody {
+                    text: "Shortened message".into(),
+                    links: Box::default(),
+                    text_runs: Box::default(),
+                    is_text: true,
+                    media: None,
+                },
             }),
         ));
         let mut widget = view(&app, Some(&chat));
@@ -1103,6 +1110,7 @@ mod tests {
             date: 86_400 + 60,
             sender_name: String::new(),
             text: "Hello".into(),
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: false,
             send_status: crate::domain::SendStatus::Sent,
@@ -1226,6 +1234,7 @@ mod tests {
             } else {
                 String::new()
             },
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: false,
             send_status: crate::domain::SendStatus::Sent,
@@ -1339,6 +1348,7 @@ mod tests {
             date: 0,
             sender_name: String::new(),
             text: String::new(),
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: id == 3,
             send_status: crate::domain::SendStatus::Sent,

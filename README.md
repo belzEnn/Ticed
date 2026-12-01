@@ -23,3 +23,6 @@ secondary account or the Telegram test servers.
 On Linux, desktop notifications use `notify-send` and the session's
 notification service. Notifications show the chat title and a generic
 message indicator.
+
+On Linux, web links in messages open in the default browser via `xdg-open`.
+Telegram links to chats and messages open in the client.

@@ -141,7 +141,7 @@ pub enum BackendEvent {
         chat_id: i64,
         old_message_id: i64,
         local_message_id: Option<i64>,
-        message: ChatMessage,
+        message: Box<ChatMessage>,
     },
     /// Telegram rejected an outgoing message before accepting it for delivery.
     MessageSendRejected {
@@ -162,10 +162,12 @@ pub enum BackendEvent {
     /// The display content of a message changed on Telegram.
     MessageContentChanged {
         address: MessageAddress,
-        text: String,
-        text_runs: Box<[TextRun]>,
-        is_text: bool,
-        media: Option<MediaPreview>,
+        body: MessageBody,
+    },
+    /// The chat or message behind a Telegram link was looked up.
+    LinkResolved {
+        request_id: u64,
+        result: Result<ConversationTarget, &'static str>,
     },
     /// A requested preview finished downloading and decoding.
     MediaPreviewLoaded {
@@ -541,6 +543,121 @@ impl SendFailure {
     }
 }
 
+/// The conversation and optional message opened by a navigation action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationTarget {
+    pub chat_id: i64,
+    pub message_id: Option<i64>,
+}
+
+/// A URL target accepted from a Telegram text entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatLink {
+    Web(Box<str>),
+    Telegram(Box<str>),
+}
+
+impl ChatLink {
+    pub(crate) fn parse(url: &str) -> Option<Self> {
+        let url = url.trim();
+        if url.is_empty()
+            || url
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+        {
+            return None;
+        }
+        let explicit_scheme = url
+            .split_once("://")
+            .filter(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+        let (address, absolute) = if let Some((scheme, address)) = explicit_scheme {
+            if scheme.eq_ignore_ascii_case("tg") {
+                return (!address.is_empty()).then(|| Self::Telegram(url.into()));
+            }
+            if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+                return None;
+            }
+            (address, true)
+        } else {
+            (url, false)
+        };
+        let authority = address.split(['/', '?', '#']).next()?;
+        let authority = authority.rsplit('@').next()?;
+        let host = if let Some(ipv6) = authority.strip_prefix('[') {
+            let (ip, port) = ipv6.split_once(']')?;
+            ip.parse::<std::net::Ipv6Addr>().ok()?;
+            if !port.is_empty() {
+                port.strip_prefix(':')?.parse::<u16>().ok()?;
+            }
+            ip
+        } else {
+            let host = if let Some((host, port)) = authority.split_once(':') {
+                port.parse::<u16>().ok()?;
+                host
+            } else {
+                authority
+            };
+            if host.is_empty()
+                || (!absolute && !host.contains('.'))
+                || !host
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+            {
+                return None;
+            }
+            host
+        };
+        let normalized = if absolute {
+            url.into()
+        } else {
+            format!("https://{url}").into()
+        };
+        let host = host.trim_end_matches('.');
+        if ["t.me", "telegram.me", "telegram.dog"]
+            .iter()
+            .any(|telegram| host.eq_ignore_ascii_case(telegram))
+        {
+            Some(Self::Telegram(normalized))
+        } else {
+            Some(Self::Web(normalized))
+        }
+    }
+}
+
+/// A clickable byte range and the link it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageLink {
+    pub start: usize,
+    pub end: usize,
+    pub target: ChatLink,
+}
+
+impl MessageLink {
+    pub(crate) fn hidden(&self, runs: &[TextRun]) -> bool {
+        let mut start = 0;
+        for run in runs {
+            if start >= self.end {
+                break;
+            }
+            if run.end > self.start && run.style.contains(TextStyle::SPOILER) {
+                return true;
+            }
+            start = run.end;
+        }
+        false
+    }
+}
+
+/// The text and attachments shared by new and edited messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageBody {
+    pub text: String,
+    pub text_runs: Box<[TextRun]>,
+    pub links: Box<[MessageLink]>,
+    pub is_text: bool,
+    pub media: Option<MediaPreview>,
+}
+
 /// A message row with backend-independent display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -550,6 +667,7 @@ pub struct ChatMessage {
     pub text: String,
     /// Empty for plain text. Otherwise covers the full text in byte order.
     pub text_runs: Box<[TextRun]>,
+    pub links: Box<[MessageLink]>,
     pub is_outgoing: bool,
     pub send_status: SendStatus,
     pub can_reference: bool,

@@ -54,6 +54,16 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
             components::chat_header(state, open_chat),
             history::view(state, open_chat),
         ];
+        if let Some(error) = state.link_error() {
+            conversation = conversation.push(
+                row![
+                    text(error).style(theme::appearance::error_text).width(Fill),
+                    button("Dismiss").on_press(app::Message::DismissLinkError)
+                ]
+                .spacing(m::GAP_TINY)
+                .padding(m::ACTION_PADDING),
+            );
+        }
         if state.open_chat_can_send_text() || state.is_editing() {
             conversation = conversation.push(composer::view(state));
         }

@@ -14,12 +14,13 @@ use tdlib_rs::{
 };
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatFolder, ChatKind, ChatList, ChatMessage, ChatSummary,
-    ConnectionState, Document, DownloadProgress, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES,
-    MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview, MediaSource, MediaViewSource,
-    MessageActions, MessageAddress, MessagePreview, MessageReply, SearchHit, TextRun, TextStyle,
-    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
-    VIEW_PHOTO_MAX_EDGE, VideoPreviewSource, conceal_spoilers,
+    AuthorizationState, BackendEvent, ChatFolder, ChatKind, ChatLink, ChatList, ChatMessage,
+    ChatSummary, ConnectionState, ConversationTarget, Document, DownloadProgress, MEDIA_MAX_EDGE,
+    MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
+    MediaSource, MediaViewSource, MessageActions, MessageAddress, MessageBody, MessageLink,
+    MessagePreview, MessageReply, SearchHit, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
+    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
+    conceal_spoilers,
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -322,13 +323,20 @@ pub(super) fn chat_message(
         MessagePreview::snippet(name)
     });
     let media_protected = message.self_destruct_type.is_some();
-    let (text, text_runs, is_text, media) = display_content(message.content, media_protected);
+    let MessageBody {
+        text,
+        text_runs,
+        links,
+        is_text,
+        media,
+    } = display_content(message.content, media_protected);
     ChatMessage {
         id: message.id,
         date: message.date,
         sender_name,
         text,
         text_runs,
+        links,
         is_outgoing: message.is_outgoing,
         send_status: match &message.sending_state {
             Some(tdlib_rs::enums::MessageSendingState::Pending(_)) => {
@@ -362,10 +370,7 @@ pub(super) fn send_failure_reason(error: &tdlib_rs::types::Error) -> crate::doma
     }
 }
 
-fn display_content(
-    content: MessageContent,
-    media_protected: bool,
-) -> (String, Box<[TextRun]>, bool, Option<MediaPreview>) {
+fn display_content(content: MessageContent, media_protected: bool) -> MessageBody {
     let (caption, media) = match content {
         MessageContent::MessageText(message) => (message.text, None),
         MessageContent::MessagePhoto(message) => {
@@ -488,10 +493,24 @@ fn display_content(
                 )),
             )
         }
-        _ => return ("Unsupported message".into(), Box::default(), false, None),
+        _ => {
+            return MessageBody {
+                text: "Unsupported message".into(),
+                text_runs: Box::default(),
+                links: Box::default(),
+                is_text: false,
+                media: None,
+            };
+        }
     };
-    let runs = text_runs(&caption.text, &caption.entities);
-    (caption.text, runs, media.is_none(), media)
+    let (text_runs, links) = formatted_content(&caption.text, &caption.entities, true);
+    MessageBody {
+        text: caption.text,
+        text_runs,
+        links,
+        is_text: media.is_none(),
+        media,
+    }
 }
 
 fn media_preview(
@@ -693,8 +712,16 @@ fn entity_style(kind: &TextEntityType) -> Option<TextStyle> {
 }
 
 fn text_runs(text: &str, entities: &[TextEntity]) -> Box<[TextRun]> {
+    formatted_content(text, entities, false).0
+}
+
+fn formatted_content(
+    text: &str,
+    entities: &[TextEntity],
+    capture_links: bool,
+) -> (Box<[TextRun]>, Box<[MessageLink]>) {
     if entities.is_empty() {
-        return Box::default();
+        return (Box::default(), Box::default());
     }
     let ascii = text.is_ascii();
     let mut boundaries = None;
@@ -709,24 +736,30 @@ fn text_runs(text: &str, entities: &[TextEntity]) -> Box<[TextRun]> {
                 return None;
             }
             if ascii {
-                return Some((start, end, style));
+                return Some((start, end, style, &entity.r#type));
             }
             let boundaries = boundaries.get_or_insert_with(|| utf16_boundaries(text));
             let start = *boundaries.get(start)?;
             let end = *boundaries.get(end)?;
-            (start != usize::MAX && end != usize::MAX).then_some((start, end, style))
+            (start != usize::MAX && end != usize::MAX).then_some((
+                start,
+                end,
+                style,
+                &entity.r#type,
+            ))
         })
         .collect();
     if spans.is_empty() {
-        return Box::default();
+        return (Box::default(), Box::default());
     }
 
     // Visit enclosing spans first. A span that crosses an enclosing span's end
     // cannot be nested and is discarded.
-    spans.sort_unstable_by_key(|&(start, end, _)| (start, Reverse(end)));
+    spans.sort_unstable_by_key(|&(start, end, _, _)| (start, Reverse(end)));
     let mut active: Vec<TextRun> = Vec::new();
     let mut runs = Vec::new();
-    for (start, end, style) in spans {
+    let mut links: Vec<MessageLink> = Vec::new();
+    for (start, end, style, kind) in spans {
         while let Some(finished) = active.last().filter(|run| run.end <= start) {
             append_run(&mut runs, finished.end, finished.style);
             active.pop();
@@ -734,12 +767,28 @@ fn text_runs(text: &str, entities: &[TextEntity]) -> Box<[TextRun]> {
         if active.last().is_some_and(|parent| end > parent.end) {
             if style == TextStyle::SPOILER {
                 // A broken style range must not expose known hidden text.
-                return Box::new([TextRun {
-                    end: text.len(),
-                    style: TextStyle::SPOILER,
-                }]);
+                return (
+                    Box::new([TextRun {
+                        end: text.len(),
+                        style: TextStyle::SPOILER,
+                    }]),
+                    Box::default(),
+                );
             }
             continue;
+        }
+        if capture_links
+            && style == TextStyle::LINK
+            && links.last().is_none_or(|link| start >= link.end)
+        {
+            let target = match kind {
+                TextEntityType::Url => &text[start..end],
+                TextEntityType::TextUrl(link) => &link.url,
+                _ => "",
+            };
+            if let Some(target) = ChatLink::parse(target) {
+                links.push(MessageLink { start, end, target });
+            }
         }
         let outer = active
             .last()
@@ -754,7 +803,7 @@ fn text_runs(text: &str, entities: &[TextEntity]) -> Box<[TextRun]> {
         append_run(&mut runs, run.end, run.style);
     }
     append_run(&mut runs, text.len(), TextStyle::default());
-    runs.into_boxed_slice()
+    (runs.into_boxed_slice(), links.into_boxed_slice())
 }
 
 fn utf16_boundaries(text: &str) -> Vec<usize> {
@@ -774,7 +823,10 @@ fn append_run(runs: &mut Vec<TextRun>, end: usize, style: TextStyle) {
     if end <= runs.last().map_or(0, |run| run.end) {
         return;
     }
-    if let Some(last) = runs.last_mut().filter(|run| run.style == style) {
+    if let Some(last) = runs
+        .last_mut()
+        .filter(|run| run.style == style && !style.contains(TextStyle::LINK))
+    {
         last.end = end;
     } else {
         runs.push(TextRun { end, style });
@@ -805,19 +857,13 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
             chat_id: update.chat_id,
             last_read_message_id: update.last_read_outbox_message_id,
         }),
-        Update::MessageContent(update) => {
-            let (text, text_runs, is_text, media) = display_content(update.new_content, false);
-            Some(BackendEvent::MessageContentChanged {
-                address: MessageAddress {
-                    chat_id: update.chat_id,
-                    message_id: update.message_id,
-                },
-                text,
-                text_runs,
-                is_text,
-                media,
-            })
-        }
+        Update::MessageContent(update) => Some(BackendEvent::MessageContentChanged {
+            address: MessageAddress {
+                chat_id: update.chat_id,
+                message_id: update.message_id,
+            },
+            body: display_content(update.new_content, false),
+        }),
         Update::MessageEdited(update) if update.edit_date > 0 => {
             Some(BackendEvent::MessageEdited(MessageAddress {
                 chat_id: update.chat_id,
@@ -845,6 +891,31 @@ pub(super) fn connection_state(update: &Update) -> Option<ConnectionState> {
         TdState::Connecting | TdState::ConnectingToProxy => ConnectionState::Connecting,
         TdState::Updating => ConnectionState::Updating,
         TdState::Ready => ConnectionState::Online,
+    })
+}
+
+pub(super) fn link_chat(chat: tdlib_rs::enums::Chat) -> ConversationTarget {
+    let tdlib_rs::enums::Chat::Chat(chat) = chat;
+    ConversationTarget {
+        chat_id: chat.id,
+        message_id: None,
+    }
+}
+
+pub(super) fn link_message(link: tdlib_rs::enums::MessageLinkInfo) -> Option<ConversationTarget> {
+    let tdlib_rs::enums::MessageLinkInfo::MessageLinkInfo(link) = link;
+    let message = link.message?;
+    Some(ConversationTarget {
+        chat_id: link.chat_id,
+        message_id: Some(message.id),
+    })
+}
+
+pub(super) fn link_invite(link: tdlib_rs::enums::ChatInviteLinkInfo) -> Option<ConversationTarget> {
+    let tdlib_rs::enums::ChatInviteLinkInfo::ChatInviteLinkInfo(link) = link;
+    (link.chat_id != 0).then_some(ConversationTarget {
+        chat_id: link.chat_id,
+        message_id: None,
     })
 }
 
@@ -1034,8 +1105,12 @@ mod tests {
             has_spoiler: false,
             is_secret: false,
         };
-        let (caption, _, is_text, media) =
-            display_content(MessageContent::MessagePhoto(photo.clone()), false);
+        let MessageBody {
+            text: caption,
+            is_text,
+            media,
+            ..
+        } = display_content(MessageContent::MessagePhoto(photo.clone()), false);
         let media = media.unwrap();
         assert_eq!(caption, "Caption");
         assert!(!is_text);
@@ -1054,7 +1129,7 @@ mod tests {
         );
 
         photo.has_spoiler = true;
-        let (_, _, _, media) = display_content(MessageContent::MessagePhoto(photo), false);
+        let MessageBody { media, .. } = display_content(MessageContent::MessagePhoto(photo), false);
         let media = media.unwrap();
         assert!(media.hidden);
         assert!(media.source.is_none());
@@ -1064,7 +1139,7 @@ mod tests {
     #[test]
     fn gifs_use_the_inline_image_when_tdlib_only_has_an_mp4_thumbnail() {
         use tdlib_rs::types::{Animation, MessageAnimation};
-        let (_, _, _, media) = display_content(
+        let MessageBody { media, .. } = display_content(
             MessageContent::MessageAnimation(MessageAnimation {
                 animation: Animation {
                     thumbnail: Some(Thumbnail {
@@ -1159,8 +1234,12 @@ mod tests {
                 format: MediaFormat::Jpeg,
             })
         };
-        let (caption, _, is_text, media) =
-            display_content(MessageContent::MessageVideo(message.clone()), false);
+        let MessageBody {
+            text: caption,
+            is_text,
+            media,
+            ..
+        } = display_content(MessageContent::MessageVideo(message.clone()), false);
         let media = media.unwrap();
         assert_eq!(caption, "Clip");
         assert!(!is_text);
@@ -1185,7 +1264,7 @@ mod tests {
         );
 
         message.cover.as_mut().unwrap().sizes[0].width = 640;
-        let (_, _, _, media) =
+        let MessageBody { media, .. } =
             display_content(MessageContent::MessageVideo(message.clone()), false);
         assert_eq!(media.unwrap().source, thumbnail(2));
 
@@ -1195,7 +1274,7 @@ mod tests {
             preview_text(&MessageContent::MessageVideo(message.clone())),
             "Video"
         );
-        let (_, _, _, media) =
+        let MessageBody { media, .. } =
             display_content(MessageContent::MessageVideo(message.clone()), false);
         let media = media.unwrap();
         assert!(matches!(media.source, Some(MediaSource::InlineJpeg(_))));
@@ -1208,7 +1287,7 @@ mod tests {
         ] {
             message.has_spoiler = has_spoiler;
             message.is_secret = is_secret;
-            let (_, _, _, media) =
+            let MessageBody { media, .. } =
                 display_content(MessageContent::MessageVideo(message.clone()), protected);
             let media = media.unwrap();
             assert!(media.hidden);
@@ -1360,25 +1439,89 @@ mod tests {
                     chat_id: 17,
                     message_id: 42
                 },
-                text: text.into(),
-                text_runs: Box::new([
-                    TextRun {
-                        end: 5,
-                        style: TextStyle::PRE
-                    },
-                    TextRun {
-                        end: 6,
-                        style: TextStyle::default()
-                    },
-                    TextRun {
+                body: MessageBody {
+                    text: text.into(),
+                    text_runs: Box::new([
+                        TextRun {
+                            end: 5,
+                            style: TextStyle::PRE
+                        },
+                        TextRun {
+                            end: 6,
+                            style: TextStyle::default()
+                        },
+                        TextRun {
+                            end: 10,
+                            style: TextStyle::LINK
+                        },
+                    ]),
+                    links: Box::new([MessageLink {
+                        start: 6,
                         end: 10,
-                        style: TextStyle::LINK
-                    },
-                ]),
-                is_text: true,
-                media: None,
+                        target: ChatLink::Web("https://example.com".into()),
+                    }]),
+                    is_text: true,
+                    media: None,
+                },
             })
         );
+    }
+
+    #[test]
+    fn link_ranges_use_utf16_offsets_and_keep_adjacent_targets_distinct() {
+        use tdlib_rs::types::TextEntityTypeTextUrl;
+
+        let entities = [
+            entity(
+                2,
+                1,
+                TextEntityType::TextUrl(TextEntityTypeTextUrl {
+                    url: "example.org".into(),
+                }),
+            ),
+            entity(
+                3,
+                1,
+                TextEntityType::TextUrl(TextEntityTypeTextUrl {
+                    url: "tg://resolve?domain=telegram".into(),
+                }),
+            ),
+            entity(
+                4,
+                1,
+                TextEntityType::TextUrl(TextEntityTypeTextUrl {
+                    url: "file:///etc/passwd".into(),
+                }),
+            ),
+        ];
+        let (runs, links) = formatted_content("🙂abc", &entities, true);
+        assert_eq!(
+            runs.iter().map(|run| run.end).collect::<Vec<_>>(),
+            [4, 5, 6, 7]
+        );
+        assert_eq!(
+            &*links,
+            &[
+                MessageLink {
+                    start: 4,
+                    end: 5,
+                    target: ChatLink::Web("https://example.org".into())
+                },
+                MessageLink {
+                    start: 5,
+                    end: 6,
+                    target: ChatLink::Telegram("tg://resolve?domain=telegram".into())
+                },
+            ]
+        );
+        assert!(matches!(
+            ChatLink::parse("https://t.me/telegram"),
+            Some(ChatLink::Telegram(_))
+        ));
+        assert!(matches!(
+            ChatLink::parse("https://t.me.example.org/telegram"),
+            Some(ChatLink::Web(_))
+        ));
     }
 
     #[test]

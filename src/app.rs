@@ -12,12 +12,13 @@ use tokio::sync::watch;
 
 use crate::{
     domain::{
-        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage,
-        ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, DownloadProgress,
-        HistoryEdge, HistoryLocation, HistoryWindow, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT,
-        MediaFormat, MediaPixels, MediaPreview, MediaSource, MediaViewProgress, MediaViewSource,
-        MessageAction, MessageActions, MessageAddress, MessagePreview, MessageReply, SearchPage,
-        SearchRequest, SearchScope, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
+        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatFolder, ChatLink, ChatList,
+        ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState, DeleteScope,
+        DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, MAX_PENDING_SENDS,
+        MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview, MediaSource,
+        MediaViewProgress, MediaViewSource, MessageAction, MessageActions, MessageAddress,
+        MessageBody, MessagePreview, MessageReply, SearchPage, SearchRequest, SearchScope,
+        TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -49,6 +50,9 @@ pub(crate) struct State {
     chat_list: ChatList,
     folders: Vec<ChatFolder>,
     search: Option<Search>,
+    link_pending: Option<(u64, watch::Sender<()>)>,
+    web_link_pending: bool,
+    link_error: Option<&'static str>,
     history_location: Option<HistoryLocation>,
     open_chat_id: Option<i64>,
     open_chat_can_send_text: bool,
@@ -366,6 +370,13 @@ pub(crate) enum Message {
         sources: Vec<MediaSource>,
     },
     OpenMedia(MessageAddress),
+    OpenLink(MessageAddress, usize),
+    LinkQueued {
+        request_id: u64,
+        result: Result<(), AdapterCommandError>,
+    },
+    WebLinkFinished(bool),
+    DismissLinkError,
     DownloadDocument(MessageAddress),
     CancelDocument(MessageAddress),
     DocumentQueued {
@@ -449,6 +460,9 @@ pub(crate) fn boot(
         chat_list: ChatList::Main,
         folders: Vec::new(),
         search: None,
+        link_pending: None,
+        web_link_pending: false,
+        link_error: None,
         history_location: None,
         open_chat_id: None,
         open_chat_can_send_text: false,
@@ -588,6 +602,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.chat_list = ChatList::Main;
                 state.folders.clear();
                 state.search = None;
+                state.link_pending = None;
+                state.link_error = None;
                 state.history_location = None;
                 state.open_chat_id = None;
                 state.open_chat_summary = None;
@@ -1032,7 +1048,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.messages.retain(|existing| {
                     existing.id != old_message_id && Some(existing.id) != local_message_id
                 });
-                insert_live_message(state, message);
+                insert_live_message(state, *message);
                 return refresh_reply_previews(state);
             }
         }
@@ -1051,40 +1067,27 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::MessageMutationFinished { request_id, result }) => {
             finish_message_mutation(state, request_id, result);
         }
-        Message::BackendEvent(BackendEvent::MessageContentChanged {
-            address,
-            text,
-            text_runs,
-            is_text,
-            media,
-        }) => {
+        Message::BackendEvent(BackendEvent::MessageContentChanged { address, body }) => {
             for chat in state
                 .chat_entries_mut(address.chat_id)
                 .filter(|chat| chat.last_message_id == Some(address.message_id))
             {
-                chat.last_message_preview =
-                    MessagePreview::content_snippet(&text, &text_runs, media.as_ref()).into();
+                chat.last_message_preview = MessagePreview::content_snippet(
+                    &body.text,
+                    &body.text_runs,
+                    body.media.as_ref(),
+                )
+                .into();
             }
             if !state.history_pins.is_empty() {
                 apply_message_content(
                     &mut state.history_pins,
                     state.open_chat_id,
                     address,
-                    text.clone(),
-                    text_runs.clone(),
-                    is_text,
-                    media.clone(),
+                    body.clone(),
                 );
             }
-            apply_message_content(
-                &mut state.messages,
-                state.open_chat_id,
-                address,
-                text,
-                text_runs,
-                is_text,
-                media,
-            );
+            apply_message_content(&mut state.messages, state.open_chat_id, address, body);
             if state.media_viewer.as_ref().is_some_and(|viewer| {
                 viewer.address == address
                     && viewable_media(state, address).and_then(|media| media.viewer)
@@ -1445,6 +1448,42 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::DocumentFinished { request_id, result }) => {
             finish_document(state, request_id, result);
         }
+        Message::OpenLink(address, index) => {
+            if state.open_chat_id == Some(address.chat_id)
+                && let Some(message) = state.referenceable_message(address.message_id)
+                && let Some(link) = message.links.get(index)
+                && (message.spoilers_revealed || !link.hidden(&message.text_runs))
+            {
+                return open_link(state, link.target.clone());
+            }
+        }
+        Message::LinkQueued {
+            request_id,
+            result: Err(_),
+        } => {
+            if finish_link(state, request_id) {
+                state.link_error = Some("Telegram is unavailable.");
+            }
+        }
+        Message::LinkQueued { result: Ok(()), .. } => {}
+        Message::WebLinkFinished(opened) => {
+            state.web_link_pending = false;
+            if !opened {
+                state.link_error = Some("Could not open this link in the default browser.");
+            }
+        }
+        Message::BackendEvent(BackendEvent::LinkResolved { request_id, result }) => {
+            if finish_link(state, request_id) {
+                match result {
+                    Ok(target) => {
+                        state.search = None;
+                        return open_conversation(state, target.chat_id, target.message_id);
+                    }
+                    Err(error) => state.link_error = Some(error),
+                }
+            }
+        }
+        Message::DismissLinkError => state.link_error = None,
         Message::OpenMedia(address) => {
             if state.media_viewer.is_none()
                 && let Some(source) = viewable_media(state, address).and_then(|media| media.viewer)
@@ -1837,6 +1876,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     date: current_unix_timestamp(),
                     sender_name: "You".into(),
                     text: text.clone(),
+                    links: Box::default(),
                     text_runs: Box::default(),
                     is_outgoing: true,
                     send_status: crate::domain::SendStatus::Sending,
@@ -1906,23 +1946,73 @@ fn should_notify(
 }
 
 async fn deliver_notification(title: String) {
+    run_desktop_command(
+        "notify-send",
+        [
+            "--app-name=Telegram".into(),
+            "--".into(),
+            title,
+            "New message".into(),
+        ],
+    )
+    .await;
+}
+
+async fn run_desktop_command<const N: usize>(program: &'static str, args: [String; N]) -> bool {
     let (finished, wait) = iced::futures::channel::oneshot::channel();
     let worker = std::thread::Builder::new()
-        .name("desktop-notification".into())
+        .name("desktop-command".into())
         .spawn(move || {
             use std::process::{Command, Stdio};
 
-            let _ = Command::new("notify-send")
-                .args(["--app-name=Telegram", "--", &title, "New message"])
+            let success = Command::new(program)
+                .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
-            let _ = finished.send(());
+                .status()
+                .is_ok_and(|status| status.success());
+            let _ = finished.send(success);
         });
-    if worker.is_ok() {
-        let _ = wait.await;
+    worker.is_ok() && wait.await.unwrap_or(false)
+}
+
+fn open_link(state: &mut State, target: ChatLink) -> Task<Message> {
+    state.link_error = None;
+    match target {
+        ChatLink::Web(url) => {
+            if state.web_link_pending {
+                return Task::none();
+            }
+            if !cfg!(target_os = "linux") {
+                state.link_error =
+                    Some("Opening links in the default browser is unavailable on this platform.");
+                return Task::none();
+            }
+            state.web_link_pending = true;
+            Task::perform(
+                run_desktop_command("xdg-open", [url.into()]),
+                Message::WebLinkFinished,
+            )
+        }
+        ChatLink::Telegram(url) => {
+            let request_id = state.action_request_id();
+            let (cancel, cancellation) = watch::channel(());
+            state.link_pending = Some((request_id, cancel));
+            let backend = state.backend.clone();
+            Task::perform(
+                async move { backend.resolve_link(request_id, url, cancellation).await },
+                move |result| Message::LinkQueued { request_id, result },
+            )
+        }
     }
+}
+
+fn finish_link(state: &mut State, request_id: u64) -> bool {
+    state
+        .link_pending
+        .take_if(|(active, _)| *active == request_id)
+        .is_some()
 }
 
 fn sort_chats(chats: &mut [ChatSummary]) {
@@ -2163,6 +2253,8 @@ fn fail_chat_page(state: &mut State, request_id: u64, message: String) -> Task<M
 
 fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -> Task<Message> {
     state.message_menu = None;
+    state.link_pending = None;
+    state.link_error = None;
     let switched = state.open_chat_id != Some(chat_id);
     if switched {
         tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
@@ -2752,11 +2844,15 @@ fn apply_message_content(
     messages: &mut [ChatMessage],
     open_chat_id: Option<i64>,
     address: MessageAddress,
-    text: String,
-    text_runs: Box<[TextRun]>,
-    is_text: bool,
-    mut media: Option<MediaPreview>,
+    body: MessageBody,
 ) {
+    let MessageBody {
+        text,
+        text_runs,
+        links,
+        is_text,
+        mut media,
+    } = body;
     let original_index = (open_chat_id == Some(address.chat_id))
         .then(|| {
             messages
@@ -2801,6 +2897,7 @@ fn apply_message_content(
     if let Some(index) = original_index {
         messages[index].text = text;
         messages[index].text_runs = text_runs;
+        messages[index].links = links;
         messages[index].spoilers_revealed = false;
         messages[index].is_text = is_text;
         if messages[index].media_protected
@@ -3077,6 +3174,10 @@ impl State {
         self.chat_list
     }
 
+    pub(crate) fn link_error(&self) -> Option<&'static str> {
+        self.link_error
+    }
+
     pub(crate) fn search(&self) -> Option<&Search> {
         self.search.as_ref()
     }
@@ -3310,6 +3411,7 @@ pub(crate) fn visual_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::TextRun;
 
     #[test]
     fn close_request_waits_for_the_backend_and_ignores_duplicate_requests() {
@@ -3655,6 +3757,7 @@ mod tests {
             date: 0,
             sender_name: "Anna".into(),
             text: "first line\nsecond line".into(),
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: false,
             send_status: crate::domain::SendStatus::Sent,
@@ -4139,10 +4242,13 @@ mod tests {
                 chat_id: 10,
                 message_id: 1,
             },
-            "updated text".into(),
-            Box::default(),
-            true,
-            None,
+            MessageBody {
+                text: "updated text".into(),
+                text_runs: Box::default(),
+                links: Box::default(),
+                is_text: true,
+                media: None,
+            },
         );
 
         assert_eq!(messages[0].text, "updated text");
@@ -4557,10 +4663,13 @@ mod tests {
                         chat_id: 10,
                         message_id: 1,
                     },
-                    text: "unchanged".into(),
-                    text_runs: text_runs.clone(),
-                    is_text: true,
-                    media: None,
+                    body: MessageBody {
+                        text: "unchanged".into(),
+                        text_runs: text_runs.clone(),
+                        links: Box::default(),
+                        is_text: true,
+                        media: None,
+                    },
                 }),
             );
             assert_eq!(state.messages[0].text_runs, text_runs);
@@ -4595,10 +4704,13 @@ mod tests {
         let change = |text: &str| {
             Message::BackendEvent(BackendEvent::MessageContentChanged {
                 address,
-                text: text.into(),
-                text_runs: runs(),
-                is_text: true,
-                media: None,
+                body: MessageBody {
+                    text: text.into(),
+                    text_runs: runs(),
+                    links: Box::default(),
+                    is_text: true,
+                    media: None,
+                },
             })
         };
         let _ = update(&mut state, change("hint one"));

@@ -335,6 +335,7 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         date: 1_761_819_240 + id as i32 * 60,
         sender_name: sender.into(),
         text: content.into(),
+        links: Box::default(),
         text_runs: Box::default(),
         is_outgoing: outgoing,
         send_status: crate::domain::SendStatus::Sent,

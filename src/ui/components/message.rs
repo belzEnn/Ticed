@@ -1,8 +1,8 @@
 use super::{delivery_mark, history::HistoryEvent, time_label};
 use crate::app::DocumentStatus;
 use crate::domain::{
-    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MessageAddress, SendStatus,
-    TextRun, TextStyle, conceal_spoilers, spoiler_mask,
+    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MessageAddress, MessageLink,
+    SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
@@ -73,6 +73,7 @@ pub(super) fn view<'a>(
         Content::Text {
             text: &message.text,
             runs: &message.text_runs,
+            links: &message.links,
             spoilers_revealed: message.spoilers_revealed,
         }
     } else {
@@ -368,6 +369,7 @@ enum Content<'a> {
     Text {
         text: &'a str,
         runs: &'a [TextRun],
+        links: &'a [MessageLink],
         spoilers_revealed: bool,
     },
     Placeholder(&'a str),
@@ -379,8 +381,9 @@ impl<'a> Content<'a> {
             Self::Text {
                 text,
                 runs,
+                links,
                 spoilers_revealed,
-            } => message_text(address, text, runs, spoilers_revealed, link),
+            } => message_text(address, text, runs, links, spoilers_revealed, link),
             Self::Placeholder(label) => text(label)
                 .size(ty::MESSAGE_SIZE)
                 .line_height(ty::MESSAGE_LINE_HEIGHT)
@@ -395,6 +398,7 @@ fn message_text<'a>(
     address: MessageAddress,
     text_value: &'a str,
     runs: &'a [TextRun],
+    links: &'a [MessageLink],
     spoilers_revealed: bool,
     link: Color,
 ) -> Element<'a, HistoryEvent> {
@@ -420,16 +424,28 @@ fn message_text<'a>(
 
     let mut start = 0;
     let mut spans = Vec::with_capacity(runs.len());
-    let mut hidden = false;
+    let mut has_actions = false;
     for run in runs {
         let Some(fragment) = text_value.get(start..run.end) else {
             return plain();
         };
         if !spoilers_revealed && run.style.contains(TextStyle::SPOILER) {
-            hidden = true;
+            has_actions = true;
             spans.push(spoiler_span(fragment));
         } else {
-            spans.push(message_span(fragment, run.style, link));
+            let mut segment = message_span(fragment, run.style, link);
+            if run.style.contains(TextStyle::LINK) && !links.is_empty() {
+                let index = links.partition_point(|item| item.end <= start);
+                if let Some(target) = links.get(index)
+                    && start >= target.start
+                    && run.end <= target.end
+                    && (spoilers_revealed || !target.hidden(runs))
+                {
+                    has_actions = true;
+                    segment = segment.link(SpanAction::OpenLink(index));
+                }
+            }
+            spans.push(segment);
         }
         start = run.end;
     }
@@ -440,21 +456,34 @@ fn message_text<'a>(
         .size(ty::MESSAGE_SIZE)
         .line_height(ty::MESSAGE_LINE_HEIGHT)
         .wrapping(text::Wrapping::WordOrGlyph);
-    if hidden {
-        rich.on_link_click(move |()| HistoryEvent::RevealSpoilers(address))
-            .into()
+    if has_actions {
+        rich.on_link_click(move |action| match action {
+            SpanAction::RevealSpoilers => HistoryEvent::RevealSpoilers(address),
+            SpanAction::OpenLink(index) => HistoryEvent::OpenLink(address, index),
+        })
+        .into()
     } else {
         rich.into()
     }
 }
 
-fn spoiler_span(fragment: &str) -> text::Span<'_, (), Font> {
-    span(spoiler_mask(fragment))
-        .background(colors::HIGHLIGHT)
-        .link(())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanAction {
+    RevealSpoilers,
+    OpenLink(usize),
 }
 
-fn message_span(fragment: &str, style: TextStyle, link_color: Color) -> text::Span<'_, (), Font> {
+fn spoiler_span(fragment: &str) -> text::Span<'_, SpanAction, Font> {
+    span(spoiler_mask(fragment))
+        .background(colors::HIGHLIGHT)
+        .link(SpanAction::RevealSpoilers)
+}
+
+fn message_span(
+    fragment: &str,
+    style: TextStyle,
+    link_color: Color,
+) -> text::Span<'_, SpanAction, Font> {
     let bold = style.contains(TextStyle::BOLD);
     let italic = style.contains(TextStyle::ITALIC);
     let pre = style.contains(TextStyle::PRE);
@@ -610,6 +639,7 @@ mod tests {
             date: 0,
             sender_name: "You".into(),
             text: "Hello".into(),
+            links: Box::default(),
             text_runs: Box::default(),
             is_outgoing: true,
             send_status: crate::domain::SendStatus::Sent,
@@ -664,66 +694,55 @@ mod tests {
 
         let hidden = spoiler_span("🙂 x");
         assert_eq!(hidden.text.as_ref(), "• •");
-        let message = ChatMessage {
-            id: 42,
-            date: 0,
-            sender_name: String::new(),
-            text: "secret🙂".into(),
-            text_runs: Box::new([TextRun {
-                end: "secret🙂".len(),
-                style: TextStyle::SPOILER,
-            }]),
-            is_outgoing: false,
-            send_status: crate::domain::SendStatus::Sent,
-            can_reference: true,
-            is_text: true,
-            media: None,
-            media_protected: false,
-            is_edited: false,
-            spoilers_revealed: false,
-            reply: None,
-            forwarded_from: None,
+        let address = MessageAddress {
+            chat_id: 17,
+            message_id: 42,
         };
-        let mut content = message_text(
-            MessageAddress {
-                chat_id: 17,
-                message_id: message.id,
-            },
-            &message.text,
-            &message.text_runs,
-            message.spoilers_revealed,
-            Color::BLACK,
-        );
-        let renderer = Renderer::new(Font::default(), Pixels(16.0));
-        let mut tree = Tree::new(&content);
-        let size = Size::new(320.0, 100.0);
-        let node = content.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, size),
-        );
-        let mut events = Vec::new();
-        for event in [
-            mouse::Event::ButtonPressed(mouse::Button::Left),
-            mouse::Event::ButtonReleased(mouse::Button::Left),
-        ] {
-            content.as_widget_mut().update(
+        let text = "secret🙂";
+        let runs = [TextRun {
+            end: text.len(),
+            style: TextStyle::SPOILER.union(TextStyle::LINK),
+        }];
+        let links = [MessageLink {
+            start: 0,
+            end: text.len(),
+            target: crate::domain::ChatLink::Web("https://example.org".into()),
+        }];
+        for revealed in [false, true] {
+            let mut content = message_text(address, text, &runs, &links, revealed, Color::BLACK);
+            let renderer = Renderer::new(Font::default(), Pixels(16.0));
+            let mut tree = Tree::new(&content);
+            let size = Size::new(320.0, 100.0);
+            let node = content.as_widget_mut().layout(
                 &mut tree,
-                &Event::Mouse(event),
-                Layout::new(&node),
-                mouse::Cursor::Available(Point::new(5.0, 5.0)),
                 &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut events),
-                &Rectangle::with_size(size),
+                &layout::Limits::new(Size::ZERO, size),
             );
+            let mut events = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                content.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(Point::new(5.0, 5.0)),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut events),
+                    &Rectangle::with_size(size),
+                );
+            }
+            if revealed {
+                assert!(
+                    matches!(events.as_slice(), [HistoryEvent::OpenLink(target, 0)] if *target == address)
+                );
+            } else {
+                assert!(
+                    matches!(events.as_slice(), [HistoryEvent::RevealSpoilers(target)] if *target == address)
+                );
+            }
         }
-        assert!(matches!(
-            events.as_slice(),
-            [HistoryEvent::RevealSpoilers(MessageAddress {
-                chat_id: 17,
-                message_id: 42,
-            })]
-        ));
     }
 }
