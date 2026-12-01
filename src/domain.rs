@@ -463,6 +463,30 @@ pub enum MediaViewProgress {
     Playing,
 }
 
+/// Desired state of the active video, with an identifier for each seek.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VideoControls {
+    pub paused: bool,
+    pub seek: Option<(u64, u64)>,
+}
+
+/// Playback position and state reported by the video player.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VideoTimeline {
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub paused: bool,
+    pub ended: bool,
+}
+
+/// The latest video frame and playback position for the media viewer.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VideoUpdate {
+    pub frame: Option<MediaPixels>,
+    pub frame_number: u64,
+    pub timeline: VideoTimeline,
+}
+
 /// The display geometry and optional image source of a chat attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaPreview {
@@ -498,6 +522,12 @@ pub struct MediaPixels {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<Vec<u8>>,
+}
+
+impl AsRef<[u8]> for MediaPixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.rgba
+    }
 }
 
 impl std::fmt::Debug for MediaPixels {

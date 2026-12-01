@@ -163,12 +163,20 @@ pub(super) fn view<'a>(
         .padding(m::MESSAGE_PADDING)
         .max_width(m::MESSAGE_MAX_WIDTH);
     let bubble = if message.can_reference {
-        mouse_area(bubble)
-            .on_right_press(HistoryEvent::OpenMenu {
-                chat_id: address.chat_id,
-                message_id: address.message_id,
-            })
-            .into()
+        let area = mouse_area(bubble).on_right_press(HistoryEvent::OpenMenu {
+            chat_id: address.chat_id,
+            message_id: address.message_id,
+        });
+        if matches!(
+            voice_status,
+            Some(MediaViewerStatus::Waiting | MediaViewerStatus::Transferring(_))
+        ) {
+            area.on_release(HistoryEvent::StopVoice(address))
+                .interaction(mouse::Interaction::Pointer)
+                .into()
+        } else {
+            area.into()
+        }
     } else {
         Element::from(bubble)
     };
@@ -279,8 +287,10 @@ fn voice_row(
     can_open: bool,
     status: Option<MediaViewerStatus>,
 ) -> Element<'static, HistoryEvent> {
-    let (action, detail) = match status {
-        Some(MediaViewerStatus::Waiting) => ("Cancel", "Opening…".to_owned()),
+    let stop = HistoryEvent::StopVoice(address);
+    let play = HistoryEvent::OpenMedia(address);
+    let (label, detail, action) = match status {
+        Some(MediaViewerStatus::Waiting) => ("Cancel", "Opening…".to_owned(), stop),
         Some(MediaViewerStatus::Transferring(MediaViewProgress::Downloading {
             downloaded,
             total,
@@ -292,19 +302,20 @@ fn voice_row(
                     format!("Downloading {}%", percent.min(100))
                 },
             );
-            ("Cancel", detail)
+            ("Cancel", detail, stop)
         }
         Some(MediaViewerStatus::Transferring(MediaViewProgress::Playing)) => {
-            ("Stop", "Playing in mpv".to_owned())
+            ("Stop", "Playing".to_owned(), stop)
         }
-        Some(MediaViewerStatus::Failed(error)) => ("Retry", error.to_owned()),
+        Some(MediaViewerStatus::Failed(error)) => ("Retry", error.to_owned(), play),
         _ => (
             "Play",
             format!("Voice message · {}", media_duration(duration_seconds)),
+            play,
         ),
     };
     row![
-        button(action).on_press_maybe(can_open.then_some(HistoryEvent::OpenMedia(address))),
+        button(label).on_press_maybe(can_open.then_some(action)),
         text(detail).size(ty::CAPTION).style(appearance::muted_text),
     ]
     .align_y(iced::Alignment::Center)
@@ -387,7 +398,7 @@ fn media_preview<'a>(
     thumbnail.into()
 }
 
-fn media_duration(seconds: u32) -> String {
+pub(super) fn media_duration(seconds: u32) -> String {
     let hours = seconds / 3600;
     let minutes = seconds / 60 % 60;
     let seconds = seconds % 60;
@@ -626,6 +637,102 @@ mod tests {
         Event, Point, Renderer, Size,
         advanced::{Shell, layout, widget::Tree},
     };
+
+    #[test]
+    fn clicking_the_voice_caption_stops_the_playing_message() {
+        use crate::domain::{ChatKind, MediaViewSource};
+        use iced::{Pixels, advanced::clipboard};
+
+        let chat = ChatSummary {
+            id: 1,
+            kind: ChatKind::Private,
+            title: "Chat".into(),
+            avatar_file_id: None,
+            last_message_id: None,
+            last_message_date: None,
+            last_message_is_outgoing: false,
+            last_message_preview: String::new(),
+            unread_count: 0,
+            last_read_inbox_message_id: 0,
+            last_read_outbox_message_id: Some(0),
+            position: 0,
+            can_receive_forwards: true,
+        };
+        let message = ChatMessage {
+            id: 7,
+            date: 0,
+            sender_name: String::new(),
+            text: "A caption outside the Stop button".into(),
+            links: Box::default(),
+            text_runs: Box::default(),
+            is_outgoing: false,
+            send_status: SendStatus::Sent,
+            can_reference: true,
+            is_text: false,
+            media: Some(MediaPreview {
+                kind: MediaKind::Voice {
+                    duration_seconds: 3,
+                },
+                width: 4,
+                height: 3,
+                hidden: false,
+                caption_above: false,
+                source: None,
+                video: None,
+                viewer: Some(MediaViewSource::Voice { file_id: 15 }),
+                document: None,
+            }),
+            media_protected: false,
+            can_save: true,
+            is_edited: false,
+            spoilers_revealed: false,
+            reply: None,
+            forwarded_from: None,
+        };
+        let status = MediaViewerStatus::Transferring(MediaViewProgress::Playing);
+        let mut row = view(
+            &chat,
+            &message,
+            Color::BLACK,
+            false,
+            None,
+            None,
+            Some(status),
+        );
+        let renderer = Renderer::new(Font::default(), Pixels(16.0));
+        let mut tree = Tree::new(&row);
+        let size = Size::new(360.0, 150.0);
+        let node = row.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let layout = Layout::new(&node);
+        let caption = layout.child(0).child(0).child(1).bounds().center();
+        let mut events = Vec::new();
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            row.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                layout,
+                mouse::Cursor::Available(caption),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut events),
+                &Rectangle::with_size(size),
+            );
+        }
+        assert!(matches!(
+            events.as_slice(),
+            [HistoryEvent::StopVoice(MessageAddress {
+                chat_id: 1,
+                message_id: 7
+            })]
+        ));
+    }
 
     #[test]
     fn loaded_previews_draw_without_changing_layout_bounds() {

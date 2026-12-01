@@ -3,6 +3,7 @@
 use iced::widget::{image, text_editor};
 use iced::{
     Event, Point, Subscription, Task, event,
+    futures::stream,
     keyboard::{self, key::Named},
     mouse, window,
 };
@@ -18,7 +19,8 @@ use crate::{
         MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview, MediaSource,
         MediaViewProgress, MediaViewSource, MessageAction, MessageActions, MessageAddress,
         MessageBody, MessagePreview, MessageReply, SearchPage, SearchRequest, SearchScope,
-        TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
+        TextStyle, VIDEO_PREVIEW_FPS, VideoControls, VideoPreviewSource, VideoTimeline,
+        VideoUpdate,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -220,6 +222,8 @@ pub(crate) struct MediaViewer {
     address: MessageAddress,
     pub source: MediaViewSource,
     pub status: MediaViewerStatus,
+    pub video: VideoTimeline,
+    frame_number: u64,
     image: Option<image::Handle>,
 }
 
@@ -252,7 +256,8 @@ struct PendingDocument {
 
 struct PendingMediaView {
     request_id: u64,
-    cancel: Option<watch::Sender<()>>,
+    cancel: Option<watch::Sender<VideoControls>>,
+    frames: Option<watch::Receiver<VideoUpdate>>,
 }
 
 struct PendingVideo {
@@ -370,6 +375,7 @@ pub(crate) enum Message {
         sources: Vec<MediaSource>,
     },
     OpenMedia(MessageAddress),
+    StopVoice(MessageAddress),
     OpenLink(MessageAddress, usize),
     LinkQueued {
         request_id: u64,
@@ -384,6 +390,9 @@ pub(crate) enum Message {
         result: Result<(), AdapterCommandError>,
     },
     CloseMedia,
+    ToggleVideoPause,
+    SeekVideo(u64),
+    VideoViewUpdated(u64),
     MediaViewQueued {
         request_id: u64,
         result: Result<(), AdapterCommandError>,
@@ -1496,13 +1505,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.media_viewer().is_none()
                 && let Some(source) = viewable_media(state, address).and_then(|media| media.viewer)
             {
-                let stop = state
-                    .voice_status(address)
-                    .is_some_and(|status| !matches!(status, MediaViewerStatus::Failed(_)));
                 close_media_view(state);
-                if stop {
-                    return request_video_preview(state);
-                }
                 let video_target = if matches!(source, MediaViewSource::Voice { .. }) {
                     state.video.target
                 } else {
@@ -1518,12 +1521,62 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     } else {
                         MediaViewerStatus::Waiting
                     },
+                    video: VideoTimeline::default(),
+                    frame_number: 0,
                     image: None,
                 });
                 return request_media_view(state);
             }
         }
+        Message::StopVoice(address) => {
+            if state
+                .voice_status(address)
+                .is_some_and(|status| !matches!(status, MediaViewerStatus::Failed(_)))
+            {
+                close_media_view(state);
+                return request_video_preview(state);
+            }
+        }
         Message::CloseMedia => close_media_view(state),
+        Message::ToggleVideoPause => {
+            if let Some((viewer, controls)) = video_view_controls(state) {
+                controls.send_modify(|desired| {
+                    desired.paused = !desired.paused && !viewer.video.ended;
+                });
+            }
+        }
+        Message::SeekVideo(position_ms) => {
+            if let Some((viewer, controls)) = video_view_controls(state) {
+                controls.send_modify(|desired| {
+                    let sequence = desired
+                        .seek
+                        .map_or(0, |(sequence, _)| sequence.wrapping_add(1));
+                    desired.seek = Some((sequence, position_ms.min(viewer.video.duration_ms)));
+                });
+            }
+        }
+        Message::VideoViewUpdated(request_id) => {
+            if let Some(job) = &mut state.media_view_job
+                && job.request_id == request_id
+                && job.cancel.is_some()
+                && let Some(frames) = &mut job.frames
+                && let Some(viewer) = &mut state.media_viewer
+            {
+                let update = frames.borrow_and_update().clone();
+                viewer.video = update.timeline;
+                if viewer.frame_number != update.frame_number
+                    && let Some(pixels) = update.frame
+                {
+                    viewer.frame_number = update.frame_number;
+                    viewer.status = MediaViewerStatus::Transferring(MediaViewProgress::Playing);
+                    viewer.image = Some(image::Handle::from_rgba(
+                        pixels.width,
+                        pixels.height,
+                        iced::advanced::graphics::core::Bytes::from_owner(pixels),
+                    ));
+                }
+            }
+        }
         Message::MediaViewQueued {
             request_id,
             result: Err(_),
@@ -1540,6 +1593,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 .as_ref()
                 .is_some_and(|job| job.request_id == request_id && job.cancel.is_some())
                 && let Some(viewer) = &mut state.media_viewer
+                && !matches!(
+                    viewer.status,
+                    MediaViewerStatus::Transferring(MediaViewProgress::Playing)
+                )
             {
                 viewer.status = MediaViewerStatus::Transferring(progress);
             }
@@ -2799,7 +2856,18 @@ fn close_media_view(state: &mut State) {
     state.media_viewer = None;
     if let Some(job) = &mut state.media_view_job {
         job.cancel = None;
+        job.frames = None;
     }
+}
+
+fn video_view_controls(state: &State) -> Option<(&MediaViewer, &watch::Sender<VideoControls>)> {
+    let viewer = state.media_viewer()?;
+    if !matches!(viewer.source, MediaViewSource::Video { .. })
+        || viewer.status != MediaViewerStatus::Transferring(MediaViewProgress::Playing)
+    {
+        return None;
+    }
+    Some((viewer, state.media_view_job.as_ref()?.cancel.as_ref()?))
 }
 
 fn request_media_view(state: &mut State) -> Task<Message> {
@@ -2814,20 +2882,37 @@ fn request_media_view(state: &mut State) -> Task<Message> {
     }
     let (address, source) = (viewer.address, viewer.source);
     let request_id = state.action_request_id();
-    let (sender, cancel) = watch::channel(());
+    let (sender, controls) = watch::channel(VideoControls::default());
+    let (frames, receiver, watch_frames) = if matches!(source, MediaViewSource::Video { .. }) {
+        let (frames, receiver) = watch::channel(VideoUpdate::default());
+        let watch_frames = Task::stream(stream::unfold(
+            receiver.clone(),
+            move |mut receiver| async move {
+                receiver.changed().await.ok()?;
+                Some((Message::VideoViewUpdated(request_id), receiver))
+            },
+        ));
+        (Some(frames), Some(receiver), watch_frames)
+    } else {
+        (None, None, Task::none())
+    };
     state.media_view_job = Some(PendingMediaView {
         request_id,
         cancel: Some(sender),
+        frames: receiver,
     });
     let backend = state.backend.clone();
-    Task::perform(
-        async move {
-            backend
-                .open_media(address, request_id, source, cancel)
-                .await
-        },
-        move |result| Message::MediaViewQueued { request_id, result },
-    )
+    Task::batch([
+        watch_frames,
+        Task::perform(
+            async move {
+                backend
+                    .open_media(address, request_id, source, controls, frames)
+                    .await
+            },
+            move |result| Message::MediaViewQueued { request_id, result },
+        ),
+    ])
 }
 
 fn finish_media_view(
@@ -3684,7 +3769,12 @@ mod tests {
             Some(MediaViewerStatus::Waiting)
         );
 
-        drop(update(&mut state, Message::OpenMedia(address(8))));
+        drop(update(&mut state, Message::StopVoice(address(7))));
+        assert_eq!(
+            state.voice_status(address(8)),
+            Some(MediaViewerStatus::Waiting)
+        );
+        drop(update(&mut state, Message::StopVoice(address(8))));
         assert_eq!(state.voice_status(address(8)), None);
         assert!(state.media_view_job.as_ref().unwrap().cancel.is_none());
         drop(finish_media_view(&mut state, second, Ok(None)));
@@ -3696,6 +3786,69 @@ mod tests {
         drop(open_conversation(&mut state, 2, None));
         assert_eq!(state.voice_status(address(7)), None);
         assert!(state.media_view_job.as_ref().unwrap().cancel.is_none());
+    }
+
+    #[test]
+    fn video_view_loads_the_latest_frame_and_closes_its_controls() {
+        let (mut state, _) = boot(Adapter::fixture(), crate::config::ColorScheme::Light);
+        state.open_chat_id = Some(1);
+        let address = MessageAddress {
+            chat_id: 1,
+            message_id: 7,
+        };
+        let mut entry = message(7);
+        entry.media = Some(MediaPreview {
+            kind: crate::domain::MediaKind::Video {
+                duration_seconds: 5,
+            },
+            width: 640,
+            height: 360,
+            hidden: false,
+            caption_above: false,
+            source: None,
+            video: None,
+            viewer: Some(MediaViewSource::Video { file_id: 70 }),
+            document: None,
+        });
+        state.messages.push(entry);
+        assert_eq!(update(&mut state, Message::OpenMedia(address)).units(), 2);
+        let (frames, receiver) = watch::channel(VideoUpdate::default());
+        let job = state.media_view_job.as_mut().unwrap();
+        let mut controls = job.cancel.as_ref().unwrap().subscribe();
+        let request_id = job.request_id;
+        job.frames = Some(receiver);
+        frames.send_modify(|video| {
+            video.frame_number = 2;
+            video.timeline.duration_ms = 5000;
+            video.frame = Some(MediaPixels {
+                width: 1,
+                height: 1,
+                rgba: std::sync::Arc::new(vec![255; 4]),
+            });
+        });
+        drop(update(
+            &mut state,
+            Message::VideoViewUpdated(request_id.wrapping_add(1)),
+        ));
+        assert!(state.media_viewer().unwrap().image.is_none());
+        drop(update(&mut state, Message::VideoViewUpdated(request_id)));
+        let viewer = state.media_viewer().unwrap();
+        assert!(viewer.image.is_some());
+        assert_eq!(
+            viewer.status,
+            MediaViewerStatus::Transferring(MediaViewProgress::Playing)
+        );
+
+        drop(update(&mut state, Message::ToggleVideoPause));
+        drop(update(&mut state, Message::SeekVideo(7000)));
+        let desired = *controls.borrow_and_update();
+        assert!(desired.paused);
+        assert_eq!(desired.seek, Some((0, 5000)));
+
+        drop(update(&mut state, Message::CloseMedia));
+        assert!(controls.has_changed().is_err());
+        drop(update(&mut state, Message::VideoViewUpdated(request_id)));
+        assert!(state.media_viewer().is_none());
     }
 
     #[test]

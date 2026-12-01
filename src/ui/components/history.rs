@@ -71,6 +71,7 @@ pub(super) enum HistoryEvent {
     OpenMenu { chat_id: i64, message_id: i64 },
     RevealSpoilers(MessageAddress),
     OpenMedia(MessageAddress),
+    StopVoice(MessageAddress),
     OpenLink(MessageAddress, usize),
     DownloadDocument(MessageAddress),
     CancelDocument(MessageAddress),
@@ -725,6 +726,7 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         shell.merge(history, |message| match message {
             HistoryEvent::RevealSpoilers(address) => app::Message::RevealSpoilers(address),
             HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
+            HistoryEvent::StopVoice(address) => app::Message::StopVoice(address),
             HistoryEvent::OpenLink(address, index) => app::Message::OpenLink(address, index),
             HistoryEvent::DownloadDocument(address) => app::Message::DownloadDocument(address),
             HistoryEvent::CancelDocument(address) => app::Message::CancelDocument(address),
