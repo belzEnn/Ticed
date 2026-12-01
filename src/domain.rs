@@ -31,10 +31,20 @@ impl AuthorizationState {
     }
 }
 
+/// Current connectivity reported by the Telegram backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Offline,
+    Connecting,
+    Updating,
+    Online,
+}
+
 /// An event emitted by the Telegram backend adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEvent {
     AuthorizationChanged(AuthorizationState),
+    ConnectionChanged(ConnectionState),
     /// A safe-to-display error from an authorization request.
     AuthorizationError(String),
     /// A chat in the main list was added or updated.

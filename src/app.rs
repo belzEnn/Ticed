@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     domain::{
         AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor,
-        ChatPageQuery, ChatSummary, DeleteScope, HistoryEdge, MAX_PENDING_SENDS,
+        ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, HistoryEdge, MAX_PENDING_SENDS,
         MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview, MediaSource,
         MediaViewProgress, MediaViewSource, MessageAction, MessageActions, MessageAddress,
         MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
@@ -36,6 +36,7 @@ pub(crate) struct State {
     color_scheme: crate::config::ColorScheme,
     backend: Adapter,
     authorization_state: Option<AuthorizationState>,
+    connection_state: Option<ConnectionState>,
     phone: String,
     code: String,
     password: String,
@@ -364,6 +365,7 @@ pub(crate) fn boot(
         color_scheme,
         backend: backend.clone(),
         authorization_state: None,
+        connection_state: None,
         phone: String::new(),
         code: String::new(),
         password: String::new(),
@@ -535,6 +537,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if authorization_state == AuthorizationState::Ready && !state.chat_pages.started {
                 return request_next_chat_page(state);
             }
+        }
+        Message::BackendEvent(BackendEvent::ConnectionChanged(connection)) => {
+            state.connection_state = Some(connection);
         }
         Message::BackendEvent(BackendEvent::AuthorizationError(error)) => {
             state.authorization_error = Some(error);
@@ -2486,6 +2491,9 @@ impl State {
     }
     pub(crate) fn authorization_state(&self) -> Option<AuthorizationState> {
         self.authorization_state
+    }
+    pub(crate) fn connection_state(&self) -> Option<ConnectionState> {
+        self.connection_state
     }
     pub(crate) fn phone(&self) -> &str {
         &self.phone

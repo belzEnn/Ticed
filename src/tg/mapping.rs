@@ -13,7 +13,7 @@ use tdlib_rs::{
 };
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatMessage, ChatSummary, MEDIA_MAX_EDGE,
+    AuthorizationState, BackendEvent, ChatMessage, ChatSummary, ConnectionState, MEDIA_MAX_EDGE,
     MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
     MediaSource, MediaViewProgress, MediaViewSource, MessageActions, MessageAddress,
     MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
@@ -656,6 +656,20 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
         }
         _ => None,
     }
+}
+
+pub(super) fn connection_state(update: &Update) -> Option<ConnectionState> {
+    use tdlib_rs::enums::ConnectionState as TdState;
+
+    let Update::ConnectionState(update) = update else {
+        return None;
+    };
+    Some(match update.state {
+        TdState::WaitingForNetwork => ConnectionState::Offline,
+        TdState::Connecting | TdState::ConnectingToProxy => ConnectionState::Connecting,
+        TdState::Updating => ConnectionState::Updating,
+        TdState::Ready => ConnectionState::Online,
+    })
 }
 
 pub(super) fn user_id(user: tdlib_rs::enums::User) -> i64 {

@@ -808,6 +808,12 @@ async fn run_supervisor(
             },
             update = updates.recv() => match update {
                 Some((update, update_client_id)) if update_client_id == client_id => {
+                    if let Some(state) = mapping::connection_state(&update) {
+                        if events.send(BackendEvent::ConnectionChanged(state)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(state) = mapping::authorization_state(&update) {
                         if state == AuthorizationState::Closed {
                             if let Some((_, job)) = history_page_job.take() {
