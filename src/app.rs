@@ -1392,11 +1392,18 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::MediaPreviewQueued { result: Ok(()), .. } => {}
         Message::DownloadDocument(address) => {
             if state.document_job.is_none()
-                && let Some(document) = viewable_media(state, address)
+                && state.open_chat_id == Some(address.chat_id)
+                && let Some(message) = state.referenceable_message(address.message_id)
+                && message.can_save
+                && !message.media_protected
+                && let Some(document) = message
+                    .media
+                    .as_ref()
+                    .filter(|media| !media.hidden)
                     .and_then(|media| media.document.as_deref())
-                    .filter(|document| document.file_id.is_some())
-                    .cloned()
+                && let Some(file_id) = document.file_id
             {
+                let total = document.size;
                 let request_id = state.action_request_id();
                 let (cancel, cancellation) = watch::channel(());
                 state.document_result = None;
@@ -1405,7 +1412,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     request_id,
                     progress: DownloadProgress {
                         downloaded: 0,
-                        total: document.size,
+                        total,
                     },
                     cancel: Some(cancel),
                 });
@@ -1413,7 +1420,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::perform(
                     async move {
                         backend
-                            .download_document(request_id, document, cancellation)
+                            .download_document(request_id, address, file_id, cancellation)
                             .await
                     },
                     move |result| Message::DocumentQueued { request_id, result },
@@ -1884,6 +1891,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     is_text: true,
                     media: None,
                     media_protected: false,
+                    can_save: true,
                     is_edited: false,
                     spoilers_revealed: false,
                     reply,
@@ -3765,6 +3773,7 @@ mod tests {
             is_text: true,
             media: None,
             media_protected: false,
+            can_save: true,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,

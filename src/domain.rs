@@ -674,6 +674,7 @@ pub struct ChatMessage {
     pub is_text: bool,
     pub media: Option<MediaPreview>,
     pub media_protected: bool,
+    pub can_save: bool,
     pub is_edited: bool,
     pub spoilers_revealed: bool,
     pub reply: Option<Box<MessageReply>>,

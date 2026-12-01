@@ -44,6 +44,7 @@ pub(super) fn layout_signature(
         .and_then(|media| media.document.as_ref())
     {
         document.hash(&mut hash);
+        message.can_save.hash(&mut hash);
         document_status
             .as_ref()
             .map(std::mem::discriminant)
@@ -111,7 +112,10 @@ pub(super) fn view<'a>(
             document_row(
                 document,
                 address,
-                message.can_reference && !media.hidden && !message.media_protected,
+                message.can_reference
+                    && message.can_save
+                    && !media.hidden
+                    && !message.media_protected,
                 document_status.unwrap_or(DocumentStatus::Ready),
             )
         } else {
@@ -647,6 +651,7 @@ mod tests {
             is_text: true,
             media: None,
             media_protected: false,
+            can_save: true,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,

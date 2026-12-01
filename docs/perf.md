@@ -444,8 +444,9 @@ hour remains to be measured.
 
 ## Document downloads (Phase 8.3)
 
-Only explicit downloads are queued. One transfer can run at a time, with
-progress checks while it is active. Saving uses a 64 KiB buffer in a blocking
+Only explicit downloads are queued. The worker rechecks the message’s save
+permission before starting the transfer. One transfer can run at a time,
+with progress checks while it is active. Saving uses a 64 KiB buffer in a blocking
 worker and publishes the finished file without overwriting an existing name.
 This slice adds no periodic work when idle. Authenticated Test DC download
 latency and RSS after login, opening a chat, and one hour remain unmeasured.
@@ -482,3 +483,23 @@ message's styled runs and stores one target per clickable range, including
 on edited captions. The app runs at most one browser launcher and keeps one
 current Telegram link lookup. Authenticated Test DC link latency and RSS
 after login, opening a chat, and one hour remain unmeasured.
+
+### Synthetic scroll check after phases 8.3 and 9
+
+Compared the previous main revision (`1598c00`) with the desktop integration
+changes on the same Linux host using Rust stable 1.98 and the release
+tiny-skia fixture. Each revision ran three times with 250 synthetic messages
+and 50 frames. Values are the median of the three runs.
+
+| Metric | Previous main | Desktop integration |
+| --- | ---: | ---: |
+| Total frame p50 | 10.125 ms | 10.202 ms |
+| Total frame p95 | 11.661 ms | 11.686 ms |
+| Layout p50 | 0.373 ms | 0.381 ms |
+| RSS at end | 15,196 KiB | 15,540 KiB |
+| Peak RSS | 21,680 KiB | 21,896 KiB |
+| Maximum history children including spacers | 14 | 14 |
+
+The fixture measures scrolling through synthetic history. An authenticated
+Test DC session is still needed for after-login, open-chat, and one-hour RSS
+and for live feature response times.

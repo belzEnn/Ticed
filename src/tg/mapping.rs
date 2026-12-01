@@ -351,6 +351,7 @@ pub(super) fn chat_message(
         is_text,
         media,
         media_protected,
+        can_save: message.can_be_saved,
         is_edited: message.edit_date > 0,
         spoilers_revealed: false,
         reply,
@@ -462,19 +463,9 @@ fn display_content(content: MessageContent, media_protected: bool) -> MessageBod
             (message.caption, Some(preview))
         }
         MessageContent::MessageDocument(message) => {
-            let document = message.document;
-            let file = document.document;
             let mut preview =
                 media_preview(MediaKind::Document, None, media_protected, false, None);
-            preview.document = Some(Box::new(Document {
-                file_id: (!media_protected && downloadable_file(&file)).then_some(file.id),
-                name: if document.file_name.trim().is_empty() {
-                    "Document".into()
-                } else {
-                    document.file_name.into_boxed_str()
-                },
-                size: known_file_size(&file),
-            }));
+            preview.document = Some(Box::new(document_info(message.document, !media_protected)));
             (message.caption, Some(preview))
         }
         MessageContent::MessageSticker(message) => {
@@ -511,6 +502,34 @@ fn display_content(content: MessageContent, media_protected: bool) -> MessageBod
         is_text: media.is_none(),
         media,
     }
+}
+
+fn document_info(document: tdlib_rs::types::Document, allowed: bool) -> Document {
+    let file = document.document;
+    Document {
+        file_id: (allowed && downloadable_file(&file)).then_some(file.id),
+        name: if document.file_name.trim().is_empty() {
+            "Document".into()
+        } else {
+            document.file_name.into_boxed_str()
+        },
+        size: known_file_size(&file),
+    }
+}
+
+pub(super) fn document_for_save(
+    message: tdlib_rs::enums::Message,
+    expected_file_id: i32,
+) -> Option<Document> {
+    let tdlib_rs::enums::Message::Message(message) = message;
+    if !message.can_be_saved || message.self_destruct_type.is_some() {
+        return None;
+    }
+    let MessageContent::MessageDocument(message) = message.content else {
+        return None;
+    };
+    let document = document_info(message.document, true);
+    (document.file_id == Some(expected_file_id)).then_some(document)
 }
 
 fn media_preview(

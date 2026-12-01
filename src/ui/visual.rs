@@ -343,6 +343,7 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         is_text: true,
         media: None,
         media_protected: false,
+        can_save: true,
         is_edited: false,
         spoilers_revealed: false,
         reply: None,

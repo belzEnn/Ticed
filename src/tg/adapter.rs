@@ -25,10 +25,10 @@ use tracing::{error, info, warn};
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage, ChatPageAnchor,
-    ChatPageQuery, ConversationTarget, DeleteScope, Document, DownloadProgress, HistoryEdge,
-    HistoryLocation, HistoryWindow, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES,
-    MediaFormat, MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
-    MessageAddress, SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
+    ChatPageQuery, ConversationTarget, DeleteScope, DownloadProgress, HistoryEdge, HistoryLocation,
+    HistoryWindow, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat,
+    MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
+    SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
     VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
     VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
 };
@@ -118,7 +118,8 @@ enum BackendCommand {
     },
     DownloadDocument {
         request_id: u64,
-        document: Document,
+        address: MessageAddress,
+        file_id: i32,
         cancel: watch::Receiver<()>,
     },
     MarkRead {
@@ -495,12 +496,14 @@ impl Adapter {
     pub(crate) async fn download_document(
         &self,
         request_id: u64,
-        document: Document,
+        address: MessageAddress,
+        file_id: i32,
         cancel: watch::Receiver<()>,
     ) -> Result<(), AdapterCommandError> {
         self.send_command(BackendCommand::DownloadDocument {
             request_id,
-            document,
+            address,
+            file_id,
             cancel,
         })
         .await
@@ -921,13 +924,13 @@ async fn run_supervisor(
                         }).await;
                     }
                 }
-                Some(BackendCommand::DownloadDocument { request_id, document, cancel }) => {
+                Some(BackendCommand::DownloadDocument { request_id, address, file_id, cancel }) => {
                     let updates = events.clone();
                     background_requests.spawn(async move {
                         let result = if client_closed {
                             Err("Telegram is unavailable.")
                         } else {
-                            download_document(client_id, request_id, document, cancel, &updates).await
+                            download_document(client_id, request_id, address, file_id, cancel, &updates).await
                         };
                         BackendEvent::DocumentFinished { request_id, result }
                     });
@@ -2224,14 +2227,21 @@ async fn download_file(
 async fn download_document(
     client_id: i32,
     request_id: u64,
-    document: Document,
+    address: MessageAddress,
+    file_id: i32,
     mut cancel: watch::Receiver<()>,
     events: &mpsc::Sender<BackendEvent>,
 ) -> Result<(), &'static str> {
-    let file_id = document.file_id.ok_or("This document is unavailable.")?;
-    if cancel.has_changed().is_err() {
-        return Err("Download cancelled.");
-    }
+    let unavailable = "This document is unavailable.";
+    let message = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err("Download cancelled."),
+        result = tokio::time::timeout(MEDIA_DOWNLOAD_TIMEOUT,
+            tdlib_rs::functions::get_message(address.chat_id, address.message_id, client_id)
+        ) => result.map_err(|_| unavailable)?.map_err(|_| unavailable)?,
+    };
+    let document = mapping::document_for_save(message, file_id)
+        .ok_or("This document can no longer be saved.")?;
     let downloaded = tokio::select! {
         biased;
         _ = cancel.changed() => Err("Download cancelled."),
@@ -2247,17 +2257,22 @@ async fn download_document(
         .await;
     }
     let source = downloaded?;
-    tokio::task::spawn_blocking(move || save_document(&source, &document.name, &cancel))
-        .await
-        .map_err(|_| "Could not save the document.")?
+    tokio::task::spawn_blocking(move || {
+        let directory = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+            .ok_or("No downloads directory is available.")?;
+        save_document(&directory, &source, &document.name, &cancel)
+    })
+    .await
+    .map_err(|_| "Could not save the document.")?
 }
 
 fn save_document(
+    directory: &Path,
     source: &Path,
     name: &str,
     cancel: &watch::Receiver<()>,
 ) -> Result<(), &'static str> {
-    let directory = dirs::download_dir().ok_or("No downloads directory is available.")?;
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let name = match name {
         "." | ".." | "" => "Document",
@@ -2271,7 +2286,7 @@ fn save_document(
     if cancel.has_changed().is_err() {
         return Err(cancelled);
     }
-    std::fs::create_dir_all(&directory).map_err(|_| error)?;
+    std::fs::create_dir_all(directory).map_err(|_| error)?;
     let mut source = std::fs::File::open(source).map_err(|_| error)?;
     let mut output = std::fs::File::create_new(&temporary).map_err(|_| error)?;
     let result = (|| {
@@ -2592,6 +2607,33 @@ async fn configure_tdlib(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_documents_sanitizes_names_and_preserves_existing_files() {
+        let nonce = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("tg-doc-save-test-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        let downloads = root.join("Downloads");
+        std::fs::write(&source, b"new contents").unwrap();
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::write(downloads.join("report.txt"), b"original contents").unwrap();
+        let (cancel, cancellation) = watch::channel(());
+        save_document(&downloads, &source, "../report.txt", &cancellation).unwrap();
+        assert_eq!(
+            std::fs::read(downloads.join("report.txt")).unwrap(),
+            b"original contents"
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("report (1).txt")).unwrap(),
+            b"new contents"
+        );
+        drop(cancel);
+        assert!(save_document(&downloads, &source, "report.txt", &cancellation).is_err());
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     #[ignore = "requires system ffmpeg for a generated MP4 fixture"]
