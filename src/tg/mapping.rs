@@ -1,18 +1,20 @@
 //! Conversions from TDLib updates into shared application events.
 
-use std::{borrow::Cow, cmp::Reverse};
+use std::{borrow::Cow, cmp::Reverse, sync::Arc};
 
 use tdlib_rs::{
     enums::{
         AuthorizationState as TdAuthorizationState, ChatList as TdChatList, MessageContent,
-        MessageOrigin, MessageReplyTo, TextEntityType, Update,
+        MessageOrigin, MessageReplyTo, TextEntityType, ThumbnailFormat, Update,
     },
-    types::{Chat, FormattedText, TextEntity},
+    types::{Chat, File, FormattedText, Minithumbnail, TextEntity, Thumbnail},
 };
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatMessage, ChatSummary, MessageActions, MessageAddress,
-    MessagePreview, MessageReply, TextRun, TextStyle, conceal_spoilers,
+    AuthorizationState, BackendEvent, ChatMessage, ChatSummary, MEDIA_MAX_EDGE,
+    MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
+    MediaSource, MessageActions, MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle,
+    conceal_spoilers,
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -116,7 +118,22 @@ fn formatted_preview(formatted: &FormattedText) -> Cow<'_, str> {
 fn preview_text(content: &MessageContent) -> Cow<'_, str> {
     match content {
         MessageContent::MessageText(message) => formatted_preview(&message.text),
+        MessageContent::MessagePhoto(message) => {
+            caption_preview(&message.caption, MediaKind::Photo)
+        }
+        MessageContent::MessageAnimation(message) => {
+            caption_preview(&message.caption, MediaKind::Gif)
+        }
+        MessageContent::MessageSticker(_) => Cow::Borrowed(MediaKind::Sticker.label()),
         _ => Cow::Borrowed("Unsupported message"),
+    }
+}
+
+fn caption_preview(caption: &FormattedText, kind: MediaKind) -> Cow<'_, str> {
+    if caption.text.trim().is_empty() {
+        Cow::Borrowed(kind.label())
+    } else {
+        formatted_preview(caption)
     }
 }
 
@@ -156,7 +173,8 @@ pub(super) fn chat_message(
         };
         MessagePreview::snippet(name)
     });
-    let (text, text_runs, is_text) = display_content(message.content);
+    let media_protected = message.self_destruct_type.is_some();
+    let (text, text_runs, is_text, media) = display_content(message.content, media_protected);
     ChatMessage {
         id: message.id,
         date: message.date,
@@ -166,6 +184,8 @@ pub(super) fn chat_message(
         is_outgoing: message.is_outgoing,
         can_reference: message.sending_state.is_none(),
         is_text,
+        media,
+        media_protected,
         is_edited: message.edit_date > 0,
         spoilers_revealed: false,
         reply,
@@ -173,15 +193,160 @@ pub(super) fn chat_message(
     }
 }
 
-fn display_content(content: MessageContent) -> (String, Box<[TextRun]>, bool) {
-    match content {
-        MessageContent::MessageText(message) => {
-            let FormattedText { text, entities } = message.text;
-            let runs = text_runs(&text, &entities);
-            (text, runs, true)
+fn display_content(
+    content: MessageContent,
+    media_protected: bool,
+) -> (String, Box<[TextRun]>, bool, Option<MediaPreview>) {
+    let (caption, media) = match content {
+        MessageContent::MessageText(message) => (message.text, None),
+        MessageContent::MessagePhoto(message) => {
+            let photo = message.photo;
+            let dimensions = photo
+                .sizes
+                .iter()
+                .filter_map(|size| dimensions(size.width, size.height))
+                .max_by_key(|&(width, height)| u64::from(width) * u64::from(height))
+                .or_else(|| {
+                    photo
+                        .minithumbnail
+                        .as_ref()
+                        .and_then(|thumb| dimensions(thumb.width, thumb.height))
+                });
+            let hidden = media_protected || message.has_spoiler || message.is_secret;
+            let source = if hidden {
+                None
+            } else {
+                photo
+                    .sizes
+                    .iter()
+                    .filter_map(|size| {
+                        let (width, height) = dimensions_of_thumbnail(size.width, size.height)?;
+                        let source = thumbnail_file(&size.photo, MediaFormat::Jpeg)?;
+                        Some((width * height, source))
+                    })
+                    .max_by_key(|(area, _)| *area)
+                    .map(|(_, source)| source)
+                    .or_else(|| inline_jpeg(photo.minithumbnail))
+            };
+            (
+                message.caption,
+                Some(media_preview(
+                    MediaKind::Photo,
+                    dimensions,
+                    hidden,
+                    message.show_caption_above_media,
+                    source,
+                )),
+            )
         }
-        _ => ("Unsupported message".into(), Box::default(), false),
+        MessageContent::MessageAnimation(message) => {
+            let animation = message.animation;
+            let dimensions = dimensions(animation.width, animation.height).or_else(|| {
+                let thumbnail = animation.thumbnail.as_ref()?;
+                dimensions(thumbnail.width, thumbnail.height)
+            });
+            let hidden = media_protected || message.has_spoiler || message.is_secret;
+            let source = if hidden {
+                None
+            } else {
+                static_thumbnail(animation.thumbnail.as_ref())
+                    .or_else(|| inline_jpeg(animation.minithumbnail))
+            };
+            (
+                message.caption,
+                Some(media_preview(
+                    MediaKind::Gif,
+                    dimensions,
+                    hidden,
+                    message.show_caption_above_media,
+                    source,
+                )),
+            )
+        }
+        MessageContent::MessageSticker(message) => {
+            let sticker = message.sticker;
+            let source = (!media_protected)
+                .then(|| static_thumbnail(sticker.thumbnail.as_ref()))
+                .flatten();
+            (
+                FormattedText::default(),
+                Some(media_preview(
+                    MediaKind::Sticker,
+                    dimensions(sticker.width, sticker.height),
+                    media_protected,
+                    false,
+                    source,
+                )),
+            )
+        }
+        _ => return ("Unsupported message".into(), Box::default(), false, None),
+    };
+    let runs = text_runs(&caption.text, &caption.entities);
+    (caption.text, runs, media.is_none(), media)
+}
+
+fn media_preview(
+    kind: MediaKind,
+    dimensions: Option<(u32, u32)>,
+    hidden: bool,
+    caption_above: bool,
+    source: Option<MediaSource>,
+) -> MediaPreview {
+    let (width, height) = dimensions.unwrap_or((4, 3));
+    MediaPreview {
+        kind,
+        width,
+        height,
+        hidden,
+        caption_above,
+        source,
     }
+}
+
+fn dimensions(width: i32, height: i32) -> Option<(u32, u32)> {
+    (width > 0 && height > 0).then_some((width as u32, height as u32))
+}
+
+fn dimensions_of_thumbnail(width: i32, height: i32) -> Option<(u32, u32)> {
+    dimensions(width, height).filter(|&(width, height)| width.max(height) <= MEDIA_MAX_EDGE)
+}
+
+fn thumbnail_file(file: &File, format: MediaFormat) -> Option<MediaSource> {
+    let bytes = if file.size > 0 {
+        file.size
+    } else {
+        file.expected_size
+    };
+    (file.id > 0
+        && (file.local.can_be_downloaded || file.local.is_downloading_completed)
+        && (0..=MEDIA_MAX_FILE_BYTES as i64).contains(&bytes))
+    .then_some(MediaSource::Thumbnail {
+        id: file.id,
+        format,
+    })
+}
+
+fn static_thumbnail(thumbnail: Option<&Thumbnail>) -> Option<MediaSource> {
+    let thumbnail = thumbnail?;
+    let format = match thumbnail.format {
+        ThumbnailFormat::Jpeg => MediaFormat::Jpeg,
+        ThumbnailFormat::Webp => MediaFormat::Webp,
+        _ => return None,
+    };
+    dimensions_of_thumbnail(thumbnail.width, thumbnail.height)?;
+    thumbnail_file(&thumbnail.file, format)
+}
+
+fn inline_jpeg(thumbnail: Option<Minithumbnail>) -> Option<MediaSource> {
+    let thumbnail = thumbnail?;
+    (!thumbnail.data.is_empty() && thumbnail.data.len() <= MEDIA_MAX_INLINE_BYTES)
+        .then(|| MediaSource::InlineJpeg(Arc::from(thumbnail.data)))
+}
+
+pub(super) fn completed_thumbnail_path(file: tdlib_rs::enums::File) -> Option<String> {
+    let tdlib_rs::enums::File::File(file) = file;
+    (file.local.is_downloading_completed && file.size <= MEDIA_MAX_FILE_BYTES as i64)
+        .then_some(file.local.path)
 }
 
 fn entity_style(kind: &TextEntityType) -> Option<TextStyle> {
@@ -308,7 +473,7 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
             last_read_message_id: update.last_read_outbox_message_id,
         }),
         Update::MessageContent(update) => {
-            let (text, text_runs, is_text) = display_content(update.new_content);
+            let (text, text_runs, is_text, media) = display_content(update.new_content, false);
             Some(BackendEvent::MessageContentChanged {
                 address: MessageAddress {
                     chat_id: update.chat_id,
@@ -317,6 +482,7 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
                 text,
                 text_runs,
                 is_text,
+                media,
             })
         }
         Update::MessageEdited(update) if update.edit_date > 0 => {
@@ -435,6 +601,100 @@ pub(super) fn authorization_error(message: String) -> String {
 mod tests {
     use super::*;
     use tdlib_rs::types::UpdateDeleteMessages;
+
+    #[test]
+    fn photos_pick_a_bounded_variant_and_keep_spoilers_hidden() {
+        use tdlib_rs::types::{LocalFile, MessagePhoto, Photo, PhotoSize};
+
+        let variant = |id, edge, size| PhotoSize {
+            width: edge,
+            height: edge / 2,
+            photo: File {
+                id,
+                size,
+                local: LocalFile {
+                    can_be_downloaded: true,
+                    ..LocalFile::default()
+                },
+                ..File::default()
+            },
+            ..PhotoSize::default()
+        };
+        let mut photo = MessagePhoto {
+            photo: Photo {
+                sizes: vec![
+                    variant(1, 90, 8_000),
+                    variant(2, 320, 64_000),
+                    variant(3, 640, 80_000),
+                    variant(4, 300, 160_000),
+                ],
+                ..Photo::default()
+            },
+            caption: FormattedText {
+                text: "Caption".into(),
+                entities: Vec::new(),
+            },
+            show_caption_above_media: true,
+            has_spoiler: false,
+            is_secret: false,
+        };
+        let (caption, _, is_text, media) =
+            display_content(MessageContent::MessagePhoto(photo.clone()), false);
+        let media = media.unwrap();
+        assert_eq!(caption, "Caption");
+        assert!(!is_text);
+        assert!(media.caption_above);
+        assert_eq!(
+            media.source,
+            Some(MediaSource::Thumbnail {
+                id: 2,
+                format: MediaFormat::Jpeg
+            })
+        );
+
+        photo.has_spoiler = true;
+        let (_, _, _, media) = display_content(MessageContent::MessagePhoto(photo), false);
+        let media = media.unwrap();
+        assert!(media.hidden);
+        assert!(media.source.is_none());
+    }
+
+    #[test]
+    fn gifs_use_the_inline_image_when_tdlib_only_has_an_mp4_thumbnail() {
+        use tdlib_rs::types::{Animation, MessageAnimation};
+        let (_, _, _, media) = display_content(
+            MessageContent::MessageAnimation(MessageAnimation {
+                animation: Animation {
+                    thumbnail: Some(Thumbnail {
+                        format: ThumbnailFormat::Mpeg4,
+                        width: 160,
+                        height: 90,
+                        file: File::default(),
+                    }),
+                    minithumbnail: Some(Minithumbnail {
+                        width: 16,
+                        height: 9,
+                        data: "YWJj".into(),
+                    }),
+                    duration: 2,
+                    width: 160,
+                    height: 90,
+                    file_name: String::new(),
+                    mime_type: "video/mp4".into(),
+                    has_stickers: false,
+                    animation: File::default(),
+                },
+                caption: FormattedText::default(),
+                show_caption_above_media: false,
+                has_spoiler: false,
+                is_secret: false,
+            }),
+            false,
+        );
+        let media = media.unwrap();
+        assert_eq!(media.kind, MediaKind::Gif);
+        assert!(matches!(media.source, Some(MediaSource::InlineJpeg(_))));
+    }
 
     #[test]
     fn cache_eviction_is_not_a_message_deletion() {
@@ -594,6 +854,7 @@ mod tests {
                     },
                 ]),
                 is_text: true,
+                media: None,
             })
         );
     }

@@ -406,3 +406,22 @@ with matching fonts installed, and profile the remaining first-layout cost.
 The prior renderer decision remains in
 [0002-renderer.md](decisions/0002-renderer.md). See the
 [investigation](performance-investigation.md) for causal checks and limits.
+
+
+## Static media previews (Phase 8.2)
+
+Only intersecting history rows request preview images, with up to 12 distinct
+sources in the viewport and two requests in flight. Remote files and local
+reads are limited to 128 KiB per thumbnail. JPEG and WebP decoding runs off
+the UI thread and is limited to 320 × 320 pixels. A full cache holds at most
+4.69 MiB of RGBA data. Tiny-skia may hold a separate raster copy for rendering.
+Switching chats discards the application's preview cache. TDLib manages
+thumbnail files on disk.
+
+The existing headless text-history check with 250 messages reported 0.248 ms
+per layout-and-draw iteration and 15,836 KiB RSS in one run with the feature
+compiled in. The media rendering test confirmed that a decoded preview paints
+without changing the placeholder's layout bounds.
+
+Authenticated test-DC RSS after login, after opening a media chat, and after an
+hour remains to be measured.

@@ -4,7 +4,9 @@ use super::message;
 use crate::ui::theme::{appearance, colors, metrics as m};
 use crate::{
     app::{self, HistoryScrollDirection},
-    domain::{ChatMessage, ChatSummary, HistoryEdge, MessageAddress},
+    domain::{
+        ChatMessage, ChatSummary, HistoryEdge, MEDIA_VISIBLE_LIMIT, MediaSource, MessageAddress,
+    },
 };
 use iced::{
     Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
@@ -29,7 +31,7 @@ pub(in crate::ui) fn view<'a>(
 
     container(Element::new(History {
         content: scrollable(column![]).into(),
-        read: None,
+        visible: None,
         source: Some(HistorySource { state, chat }),
         geometry: Geometry::default(),
     }))
@@ -68,7 +70,7 @@ pub(super) enum HistoryEvent {
 // testing inside it and attach the original window position to the menu event.
 struct History<'a> {
     content: Element<'a, HistoryEvent>,
-    read: Option<VisibleHistory<'a>>,
+    visible: Option<VisibleHistory<'a>>,
     source: Option<HistorySource<'a>>,
     geometry: Geometry,
 }
@@ -90,6 +92,7 @@ struct HistoryViewport {
     reported: Option<(f32, f32, f32)>,
     scroll_direction: Option<HistoryScrollDirection>,
     visible_ids: Vec<i64>,
+    reported_media: Vec<MediaSource>,
     has_status: bool,
 }
 
@@ -216,7 +219,11 @@ impl<'a> History<'a> {
             let grouped = index
                 .checked_sub(1)
                 .is_some_and(|previous| continues_group(&messages[previous], entry, private_chat));
-            let mut row = message::view(source.chat, entry, link, grouped);
+            let preview = entry
+                .media
+                .as_ref()
+                .and_then(|media| source.state.media_image(media));
+            let mut row = message::view(source.chat, entry, link, grouped, preview);
             let signature = message::layout_signature(source.chat, entry, grouped);
             let measurement = state.heights.entry(entry.id);
             if let std::collections::hash_map::Entry::Occupied(cached) = &measurement
@@ -338,15 +345,12 @@ impl<'a> History<'a> {
             .id(app::CHAT_HISTORY_SCROLL_ID)
             .height(iced::Shrink)
             .into();
-        self.read = source
-            .state
-            .read_after(source.chat)
-            .map(|after| VisibleHistory {
-                chat_id: source.chat.id,
-                after,
-                first_message: 1 + usize::from(has_status),
-                messages: &messages[start..end],
-            });
+        self.visible = Some(VisibleHistory {
+            chat_id: source.chat.id,
+            after: source.state.read_after(source.chat),
+            first_message: 1 + usize::from(has_status),
+            messages: &messages[start..end],
+        });
         if state.anchor.is_some() {
             offsets[anchor_index] + inset
         } else {
@@ -420,7 +424,7 @@ fn measure_height(
 
 struct VisibleHistory<'a> {
     chat_id: i64,
-    after: i64,
+    after: Option<i64>,
     first_message: usize,
     messages: &'a [ChatMessage],
 }
@@ -464,12 +468,45 @@ impl Operation for ScrollTranslation {
 }
 
 impl VisibleHistory<'_> {
+    fn media_sources(
+        &self,
+        content: Layout<'_>,
+        viewport: Rectangle,
+        scroll_y: f32,
+    ) -> Vec<MediaSource> {
+        let mut sources = Vec::new();
+        for (message, row) in self
+            .messages
+            .iter()
+            .zip(content.children().skip(self.first_message))
+        {
+            let bounds = row.bounds() - Vector::new(0.0, scroll_y);
+            if bounds.y >= viewport.y + viewport.height {
+                break;
+            }
+            if bounds.y + bounds.height > viewport.y
+                && let Some(source) = message
+                    .media
+                    .as_ref()
+                    .and_then(|media| media.source.as_ref())
+                && !sources.contains(source)
+            {
+                sources.push(source.clone());
+                if sources.len() == MEDIA_VISIBLE_LIMIT {
+                    break;
+                }
+            }
+        }
+        sources
+    }
+
     fn boundary(
         &self,
         content: Layout<'_>,
         viewport: Rectangle,
         scroll_y: f32,
     ) -> Option<MessageAddress> {
+        let after = self.after?;
         let row_bottom = |index| {
             let row = content.child(self.first_message + index).bounds();
             row.y + row.height - scroll_y
@@ -491,9 +528,7 @@ impl VisibleHistory<'_> {
             .rev()
             .take_while(|&index| row_bottom(index) > viewport.y)
             .map(|index| &self.messages[index])
-            .filter(|message| {
-                message.can_reference && !message.is_outgoing && message.id > self.after
-            })
+            .filter(|message| message.can_reference && !message.is_outgoing && message.id > after)
             .map(|message| message.id)
             .max()?;
 
@@ -699,12 +734,22 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             }
         }
         if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
-            && let Some(read) = &self.read
+            && let Some(rows) = &self.visible
             && let Some(visible) = layout.bounds().intersection(viewport)
             && let Some(content) = layout.children().next()
-            && let Some(address) = read.boundary(content, visible, scroll.value.y)
         {
-            shell.publish(app::Message::HistoryReadBoundary(address));
+            if let Some(address) = rows.boundary(content, visible, scroll.value.y) {
+                shell.publish(app::Message::HistoryReadBoundary(address));
+            }
+            let state = tree.state.downcast_mut::<HistoryViewport>();
+            let sources = rows.media_sources(content, visible, scroll.value.y);
+            if state.reported_media != sources {
+                state.reported_media.clone_from(&sources);
+                shell.publish(app::Message::VisibleMediaChanged {
+                    chat_id: rows.chat_id,
+                    sources,
+                });
+            }
         }
     }
 }
@@ -736,6 +781,8 @@ mod tests {
             is_outgoing: false,
             can_reference: true,
             is_text: true,
+            media: None,
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,
@@ -791,6 +838,8 @@ mod tests {
             is_outgoing: false,
             can_reference: true,
             is_text: true,
+            media: None,
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,
@@ -840,6 +889,7 @@ mod tests {
                 text: "Shortened message".into(),
                 text_runs: Box::default(),
                 is_text: true,
+                media: None,
             }),
         ));
         let mut widget = view(&app, Some(&chat));
@@ -978,6 +1028,8 @@ mod tests {
             is_outgoing: false,
             can_reference: true,
             is_text: true,
+            media: None,
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,
@@ -1021,7 +1073,7 @@ mod tests {
                 .id(app::CHAT_HISTORY_SCROLL_ID)
                 .height(Fill)
                 .into(),
-            read: None,
+            visible: None,
             source: None,
             geometry: Geometry::default(),
         };
@@ -1066,7 +1118,8 @@ mod tests {
     }
 
     #[test]
-    fn read_boundary_uses_the_scrolled_viewport_and_excludes_incomplete_rows() {
+    fn visible_history_reports_intersecting_media_and_only_fully_read_rows() {
+        use crate::domain::{MediaFormat, MediaKind, MediaPreview};
         use iced::{
             Font, Pixels,
             advanced::{
@@ -1076,6 +1129,10 @@ mod tests {
         };
         use std::time::Instant;
 
+        let source = |id| MediaSource::Thumbnail {
+            id,
+            format: MediaFormat::Jpeg,
+        };
         let messages = [1, 2, 3, 4].map(|id| ChatMessage {
             id,
             date: 0,
@@ -1084,7 +1141,16 @@ mod tests {
             text_runs: Box::default(),
             is_outgoing: id == 3,
             can_reference: true,
-            is_text: true,
+            is_text: false,
+            media: Some(MediaPreview {
+                kind: MediaKind::Photo,
+                width: 60,
+                height: 60,
+                hidden: false,
+                caption_above: false,
+                source: Some(source(id as i32)),
+            }),
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,
@@ -1103,9 +1169,9 @@ mod tests {
                 .id(app::CHAT_HISTORY_SCROLL_ID)
                 .height(Fill)
                 .into(),
-            read: Some(VisibleHistory {
+            visible: Some(VisibleHistory {
                 chat_id: 17,
-                after: 0,
+                after: Some(0),
                 first_message: 1,
                 messages: &messages,
             }),
@@ -1118,7 +1184,11 @@ mod tests {
         let node = history.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
         let layout = Layout::new(&node);
 
-        for (offset, expected) in [(0.0, Some(1)), (80.0, Some(2)), (150.0, None)] {
+        for (offset, expected, visible) in [
+            (0.0, Some(1), [1, 2]),
+            (80.0, Some(2), [2, 3]),
+            (150.0, None, [3, 4]),
+        ] {
             history.operate(
                 &mut tree,
                 layout,
@@ -1151,6 +1221,16 @@ mod tests {
                     _ => None,
                 }),
                 expected,
+            );
+            assert_eq!(
+                events.iter().find_map(|message| match message {
+                    app::Message::VisibleMediaChanged {
+                        chat_id: 17,
+                        sources,
+                    } => Some(sources.as_slice()),
+                    _ => None,
+                }),
+                Some(visible.map(source).as_slice()),
             );
         }
     }

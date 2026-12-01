@@ -1,13 +1,14 @@
 use super::{delivery_mark, history::HistoryEvent, time_label};
 use crate::domain::{
-    ChatMessage, ChatSummary, MessageAddress, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
+    ChatMessage, ChatSummary, MediaPreview, MessageAddress, TextRun, TextStyle, conceal_spoilers,
+    spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
-    Color, Element, Fill, Font,
+    Color, ContentFit, Element, Fill, Font,
     alignment::Horizontal,
     font,
-    widget::{column, container, mouse_area, rich_text, row, span, text},
+    widget::{column, container, image, mouse_area, rich_text, row, span, text},
 };
 use std::{
     borrow::Cow,
@@ -24,6 +25,11 @@ pub(super) fn layout_signature(chat: &ChatSummary, message: &ChatMessage, groupe
     message.spoilers_revealed.hash(&mut hash);
     message.is_outgoing.hash(&mut hash);
     message.is_text.hash(&mut hash);
+    message
+        .media
+        .as_ref()
+        .map(|media| (media.kind, media.width, media.height, media.caption_above))
+        .hash(&mut hash);
     message.is_edited.hash(&mut hash);
     message.date.hash(&mut hash);
     message.forwarded_from.hash(&mut hash);
@@ -37,12 +43,13 @@ pub(super) fn view<'a>(
     message: &'a ChatMessage,
     link: Color,
     grouped: bool,
+    preview: Option<&image::Handle>,
 ) -> Element<'a, HistoryEvent> {
     let address = MessageAddress {
         chat_id: chat.id,
         message_id: message.id,
     };
-    let content = if message.is_text {
+    let content = if message.is_text || message.media.is_some() {
         Content::Text {
             text: &message.text,
             runs: &message.text_runs,
@@ -71,18 +78,21 @@ pub(super) fn view<'a>(
         let (sender, snippet) = reply_text(reply);
         body = body.push(reply_preview(sender, snippet, iced::Shrink));
     }
-    let content = content.view(address, link);
     let check = outgoing_check_mark(message, chat.last_read_outbox_message_id);
-    if message.date > 0 || message.is_edited || check.is_some() {
-        body = body.push(
-            row![content, metadata(message, check)]
-                .spacing(m::GAP_INLINE)
-                .align_y(iced::alignment::Vertical::Bottom)
-                .wrap()
-                .vertical_spacing(m::GAP_TINY),
-        );
+    let meta = (message.date > 0 || message.is_edited || check.is_some())
+        .then(|| metadata(message, check));
+    if let Some(media) = &message.media {
+        if media.caption_above && !message.text.is_empty() {
+            body = body.push(content.view(address, link));
+        }
+        body = body.push(media_preview(media, preview));
+        if media.caption_above || message.text.is_empty() {
+            body = body.extend(meta);
+        } else {
+            body = body.push(content_with_metadata(content.view(address, link), meta));
+        }
     } else {
-        body = body.push(content);
+        body = body.push(content_with_metadata(content.view(address, link), meta));
     }
     let bubble = container(body)
         .style(move |theme| appearance::bubble(theme, outgoing))
@@ -116,6 +126,59 @@ pub(super) fn view<'a>(
         .into()
 }
 
+fn content_with_metadata<'a>(
+    content: Element<'a, HistoryEvent>,
+    metadata: Option<Element<'a, HistoryEvent>>,
+) -> Element<'a, HistoryEvent> {
+    match metadata {
+        Some(metadata) => row![content, metadata]
+            .spacing(m::GAP_INLINE)
+            .align_y(iced::alignment::Vertical::Bottom)
+            .wrap()
+            .vertical_spacing(m::GAP_TINY)
+            .into(),
+        None => content,
+    }
+}
+
+fn media_preview<'a>(
+    media: &MediaPreview,
+    preview: Option<&image::Handle>,
+) -> Element<'a, HistoryEvent> {
+    let aspect = (media.width as f32 / media.height as f32).clamp(0.25, 4.0);
+    let max_edge = if media.kind == crate::domain::MediaKind::Sticker {
+        112.0
+    } else {
+        240.0
+    };
+    let width = (max_edge * aspect.min(1.0)).max(80.0);
+    let height = (max_edge / aspect.max(1.0)).max(60.0);
+    let body: Element<'a, HistoryEvent> = if let Some(handle) = preview {
+        image(handle.clone())
+            .width(Fill)
+            .height(Fill)
+            .content_fit(ContentFit::Contain)
+            .into()
+    } else {
+        let label = if media.hidden {
+            "Hidden media"
+        } else {
+            media.kind.label()
+        };
+        text(label)
+            .size(ty::CAPTION)
+            .style(appearance::muted_text)
+            .into()
+    };
+    container(body)
+        .width(width)
+        .height(height)
+        .align_x(Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
+        .style(appearance::surface)
+        .into()
+}
+
 fn metadata<'a>(message: &ChatMessage, check: Option<&'static str>) -> Element<'a, HistoryEvent> {
     let prefix = if message.is_edited { "edited " } else { "" };
     let suffix = match check {
@@ -130,8 +193,7 @@ fn metadata<'a>(message: &ChatMessage, check: Option<&'static str>) -> Element<'
         .into()
 }
 
-// Match displayable content here. A future media view can reuse the row,
-// interaction and metadata once the domain exposes its data.
+#[derive(Clone, Copy)]
 enum Content<'a> {
     Text {
         text: &'a str,
@@ -305,6 +367,54 @@ mod tests {
     };
 
     #[test]
+    fn loaded_preview_draws_without_changing_its_layout_bounds() {
+        use crate::domain::MediaKind;
+        use iced::{
+            Pixels, Rectangle, Renderer, Size, Theme,
+            advanced::renderer::{self, Headless},
+        };
+
+        let media = MediaPreview {
+            kind: MediaKind::Photo,
+            width: 320,
+            height: 240,
+            hidden: false,
+            caption_above: false,
+            source: None,
+        };
+        let handle = image::Handle::from_rgba(1, 1, vec![255, 0, 255, 255]);
+        let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+        let size = Size::new(300.0, 260.0);
+        let limits = layout::Limits::new(Size::ZERO, size);
+        let mut placeholder = media_preview(&media, None);
+        let mut tree = Tree::new(&placeholder);
+        let before = placeholder
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut loaded = media_preview(&media, Some(&handle));
+        tree.diff(&loaded);
+        let after = loaded.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(before.size(), after.size());
+        assert_eq!(after.size(), Size::new(240.0, 180.0));
+
+        let theme = Theme::Light;
+        loaded.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(&after),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(size),
+        );
+        let pixels = renderer.screenshot(Size::new(300, 260), 1.0, Color::WHITE);
+        let center = 4 * (90 * 300 + 120);
+        assert_eq!(&pixels[center..center + 4], &[255, 0, 255, 255]);
+    }
+
+    #[test]
     fn only_confirmed_outgoing_messages_in_private_chats_show_checks() {
         let mut message = ChatMessage {
             id: 42,
@@ -315,6 +425,8 @@ mod tests {
             is_outgoing: true,
             can_reference: true,
             is_text: true,
+            media: None,
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,
@@ -374,6 +486,8 @@ mod tests {
             is_outgoing: false,
             can_reference: true,
             is_text: true,
+            media: None,
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,

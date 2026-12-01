@@ -1,6 +1,6 @@
 // Shared application types, independent of the backend and UI.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 /// Telegram authorization progress, independent of the selected backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +125,12 @@ pub enum BackendEvent {
         text: String,
         text_runs: Box<[TextRun]>,
         is_text: bool,
+        media: Option<MediaPreview>,
+    },
+    /// A requested preview finished downloading and decoding.
+    MediaPreviewLoaded {
+        request_id: u64,
+        pixels: Option<MediaPixels>,
     },
     /// Telegram marked a message as edited.
     MessageEdited(MessageAddress),
@@ -235,6 +241,72 @@ pub struct TextRun {
     pub style: TextStyle,
 }
 
+pub(crate) const MEDIA_MAX_EDGE: u32 = 320;
+pub(crate) const MEDIA_MAX_FILE_BYTES: u64 = 128 * 1024;
+pub(crate) const MEDIA_MAX_INLINE_BYTES: usize = 4096;
+pub(crate) const MEDIA_VISIBLE_LIMIT: usize = 12;
+
+/// The static image format of a remote thumbnail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaFormat {
+    Jpeg,
+    Webp,
+}
+
+/// Where an eligible preview image can be obtained.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MediaSource {
+    Thumbnail { id: i32, format: MediaFormat },
+    InlineJpeg(Arc<str>),
+}
+
+/// The chat attachment represented by a static preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Photo,
+    Gif,
+    Sticker,
+}
+
+impl MediaKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Photo => "Photo",
+            Self::Gif => "GIF",
+            Self::Sticker => "Sticker",
+        }
+    }
+}
+
+/// The display geometry and optional image source of a chat attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MediaPreview {
+    pub kind: MediaKind,
+    pub width: u32,
+    pub height: u32,
+    pub hidden: bool,
+    pub caption_above: bool,
+    pub source: Option<MediaSource>,
+}
+
+/// Bounded decoded RGBA data ready for the renderer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MediaPixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for MediaPixels {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MediaPixels")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A message row with backend-independent display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -247,10 +319,27 @@ pub struct ChatMessage {
     pub is_outgoing: bool,
     pub can_reference: bool,
     pub is_text: bool,
+    pub media: Option<MediaPreview>,
+    pub media_protected: bool,
     pub is_edited: bool,
     pub spoilers_revealed: bool,
     pub reply: Option<Box<MessageReply>>,
     pub forwarded_from: Option<Box<str>>,
+}
+
+impl ChatMessage {
+    /// Returns the caption or media label for compact conversation previews.
+    pub fn snippet(&self) -> Box<str> {
+        MessagePreview::content_snippet(&self.text, &self.text_runs, self.media.as_ref())
+    }
+
+    /// Returns the sender and snippet used when replying to this message.
+    pub fn reply_preview(&self) -> MessagePreview {
+        MessagePreview {
+            sender_name: Some(MessagePreview::snippet(&self.sender_name)),
+            text: self.snippet(),
+        }
+    }
 }
 
 /// Replaces hidden characters while keeping whitespace and line breaks.
@@ -313,6 +402,15 @@ impl MessagePreview {
             sender_name: Some(Self::snippet(sender_name)),
             text: Self::message_snippet(text, runs),
         }
+    }
+
+    pub fn content_snippet(text: &str, runs: &[TextRun], media: Option<&MediaPreview>) -> Box<str> {
+        if text.trim().is_empty()
+            && let Some(media) = media
+        {
+            return media.kind.label().into();
+        }
+        Self::message_snippet(text, runs)
     }
 
     pub fn message_snippet(text: &str, runs: &[TextRun]) -> Box<str> {

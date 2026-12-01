@@ -1,6 +1,6 @@
 use super::message::reply_preview;
+use crate::app;
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
-use crate::{app, domain::MessagePreview};
 use iced::{
     Element, Fill,
     keyboard::{Key, key::Named},
@@ -38,13 +38,8 @@ pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
     }
     if let Some(selection) = forward_selection {
         if let Some(source) = state.forward_message() {
-            conversation = conversation.push(
-                text(format!(
-                    "Forward message: {}",
-                    MessagePreview::message_snippet(&source.text, &source.text_runs)
-                ))
-                .size(ty::CAPTION),
-            );
+            conversation = conversation
+                .push(text(format!("Forward message: {}", source.snippet())).size(ty::CAPTION));
         }
         let destination = selection.destination.and_then(|id| state.chat(id));
         let caption = if state.forward_pending() {
@@ -97,7 +92,7 @@ pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
             .spacing(m::GAP),
         );
     } else if let Some(original) = state.reply_message() {
-        let snippet = MessagePreview::message_snippet(&original.text, &original.text_runs);
+        let snippet = original.snippet();
         conversation = conversation.push(
             row![
                 reply_preview(Some(&original.sender_name), snippet.into_string(), Fill),

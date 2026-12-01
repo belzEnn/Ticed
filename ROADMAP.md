@@ -149,8 +149,9 @@ measurements.
 ## 8. Media inside the budget
 
 - **8.1 Avatars.** ☐ Small avatars with a bounded LRU cache.
-- **8.2 Photos.** ☐ Thumbnails in rows, fullscreen viewer on click; nothing
-  downloads automatically.
+- **8.2 Static media previews.** ✅ Photos, GIFs and stickers show static
+  thumbnails in chat rows. Only visible rows request bounded thumbnails.
+  Opening media and playing animations are outside this slice.
 - **8.3 Files.** ☐ Document rows with explicit download; progress and cancel.
 
 ## 9.  Desktop integration

@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    io::{Cursor, Read},
     path::PathBuf,
     sync::{
         Arc,
@@ -12,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use base64::prelude::*;
 use iced::{Subscription, futures::SinkExt, stream};
 use thiserror::Error;
 use tokio::{
@@ -22,7 +24,8 @@ use tracing::{error, info, warn};
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, DeleteScope,
-    HistoryEdge, MAX_PENDING_SENDS, MessageAction, MessageAddress,
+    HistoryEdge, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels,
+    MediaSource, MessageAction, MessageAddress,
 };
 
 use super::mapping;
@@ -36,6 +39,7 @@ const CHAT_PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_HISTORY_LIMIT: usize = 50;
 const SENDER_NAME_CACHE_LIMIT: usize = 2 * CHAT_HISTORY_LIMIT;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(15);
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(8);
 const REPLY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Errors raised while starting the TDLib adapter.
@@ -69,6 +73,11 @@ enum BackendCommand {
     SubmitPassword(String),
     OpenChat(i64),
     LoadChatPage(ChatPageQuery),
+    LoadMediaPreview {
+        chat_id: i64,
+        request_id: u64,
+        source: MediaSource,
+    },
     MarkRead {
         address: MessageAddress,
         request_id: u64,
@@ -308,6 +317,21 @@ impl Adapter {
             message_id,
             text,
             reply_to,
+        })
+        .await
+    }
+
+    /// Queues a thumbnail request for the active chat.
+    pub(crate) async fn load_media_preview(
+        &self,
+        chat_id: i64,
+        request_id: u64,
+        source: MediaSource,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadMediaPreview {
+            chat_id,
+            request_id,
+            source,
         })
         .await
     }
@@ -565,6 +589,21 @@ async fn run_supervisor(
                         },
                     };
                     let _ = events.send(event).await;
+                }
+                Some(BackendCommand::LoadMediaPreview { chat_id, request_id, source }) => {
+                    if open_chat_id == Some(chat_id) && !client_closed {
+                        background_requests.spawn(async move {
+                            BackendEvent::MediaPreviewLoaded {
+                                request_id,
+                                pixels: load_media_preview(client_id, source).await,
+                            }
+                        });
+                    } else {
+                        let _ = events.send(BackendEvent::MediaPreviewLoaded {
+                            request_id,
+                            pixels: None,
+                        }).await;
+                    }
                 }
                 Some(BackendCommand::MarkRead { address, request_id }) => {
                     if open_chat_id == Some(address.chat_id) && !client_closed {
@@ -1247,6 +1286,79 @@ fn chat_page_range(query: ChatPageQuery, ids: &[i64]) -> std::ops::Range<usize> 
     offset..offset.saturating_add(query.limit)
 }
 
+async fn load_media_preview(client_id: i32, source: MediaSource) -> Option<MediaPixels> {
+    match source {
+        MediaSource::InlineJpeg(encoded) => tokio::task::spawn_blocking(move || {
+            decode_thumbnail(
+                BASE64_STANDARD.decode(encoded.as_bytes()).ok()?,
+                MediaFormat::Jpeg,
+            )
+        })
+        .await
+        .ok()?,
+        MediaSource::Thumbnail { id, format } => {
+            let result = tokio::time::timeout(
+                MEDIA_DOWNLOAD_TIMEOUT,
+                tdlib_rs::functions::download_file(
+                    id,
+                    1,
+                    0,
+                    MEDIA_MAX_FILE_BYTES as i64,
+                    true,
+                    client_id,
+                ),
+            )
+            .await;
+            let file = match result {
+                Ok(Ok(file)) => file,
+                Ok(Err(_)) => return None,
+                Err(_) => {
+                    let _ = tokio::time::timeout(
+                        MEDIA_DOWNLOAD_TIMEOUT,
+                        tdlib_rs::functions::cancel_download_file(id, false, client_id),
+                    )
+                    .await;
+                    return None;
+                }
+            };
+            let path = mapping::completed_thumbnail_path(file)?;
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)
+                    .ok()?
+                    .take(MEDIA_MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                decode_thumbnail(bytes, format)
+            })
+            .await
+            .ok()?
+        }
+    }
+}
+
+fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat) -> Option<MediaPixels> {
+    if bytes.len() as u64 > MEDIA_MAX_FILE_BYTES {
+        return None;
+    }
+    let format = match format {
+        MediaFormat::Jpeg => image::ImageFormat::Jpeg,
+        MediaFormat::Webp => image::ImageFormat::WebP,
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MEDIA_MAX_EDGE);
+    limits.max_image_height = Some(MEDIA_MAX_EDGE);
+    limits.max_alloc = Some(4 * 1024 * 1024);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.into_rgba8();
+    Some(MediaPixels {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: Arc::new(rgba.into_raw()),
+    })
+}
+
 async fn configure_tdlib(
     client_id: i32,
     use_test_dc: bool,
@@ -1301,5 +1413,39 @@ async fn configure_tdlib(
                 "Telegram initialization timed out after 10 seconds. Check your connection, then restart the app.",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_decode_limits_file_bytes_and_image_dimensions() {
+        fn jpeg(width: u32) -> Vec<u8> {
+            let mut encoded = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut encoded)
+                .encode(
+                    &vec![128; width as usize * 3],
+                    width,
+                    1,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+            encoded
+        }
+        let pixels = decode_thumbnail(jpeg(32), MediaFormat::Jpeg).unwrap();
+        assert_eq!(
+            (pixels.width, pixels.height, pixels.rgba.len()),
+            (32, 1, 128)
+        );
+        assert!(decode_thumbnail(jpeg(MEDIA_MAX_EDGE + 1), MediaFormat::Jpeg).is_none());
+        assert!(
+            decode_thumbnail(
+                vec![0; MEDIA_MAX_FILE_BYTES as usize + 1],
+                MediaFormat::Webp
+            )
+            .is_none()
+        );
     }
 }

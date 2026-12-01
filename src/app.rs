@@ -1,6 +1,6 @@
 // Application state and update logic.
 
-use iced::widget::text_editor;
+use iced::widget::{image, text_editor};
 use iced::{
     Event, Point, Subscription, Task, event,
     keyboard::{self, key::Named},
@@ -11,12 +11,14 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     domain::{
         AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary,
-        DeleteScope, HistoryEdge, MAX_PENDING_SENDS, MessageAction, MessageActions, MessageAddress,
-        MessagePreview, MessageReply, TextRun, TextStyle,
+        DeleteScope, HistoryEdge, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaPixels,
+        MediaPreview, MediaSource, MessageAction, MessageActions, MessageAddress, MessagePreview,
+        MessageReply, TextRun, TextStyle,
     },
     tg::{Adapter, AdapterCommandError},
 };
 
+const MEDIA_REQUEST_LIMIT: usize = 2;
 const REPLY_LOOKUP_BATCH_SIZE: usize = 4;
 const CHAT_PAGE_SIZE: usize = 50;
 const CHAT_CACHE_LIMIT: usize = 150;
@@ -44,6 +46,7 @@ pub(crate) struct State {
     history_read: HistoryRead,
     read_in_flight: Option<PendingRead>,
     messages: Vec<ChatMessage>,
+    media: VisibleMedia,
     history_pins: Vec<ChatMessage>,
     history_loading: bool,
     history_error: Option<String>,
@@ -131,6 +134,23 @@ pub(crate) struct ChatListViewport {
 }
 
 #[derive(Default)]
+struct VisibleMedia {
+    generation: u64,
+    wanted: Vec<MediaSource>,
+    // None records an unavailable thumbnail until it leaves the viewport.
+    images: HashMap<MediaSource, Option<image::Handle>>,
+    pending: HashMap<u64, (u64, MediaSource)>,
+}
+
+impl VisibleMedia {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.wanted.clear();
+        self.images.clear();
+    }
+}
+
+#[derive(Default)]
 struct HistoryRead {
     viewed_through: i64,
     accepted_through: i64,
@@ -201,6 +221,14 @@ pub(crate) enum Message {
     },
     ChatOpenCommandSent(Result<(), AdapterCommandError>),
     HistoryScrolled(HistoryViewport),
+    VisibleMediaChanged {
+        chat_id: i64,
+        sources: Vec<MediaSource>,
+    },
+    MediaPreviewQueued {
+        request_id: u64,
+        result: Result<(), AdapterCommandError>,
+    },
     HistoryPageQueued {
         request_id: u64,
         result: Result<(), AdapterCommandError>,
@@ -263,6 +291,7 @@ pub(crate) fn boot(
         history_read: HistoryRead::default(),
         read_in_flight: None,
         messages: Vec::new(),
+        media: VisibleMedia::default(),
         history_pins: Vec::new(),
         history_loading: false,
         history_error: None,
@@ -364,6 +393,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.pending_mutation = None;
                 state.message_action_error = None;
                 state.messages.clear();
+                state.media.reset();
                 state.history_pins.clear();
                 state.pending_sends.clear();
                 state.has_older_messages = false;
@@ -685,13 +715,14 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             text,
             text_runs,
             is_text,
+            media,
         }) => {
             for chat in state
                 .chat_entries_mut(address.chat_id)
                 .filter(|chat| chat.last_message_id == Some(address.message_id))
             {
                 chat.last_message_preview =
-                    MessagePreview::message_snippet(&text, &text_runs).into();
+                    MessagePreview::content_snippet(&text, &text_runs, media.as_ref()).into();
             }
             if !state.history_pins.is_empty() {
                 apply_message_content(
@@ -701,6 +732,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     text.clone(),
                     text_runs.clone(),
                     is_text,
+                    media.clone(),
                 );
             }
             apply_message_content(
@@ -710,6 +742,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 text,
                 text_runs,
                 is_text,
+                media,
             );
         }
         Message::BackendEvent(BackendEvent::MessageEdited(address)) => {
@@ -904,6 +937,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.forward_chat_summary = None;
                 state.forward_status = None;
                 state.messages.clear();
+                state.media.reset();
                 state.history_pins.clear();
                 state.pending_sends.clear();
                 state.has_older_messages = false;
@@ -957,6 +991,26 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return finish_read_receipt(state, request_id, false);
             }
         }
+        Message::VisibleMediaChanged { chat_id, sources } => {
+            if state.open_chat_id == Some(chat_id) {
+                state.media.wanted = sources.into_iter().take(MEDIA_VISIBLE_LIMIT).collect();
+                state
+                    .media
+                    .images
+                    .retain(|source, _| state.media.wanted.contains(source));
+                return request_visible_media(state);
+            }
+        }
+        Message::BackendEvent(BackendEvent::MediaPreviewLoaded { request_id, pixels }) => {
+            return finish_media_request(state, request_id, pixels);
+        }
+        Message::MediaPreviewQueued {
+            request_id,
+            result: Err(_),
+        } => {
+            return finish_media_request(state, request_id, None);
+        }
+        Message::MediaPreviewQueued { result: Ok(()), .. } => {}
         Message::HistoryScrolled(viewport) => {
             if state.open_chat_id == Some(viewport.chat_id) {
                 state.history_viewport = Some(viewport);
@@ -1233,11 +1287,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     chat_id,
                     message_id: original.id,
                     quote: None,
-                    preview: Some(MessagePreview::from_text(
-                        &original.sender_name,
-                        &original.text,
-                        &original.text_runs,
-                    )),
+                    preview: Some(original.reply_preview()),
                 })
             });
             let reply_to = reply.as_ref().map(|reply| reply.message_id);
@@ -1275,6 +1325,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     is_outgoing: true,
                     can_reference: false,
                     is_text: true,
+                    media: None,
+                    media_protected: false,
                     is_edited: false,
                     spoilers_revealed: false,
                     reply,
@@ -1729,6 +1781,57 @@ fn take_menu_actions(state: &mut State, message_id: i64) -> MessageActions {
         .map_or_else(MessageActions::default, |menu| menu.actions)
 }
 
+fn request_visible_media(state: &mut State) -> Task<Message> {
+    let Some(chat_id) = state.open_chat_id else {
+        return Task::none();
+    };
+    let mut tasks = Vec::new();
+    while state.media.pending.len() < MEDIA_REQUEST_LIMIT {
+        let next = state.media.wanted.iter().find(|source| {
+            !state.media.images.contains_key(*source)
+                && !state
+                    .media
+                    .pending
+                    .values()
+                    .any(|(_, pending)| pending == *source)
+        });
+        let Some(source) = next.cloned() else { break };
+        let request_id = state.action_request_id();
+        state
+            .media
+            .pending
+            .insert(request_id, (state.media.generation, source.clone()));
+        let backend = state.backend.clone();
+        tasks.push(Task::perform(
+            async move {
+                backend
+                    .load_media_preview(chat_id, request_id, source)
+                    .await
+            },
+            move |result| Message::MediaPreviewQueued { request_id, result },
+        ));
+    }
+    Task::batch(tasks)
+}
+
+fn finish_media_request(
+    state: &mut State,
+    request_id: u64,
+    pixels: Option<MediaPixels>,
+) -> Task<Message> {
+    let Some((generation, source)) = state.media.pending.remove(&request_id) else {
+        return Task::none();
+    };
+    if generation == state.media.generation && state.media.wanted.contains(&source) {
+        let handle = pixels.map(|pixels| {
+            let rgba = std::sync::Arc::unwrap_or_clone(pixels.rgba);
+            image::Handle::from_rgba(pixels.width, pixels.height, rgba)
+        });
+        state.media.images.insert(source, handle);
+    }
+    request_visible_media(state)
+}
+
 fn apply_message_content(
     messages: &mut [ChatMessage],
     open_chat_id: Option<i64>,
@@ -1736,6 +1839,7 @@ fn apply_message_content(
     text: String,
     text_runs: Box<[TextRun]>,
     is_text: bool,
+    mut media: Option<MediaPreview>,
 ) {
     let original_index = (open_chat_id == Some(address.chat_id))
         .then(|| {
@@ -1753,7 +1857,7 @@ fn apply_message_content(
                     && reply.quote.is_none()
             })
         })
-        .then(|| MessagePreview::message_snippet(&text, &text_runs));
+        .then(|| MessagePreview::content_snippet(&text, &text_runs, media.as_ref()));
 
     if let Some(snippet) = snippet {
         let sender =
@@ -1783,6 +1887,13 @@ fn apply_message_content(
         messages[index].text_runs = text_runs;
         messages[index].spoilers_revealed = false;
         messages[index].is_text = is_text;
+        if messages[index].media_protected
+            && let Some(media) = &mut media
+        {
+            media.hidden = true;
+            media.source = None;
+        }
+        messages[index].media = media;
     }
 }
 
@@ -1860,11 +1971,7 @@ fn collect_reply_lookups(messages: &mut [ChatMessage], chat_id: i64, enqueue: bo
             .flatten()
             .map(|&index| &messages[index]);
         if let Some(original) = original {
-            let preview = MessagePreview::from_text(
-                &original.sender_name,
-                &original.text,
-                &original.text_runs,
-            );
+            let preview = original.reply_preview();
             if let Some(reply) = &mut messages[index].reply {
                 reply.resolve(Some(preview));
             }
@@ -2073,6 +2180,9 @@ impl State {
     pub(crate) fn open_chat_id(&self) -> Option<i64> {
         self.open_chat_id
     }
+    pub(crate) fn media_image(&self, media: &MediaPreview) -> Option<&image::Handle> {
+        self.media.images.get(media.source.as_ref()?)?.as_ref()
+    }
     pub(crate) fn messages(&self) -> &[ChatMessage] {
         &self.messages
     }
@@ -2186,6 +2296,53 @@ pub(crate) fn visual_fixture(
 mod tests {
     use super::*;
 
+    #[test]
+    fn media_previews_respect_viewport_limits_and_ignore_previous_chat_results() {
+        let (mut state, _) = boot(Adapter::fixture(), crate::config::ColorScheme::Light);
+        state.open_chat_id = Some(1);
+        let sources: Vec<_> = (1..=20)
+            .map(|id| MediaSource::Thumbnail {
+                id,
+                format: crate::domain::MediaFormat::Jpeg,
+            })
+            .collect();
+        let task = update(
+            &mut state,
+            Message::VisibleMediaChanged {
+                chat_id: 1,
+                sources: sources.clone(),
+            },
+        );
+        assert_eq!(task.units(), MEDIA_REQUEST_LIMIT);
+        assert_eq!(state.media.wanted.len(), MEDIA_VISIBLE_LIMIT);
+        let first_ids: Vec<_> = state.media.pending.keys().copied().collect();
+        let pixels = MediaPixels {
+            width: 1,
+            height: 1,
+            rgba: std::sync::Arc::new(vec![0, 0, 0, 255]),
+        };
+        drop(finish_media_request(
+            &mut state,
+            first_ids[0],
+            Some(pixels.clone()),
+        ));
+        assert_eq!(state.media.images.len(), 1);
+        assert_eq!(state.media.pending.len(), MEDIA_REQUEST_LIMIT);
+
+        drop(update(&mut state, Message::OpenChat(2)));
+        assert!(state.media.images.is_empty());
+        drop(update(
+            &mut state,
+            Message::VisibleMediaChanged {
+                chat_id: 2,
+                sources,
+            },
+        ));
+        drop(finish_media_request(&mut state, first_ids[1], Some(pixels)));
+        assert!(state.media.images.is_empty());
+        assert_eq!(state.media.pending.len(), MEDIA_REQUEST_LIMIT);
+    }
+
     fn message(id: i64) -> ChatMessage {
         ChatMessage {
             id,
@@ -2196,6 +2353,8 @@ mod tests {
             is_outgoing: false,
             can_reference: true,
             is_text: true,
+            media: None,
+            media_protected: false,
             is_edited: false,
             spoilers_revealed: false,
             reply: None,
@@ -2672,6 +2831,7 @@ mod tests {
             "updated text".into(),
             Box::default(),
             true,
+            None,
         );
 
         assert_eq!(messages[0].text, "updated text");
@@ -2969,6 +3129,7 @@ mod tests {
                     text: "unchanged".into(),
                     text_runs: text_runs.clone(),
                     is_text: true,
+                    media: None,
                 }),
             );
             assert_eq!(state.messages[0].text_runs, text_runs);
@@ -3006,6 +3167,7 @@ mod tests {
                 text: text.into(),
                 text_runs: runs(),
                 is_text: true,
+                media: None,
             })
         };
         let _ = update(&mut state, change("hint one"));
