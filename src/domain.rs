@@ -115,8 +115,8 @@ pub enum BackendEvent {
         chat_id: i64,
         message: ChatMessage,
     },
-    /// A temporary outgoing message was replaced by Telegram's sent message.
-    MessageSendSucceeded {
+    /// Telegram replaced a temporary outgoing message with its final row.
+    MessageSendResolved {
         chat_id: i64,
         old_message_id: i64,
         local_message_id: Option<i64>,
@@ -126,8 +126,7 @@ pub enum BackendEvent {
     MessageSendRejected {
         chat_id: i64,
         message_id: i64,
-        text: String,
-        reason: String,
+        reason: SendFailure,
     },
     /// Permissions for the message whose context menu was opened.
     MessageActionsLoaded {
@@ -384,6 +383,43 @@ impl std::fmt::Debug for MediaPixels {
     }
 }
 
+/// The delivery status of an outgoing message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SendStatus {
+    Sending,
+    #[default]
+    Sent,
+    Failed(SendFailure),
+}
+
+/// A display-safe reason an outgoing message did not reach Telegram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SendFailure {
+    QueueFull,
+    WorkerUnavailable,
+    Unconfirmed,
+    SignInRequired,
+    PostingForbidden,
+    RateLimited,
+    ServiceUnavailable,
+    Rejected,
+}
+
+impl SendFailure {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "Message queue is full",
+            Self::WorkerUnavailable => "Telegram worker is unavailable",
+            Self::Unconfirmed => "Delivery could not be confirmed",
+            Self::SignInRequired => "Sign-in required",
+            Self::PostingForbidden => "Posting is not allowed",
+            Self::RateLimited => "Telegram is limiting sends",
+            Self::ServiceUnavailable => "Telegram is temporarily unavailable",
+            Self::Rejected => "Telegram rejected the message",
+        }
+    }
+}
+
 /// A message row with backend-independent display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -394,6 +430,7 @@ pub struct ChatMessage {
     /// Empty for plain text. Otherwise covers the full text in byte order.
     pub text_runs: Box<[TextRun]>,
     pub is_outgoing: bool,
+    pub send_status: SendStatus,
     pub can_reference: bool,
     pub is_text: bool,
     pub media: Option<MediaPreview>,

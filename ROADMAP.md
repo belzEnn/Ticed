@@ -86,7 +86,7 @@ measurements.
 
 - **4.1 Composer and text send.** ✅ Enter sends, Shift+Enter inserts a newline;
   temporary message id reconciled on the success update.
-- **4.2 Send status and errors.** ☐ `Sending` / `Sent` / `Failed(reason)`
+- **4.2 Send status and errors.** ✅ `Sending` / `Sent` / `Failed(reason)`
   shown per message; a failed send never breaks the chat.
 
 ## 5. Stabilization and MVP gate

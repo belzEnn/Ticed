@@ -352,7 +352,7 @@ pub(crate) enum Message {
     SendMessageCommandSent {
         chat_id: i64,
         message_id: i64,
-        text: String,
+        reload_history: bool,
         result: Result<(), AdapterCommandError>,
     },
 }
@@ -791,7 +791,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return refresh_reply_previews(state);
             }
         }
-        Message::BackendEvent(BackendEvent::MessageSendSucceeded {
+        Message::BackendEvent(BackendEvent::MessageSendResolved {
             chat_id,
             old_message_id,
             local_message_id,
@@ -811,12 +811,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::MessageSendRejected {
             chat_id,
             message_id,
-            text,
             reason,
         }) => {
             if state.open_chat_id == Some(chat_id) {
-                restore_rejected_message(state, message_id, &text);
-                state.send_error = Some(reason);
+                mark_send_failed(state, message_id, reason);
             }
         }
         Message::BackendEvent(BackendEvent::MessageActionsLoaded { request_id, result }) => {
@@ -1545,6 +1543,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     text: text.clone(),
                     text_runs: Box::default(),
                     is_outgoing: true,
+                    send_status: crate::domain::SendStatus::Sending,
                     can_reference: false,
                     is_text: true,
                     media: None,
@@ -1560,23 +1559,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.send_error = None;
             let backend = state.backend.clone();
             return Task::perform(
-                async move {
-                    let result = async {
-                        backend
-                            .send_text(chat_id, message_id, text.clone(), reply_to)
-                            .await?;
-                        if reload_history {
-                            backend.open_chat(chat_id).await?;
-                        }
-                        Ok(())
-                    }
-                    .await;
-                    (chat_id, message_id, text, result)
-                },
-                |(chat_id, message_id, text, result)| Message::SendMessageCommandSent {
+                async move { backend.send_text(chat_id, message_id, text, reply_to).await },
+                move |result| Message::SendMessageCommandSent {
                     chat_id,
                     message_id,
-                    text,
+                    reload_history,
                     result,
                 },
             );
@@ -1584,15 +1571,24 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::SendMessageCommandSent {
             chat_id,
             message_id,
-            text,
+            reload_history,
             result,
         } => {
-            if let Err(error) = result
-                && state.open_chat_id == Some(chat_id)
-            {
-                state.history_loading = false;
-                restore_rejected_message(state, message_id, &text);
-                state.send_error = Some(error.to_string());
+            if state.open_chat_id == Some(chat_id) {
+                if result.is_err() {
+                    mark_send_failed(
+                        state,
+                        message_id,
+                        crate::domain::SendFailure::WorkerUnavailable,
+                    );
+                }
+                if reload_history && state.history_loading {
+                    let backend = state.backend.clone();
+                    return Task::perform(
+                        async move { backend.open_chat(chat_id).await },
+                        Message::ChatOpenCommandSent,
+                    );
+                }
             }
         }
         Message::AuthorizationCommandSent(Err(error)) => {
@@ -2395,13 +2391,15 @@ fn apply_reply_previews(
     }
 }
 
-fn restore_rejected_message(state: &mut State, message_id: i64, text: &str) {
-    let reply_to = state.pending_sends.remove(&message_id).flatten();
-    if state.edit.is_none() && state.composer.text().is_empty() && state.reply_to.is_none() {
-        state.reply_to = reply_to;
-        state.composer = text_editor::Content::with_text(text);
+fn mark_send_failed(state: &mut State, message_id: i64, reason: crate::domain::SendFailure) {
+    state.pending_sends.remove(&message_id);
+    if let Some(message) = state
+        .messages
+        .iter_mut()
+        .find(|message| message.id == message_id)
+    {
+        message.send_status = crate::domain::SendStatus::Failed(reason);
     }
-    state.messages.retain(|message| message.id != message_id);
 }
 
 fn insert_message(messages: &mut Vec<ChatMessage>, message: ChatMessage) {
@@ -3029,6 +3027,7 @@ mod tests {
             text: "first line\nsecond line".into(),
             text_runs: Box::default(),
             is_outgoing: false,
+            send_status: crate::domain::SendStatus::Sent,
             can_reference: true,
             is_text: true,
             media: None,
@@ -3159,12 +3158,16 @@ mod tests {
             Message::BackendEvent(BackendEvent::MessageSendRejected {
                 chat_id: 10,
                 message_id: pending_id,
-                text: "Sent from older history".into(),
-                reason: "Send failed".into(),
+                reason: crate::domain::SendFailure::Rejected,
             }),
         ));
-        assert_eq!(state.composer.text(), "Sent from older history");
-        assert_eq!(state.reply_message().unwrap().id, 100);
+        assert!(state.composer.text().is_empty());
+        let rejected = state.messages.last().unwrap();
+        assert_eq!(
+            rejected.send_status,
+            crate::domain::SendStatus::Failed(crate::domain::SendFailure::Rejected)
+        );
+        assert_eq!(rejected.reply.as_ref().unwrap().message_id, 100);
     }
 
     #[test]

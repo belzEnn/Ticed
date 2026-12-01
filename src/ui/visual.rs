@@ -337,6 +337,7 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         text: content.into(),
         text_runs: Box::default(),
         is_outgoing: outgoing,
+        send_status: crate::domain::SendStatus::Sent,
         can_reference: true,
         is_text: true,
         media: None,

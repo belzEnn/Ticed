@@ -231,6 +231,15 @@ pub(super) fn chat_message(
         text,
         text_runs,
         is_outgoing: message.is_outgoing,
+        send_status: match &message.sending_state {
+            Some(tdlib_rs::enums::MessageSendingState::Pending(_)) => {
+                crate::domain::SendStatus::Sending
+            }
+            Some(tdlib_rs::enums::MessageSendingState::Failed(failure)) => {
+                crate::domain::SendStatus::Failed(send_failure_reason(&failure.error))
+            }
+            None => crate::domain::SendStatus::Sent,
+        },
         can_reference: message.sending_state.is_none(),
         is_text,
         media,
@@ -239,6 +248,18 @@ pub(super) fn chat_message(
         spoilers_revealed: false,
         reply,
         forwarded_from,
+    }
+}
+
+pub(super) fn send_failure_reason(error: &tdlib_rs::types::Error) -> crate::domain::SendFailure {
+    use crate::domain::SendFailure;
+
+    match error.code {
+        401 => SendFailure::SignInRequired,
+        403 => SendFailure::PostingForbidden,
+        420 | 429 => SendFailure::RateLimited,
+        500..=599 => SendFailure::ServiceUnavailable,
+        _ => SendFailure::Rejected,
     }
 }
 

@@ -1,7 +1,7 @@
 use super::{delivery_mark, history::HistoryEvent, time_label};
 use crate::domain::{
-    ChatMessage, ChatSummary, MediaKind, MediaPreview, MessageAddress, TextRun, TextStyle,
-    conceal_spoilers, spoiler_mask,
+    ChatMessage, ChatSummary, MediaKind, MediaPreview, MessageAddress, SendStatus, TextRun,
+    TextStyle, conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
@@ -25,6 +25,7 @@ pub(super) fn layout_signature(chat: &ChatSummary, message: &ChatMessage, groupe
     message.text_runs.hash(&mut hash);
     message.spoilers_revealed.hash(&mut hash);
     message.is_outgoing.hash(&mut hash);
+    message.send_status.hash(&mut hash);
     message.is_text.hash(&mut hash);
     message
         .media
@@ -80,8 +81,9 @@ pub(super) fn view<'a>(
         body = body.push(reply_preview(sender, snippet, iced::Shrink));
     }
     let check = outgoing_check_mark(message, chat.last_read_outbox_message_id);
-    let meta = (message.date > 0 || message.is_edited || check.is_some())
-        .then(|| metadata(message, check));
+    let status = message.is_outgoing.then_some(message.send_status);
+    let meta = (message.date > 0 || message.is_edited || status.is_some())
+        .then(|| metadata(message, check, status));
     if let Some(media) = &message.media {
         if media.caption_above && !message.text.is_empty() {
             body = body.push(content.view(address, link));
@@ -240,18 +242,33 @@ fn video_duration(seconds: u32) -> String {
     }
 }
 
-fn metadata<'a>(message: &ChatMessage, check: Option<&'static str>) -> Element<'a, HistoryEvent> {
+fn metadata<'a>(
+    message: &ChatMessage,
+    check: Option<&'static str>,
+    status: Option<SendStatus>,
+) -> Element<'a, HistoryEvent> {
     let prefix = if message.is_edited { "edited " } else { "" };
-    let suffix = match check {
-        Some("✓✓") => " ✓✓",
-        Some(_) => " ✓",
-        None => "",
+    let suffix = match (status, check) {
+        (Some(SendStatus::Sending), _) => " Sending…",
+        (Some(SendStatus::Sent), Some("✓✓")) => " ✓✓",
+        (Some(SendStatus::Sent), _) => " ✓",
+        _ => "",
     };
     let date = (message.date > 0).then_some(message.date);
-    text(time_label(date, prefix, suffix))
+    let timestamp = text(time_label(date, prefix, suffix))
         .size(ty::MESSAGE_METADATA)
-        .style(appearance::muted_text)
+        .style(appearance::muted_text);
+    if let Some(SendStatus::Failed(reason)) = status {
+        column![
+            timestamp,
+            text(format!("Failed · {}", reason.label()))
+                .size(ty::MESSAGE_METADATA)
+                .style(appearance::error_text),
+        ]
         .into()
+    } else {
+        timestamp.into()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -502,6 +519,7 @@ mod tests {
             text: "Hello".into(),
             text_runs: Box::default(),
             is_outgoing: true,
+            send_status: crate::domain::SendStatus::Sent,
             can_reference: true,
             is_text: true,
             media: None,
@@ -563,6 +581,7 @@ mod tests {
                 style: TextStyle::SPOILER,
             }]),
             is_outgoing: false,
+            send_status: crate::domain::SendStatus::Sent,
             can_reference: true,
             is_text: true,
             media: None,

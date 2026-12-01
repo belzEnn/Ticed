@@ -523,10 +523,15 @@ async fn run_supervisor(
     loop {
         tokio::select! {
             Some(result) = background_requests.join_next(), if !background_requests.is_empty() => {
-                if let Ok(event) = result
-                    && events.send(event).await.is_err()
-                {
-                    break;
+                if let Ok(mut event) = result {
+                    if let BackendEvent::HistoryPageLoaded { messages, .. } = &mut event
+                        && let Some(chat_id) = open_chat_id
+                    {
+                        use_local_message_ids(chat_id, messages, &pending_message_ids);
+                    }
+                    if events.send(event).await.is_err() {
+                        break;
+                    }
                 }
             }
             command = commands.recv() => match command {
@@ -651,9 +656,10 @@ async fn run_supervisor(
                         ok = matches!(&result, Ok(Ok(_))),
                     );
                     let event = match result {
-                        Ok(Ok((messages, has_older_messages))) => BackendEvent::ChatHistoryLoaded {
-                            chat_id, messages, has_older_messages,
-                        },
+                        Ok(Ok((mut messages, has_older_messages))) => {
+                            use_local_message_ids(chat_id, &mut messages, &pending_message_ids);
+                            BackendEvent::ChatHistoryLoaded { chat_id, messages, has_older_messages }
+                        }
                         Ok(Err(error)) => BackendEvent::ChatHistoryError {
                             chat_id,
                             message: format!("Could not load chat history (error {}).", error.code),
@@ -759,17 +765,26 @@ async fn run_supervisor(
                 Some(BackendCommand::SendText { chat_id, message_id, text, reply_to }) => {
                     if open_chat_id == Some(chat_id) && pending_message_ids.len() >= MAX_PENDING_SENDS {
                         let _ = events.send(BackendEvent::MessageSendRejected {
-                            chat_id, message_id, text, reason: "The message could not be queued.".into(),
+                            chat_id, message_id, reason: crate::domain::SendFailure::QueueFull,
                         }).await;
                         continue;
                     }
-                    let content = mapping::input_text_content(text.clone(), true);
+                    let content = mapping::input_text_content(text, true);
                     match tdlib_rs::functions::send_message(
                         chat_id, None, reply_to.map(mapping::input_reply), None, content, client_id,
                     ).await {
                         Ok(tdlib_rs::enums::Message::Message(message)) => {
-                            if open_chat_id == Some(chat_id) {
-                                pending_message_ids.insert((chat_id, message.id), (message_id, text));
+                            if open_chat_id != Some(chat_id) {
+                                continue;
+                            }
+                            if matches!(message.sending_state, Some(tdlib_rs::enums::MessageSendingState::Pending(_))) {
+                                pending_message_ids.insert((chat_id, message.id), message_id);
+                            } else {
+                                let old_message_id = message.id;
+                                let message = map_message(message, client_id).await;
+                                let _ = events.send(BackendEvent::MessageSendResolved {
+                                    chat_id, old_message_id, local_message_id: Some(message_id), message,
+                                }).await;
                             }
                         }
                         Err(error) => {
@@ -777,8 +792,7 @@ async fn run_supervisor(
                             let _ = events.send(BackendEvent::MessageSendRejected {
                                 chat_id,
                                 message_id,
-                                text,
-                                reason: "Telegram couldn't send the message.".into(),
+                                reason: mapping::send_failure_reason(&error),
                             }).await;
                         }
                     }
@@ -899,6 +913,19 @@ async fn run_supervisor(
                             ),
                         }
                     }
+                    if let tdlib_rs::enums::Update::DeleteMessages(deletion) = &update
+                        && !deletion.from_cache
+                    {
+                        for id in &deletion.message_ids {
+                            if let Some(message_id) = pending_message_ids.remove(&(deletion.chat_id, *id)) {
+                                let _ = events.send(BackendEvent::MessageSendRejected {
+                                    chat_id: deletion.chat_id,
+                                    message_id,
+                                    reason: crate::domain::SendFailure::Rejected,
+                                }).await;
+                            }
+                        }
+                    }
                     match update {
                         tdlib_rs::enums::Update::NewMessage(update) => {
                             let chat_id = update.message.chat_id;
@@ -906,7 +933,7 @@ async fn run_supervisor(
                                 continue;
                             }
                             let mut message = map_message(update.message, client_id).await;
-                            if let Some((id, _)) = pending_message_ids.get(&(chat_id, message.id)) {
+                            if let Some(id) = pending_message_ids.get(&(chat_id, message.id)) {
                                 message.id = *id;
                             }
                             if events.send(BackendEvent::NewMessage { chat_id, message }).await.is_err() {
@@ -917,10 +944,10 @@ async fn run_supervisor(
                             let chat_id = update.message.chat_id;
                             let old_message_id = update.old_message_id;
                             let key = (chat_id, old_message_id);
-                            let local_message_id = pending_message_ids.remove(&key).map(|(id, _)| id);
+                            let local_message_id = pending_message_ids.remove(&key);
                             if open_chat_id == Some(chat_id) {
                                 let message = map_message(update.message, client_id).await;
-                                if events.send(BackendEvent::MessageSendSucceeded {
+                                if events.send(BackendEvent::MessageSendResolved {
                                     chat_id, old_message_id, local_message_id, message,
                                 }).await.is_err() {
                                     break;
@@ -935,20 +962,20 @@ async fn run_supervisor(
                             let chat_id = update.message.chat_id;
                             let old_message_id = update.old_message_id;
                             let key = (chat_id, old_message_id);
-                            if let Some((message_id, text)) = pending_message_ids.remove(&key)
-                                && events.send(BackendEvent::MessageSendRejected {
-                                    chat_id, message_id, text,
-                                    reason: "Telegram couldn't send the message.".into(),
-                                }).await.is_err()
-                            {
-                                break;
-                            }
+                            let local_message_id = pending_message_ids.remove(&key);
                             if pending_forward == Some(key) {
                                 pending_forward = None;
                                 let _ = events.send(BackendEvent::ForwardFinished {
                                     result: Err("Telegram couldn't forward the message.".into()),
                                     discarded_message: Some(key),
                                 }).await;
+                            } else if open_chat_id == Some(chat_id) {
+                                let message = map_message(update.message, client_id).await;
+                                if events.send(BackendEvent::MessageSendResolved {
+                                    chat_id, old_message_id, local_message_id, message,
+                                }).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         update => {
@@ -972,10 +999,9 @@ async fn run_supervisor(
                             discarded_message: None,
                         }).await;
                     }
-                    for ((chat_id, _), (message_id, text)) in pending_message_ids.drain() {
+                    for ((chat_id, _), message_id) in pending_message_ids.drain() {
                         let _ = events.send(BackendEvent::MessageSendRejected {
-                            chat_id, message_id, text,
-                            reason: "Delivery was not confirmed. Check the chat before retrying.".into(),
+                            chat_id, message_id, reason: crate::domain::SendFailure::Unconfirmed,
                         }).await;
                     }
                     match tdlib_rs::functions::get_authorization_state(client_id).await {
@@ -1390,6 +1416,18 @@ async fn read_chat_page(
         has_more,
         chats,
     })
+}
+
+fn use_local_message_ids(
+    chat_id: i64,
+    messages: &mut [ChatMessage],
+    pending_ids: &HashMap<(i64, i64), i64>,
+) {
+    for message in messages {
+        if let Some(id) = pending_ids.get(&(chat_id, message.id)) {
+            message.id = *id;
+        }
+    }
 }
 
 async fn refresh_text_permission(
