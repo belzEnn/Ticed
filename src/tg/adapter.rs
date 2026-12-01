@@ -201,8 +201,8 @@ impl Adapter {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_tests() -> Self {
+    #[cfg(any(test, feature = "native-perf"))]
+    pub(crate) fn fixture() -> Self {
         let (commands, _) = mpsc::channel(1);
         let (_, events) = mpsc::channel(1);
         Self {
@@ -514,6 +514,8 @@ async fn run_supervisor(
                     ));
                 }
                 Some(BackendCommand::OpenChat(chat_id)) => {
+                    let started = std::time::Instant::now();
+                    tracing::debug!(target: "tg_desktop_rs::perf", event = "backend_open_start");
                     if let Some((_, job)) = history_page_job.take() {
                         job.abort();
                     }
@@ -533,6 +535,10 @@ async fn run_supervisor(
                             Err(_) => Some("Opening the chat timed out.".into()),
                         };
                         if let Some(message) = failure {
+                            tracing::debug!(
+                                target: "tg_desktop_rs::perf", event = "backend_open_finish",
+                                elapsed_us = started.elapsed().as_micros() as u64, ok = false,
+                            );
                             let _ = events.send(BackendEvent::ChatHistoryError { chat_id, message }).await;
                             continue;
                         }
@@ -541,6 +547,11 @@ async fn run_supervisor(
                     let result = tokio::time::timeout(
                         HISTORY_TIMEOUT, load_initial_history(chat_id, client_id),
                     ).await;
+                    tracing::debug!(
+                        target: "tg_desktop_rs::perf", event = "backend_open_finish",
+                        elapsed_us = started.elapsed().as_micros() as u64,
+                        ok = matches!(&result, Ok(Ok(_))),
+                    );
                     let event = match result {
                         Ok(Ok((messages, has_older_messages))) => BackendEvent::ChatHistoryLoaded {
                             chat_id, messages, has_older_messages,

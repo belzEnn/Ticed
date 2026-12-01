@@ -312,6 +312,10 @@ fn window_focus_event(event: Event, _: event::Status, _: window::Id) -> Option<M
     match event {
         Event::Window(window::Event::Focused) => Some(Message::WindowFocusChanged(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
+        Event::Window(window::Event::Resized(_)) => {
+            tracing::debug!(target: "tg_desktop_rs::perf", event = "resize_seen");
+            None
+        }
         _ => None,
     }
 }
@@ -379,6 +383,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     async move { backend.initialize().await },
                     Message::Initialized,
                 );
+            }
+            if authorization_state == AuthorizationState::Ready
+                && state.authorization_state != Some(AuthorizationState::Ready)
+            {
+                tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_ready");
             }
             state.authorization_state = Some(authorization_state);
             state.authorization_error = None;
@@ -464,6 +473,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                             .chats
                             .retain(|chat| chats.iter().any(|loaded| loaded.id == chat.id));
                     }
+                }
+                if state.chats.is_empty() && !chats.is_empty() {
+                    tracing::debug!(target: "tg_desktop_rs::perf", event = "dialogs_ready");
                 }
                 for chat in chats {
                     if let Some(existing) = state
@@ -581,6 +593,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.history_failed = None;
                 state.history_viewport = None;
                 trim_history(state, HistoryEdge::Newer);
+                tracing::debug!(target: "tg_desktop_rs::perf", event = "history_ready");
                 return refresh_reply_previews(state);
             }
         }
@@ -803,6 +816,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.authorization_error = None;
         }
         Message::SubmitPhone => {
+            tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_submit");
             state.authorization_error = None;
             let backend = state.backend.clone();
             let phone = state.phone.trim().to_owned();
@@ -812,6 +826,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             );
         }
         Message::SubmitCode => {
+            tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_submit");
             state.authorization_error = None;
             let backend = state.backend.clone();
             let code = state.code.trim().to_owned();
@@ -821,6 +836,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             );
         }
         Message::SubmitPassword => {
+            tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_submit");
             state.authorization_error = None;
             let backend = state.backend.clone();
             let password = state.password.clone();
@@ -876,6 +892,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.open_chat_id != Some(chat_id)
                 || (state.history_error.is_some() && state.messages.is_empty())
             {
+                tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
                 state.open_chat_summary = state.chat(chat_id).cloned();
                 state.open_chat_id = Some(chat_id);
                 state.history_read = HistoryRead::default();
@@ -944,6 +961,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.open_chat_id == Some(viewport.chat_id) {
                 state.history_viewport = Some(viewport);
                 if viewport.direction.is_some() {
+                    tracing::debug!(target: "tg_desktop_rs::perf", event = "scroll_applied");
                     state.message_menu = None;
                 }
                 if viewport.near(HistoryEdge::Older) && state.has_older_messages {
@@ -963,7 +981,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.delete_confirmation.is_none()
                 && !(state.edit.is_some() && state.mutation_pending())
             {
+                let is_edit = matches!(&action, text_editor::Action::Edit(_));
                 state.composer.perform(action);
+                if is_edit {
+                    tracing::debug!(target: "tg_desktop_rs::perf", event = "typing_applied");
+                }
                 state.send_error = None;
                 if state.edit.is_some() {
                     state.message_action_error = None;
@@ -2146,13 +2168,13 @@ pub(crate) fn visual_history_page(state: &mut State, messages: Vec<ChatMessage>)
     ));
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "native-perf"))]
 pub(crate) fn visual_fixture(
     scheme: crate::config::ColorScheme,
     chats: Vec<ChatSummary>,
     messages: Vec<ChatMessage>,
 ) -> State {
-    let (mut state, _) = boot(Adapter::for_tests(), scheme);
+    let (mut state, _) = boot(Adapter::fixture(), scheme);
     state.authorization_state = Some(AuthorizationState::Ready);
     state.open_chat_id = chats.first().map(|chat| chat.id);
     state.chats = chats;
@@ -2371,7 +2393,7 @@ mod tests {
 
     #[test]
     fn main_list_fetches_next_page_on_scroll_and_preserves_rank_order() {
-        let (mut state, _) = boot(Adapter::for_tests(), crate::config::ColorScheme::Light);
+        let (mut state, _) = boot(Adapter::fixture(), crate::config::ColorScheme::Light);
         drop(update(
             &mut state,
             Message::BackendEvent(BackendEvent::AuthorizationChanged(
@@ -2690,7 +2712,7 @@ mod tests {
     }
 
     fn conversation_with_own_message(actions: MessageActions) -> State {
-        let (mut state, _) = boot(Adapter::for_tests(), Default::default());
+        let (mut state, _) = boot(Adapter::fixture(), Default::default());
         state.open_chat_id = Some(10);
         let mut own = message(1);
         own.is_outgoing = true;
@@ -2789,7 +2811,7 @@ mod tests {
     }
 
     fn unread_conversation() -> State {
-        let (mut state, _) = boot(Adapter::for_tests(), Default::default());
+        let (mut state, _) = boot(Adapter::fixture(), Default::default());
         state.authorization_state = Some(AuthorizationState::Ready);
         state.open_chat_id = Some(10);
         state.chats.push(unread_chat(10));
@@ -2919,7 +2941,7 @@ mod tests {
 
     #[test]
     fn live_content_updates_replace_styles_even_when_text_is_unchanged() {
-        let (mut state, _) = boot(Adapter::for_tests(), Default::default());
+        let (mut state, _) = boot(Adapter::fixture(), Default::default());
         state.open_chat_id = Some(10);
         let mut original = message(1);
         original.text = "unchanged".into();
@@ -2956,7 +2978,7 @@ mod tests {
 
     #[test]
     fn revealing_a_spoiler_keeps_previews_masked_and_an_edit_hides_it_again() {
-        let (mut state, _) = boot(Adapter::for_tests(), Default::default());
+        let (mut state, _) = boot(Adapter::fixture(), Default::default());
         state.open_chat_id = Some(10);
         let mut chat = unread_chat(10);
         chat.last_message_id = Some(1);

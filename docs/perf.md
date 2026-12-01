@@ -384,6 +384,14 @@ of process CPU. Its RSS was 233,980 → 225,684 KiB and peak RSS
 
 ### Native measurements still open
 
+The native replay runner now records input and app markers, optional
+compositor presentation timestamps, TDLib and iced warning counts, and
+process CPU/RSS on one timeline. Its reporting pipeline was checked with
+controlled timestamps. The sandbox could neither reach the desktop display
+nor start an Xvfb server, so there is no new native baseline. The
+authenticated Test DC measurements and one-hour RSS still require a local
+desktop run. See the [native replay guide](performance-guide.md#phase-75-native-replay-and-event-logs).
+
 | Metric | Before | After | Constraint |
 | --- | --- | --- | --- |
 | Cold process start, first presented frame and first usable input | Not measured | Not measured | No usable X11 or Wayland session in the sandbox. |

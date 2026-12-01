@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::{
     fs::{File, create_dir_all},
     io::{BufWriter, Write},
@@ -5,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
 use iced::{
     Event, Rectangle, Renderer, Size,
     advanced::{
@@ -25,8 +27,10 @@ use crate::{
     domain::{ChatMessage, ChatSummary, MessagePreview, MessageReply, TextRun, TextStyle},
 };
 
+#[cfg(test)]
 use super::{m, theme, view};
 
+#[cfg(test)]
 const WIDE_SIZE: Size = Size::new(1920.0, 1024.0);
 
 #[test]
@@ -87,7 +91,7 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
 fn authorization_screens_follow_backend_events() {
     use crate::domain::{AuthorizationState, BackendEvent};
 
-    let (mut state, _) = app::boot(crate::tg::Adapter::for_tests(), ColorScheme::Light);
+    let (mut state, _) = app::boot(crate::tg::Adapter::fixture(), ColorScheme::Light);
     let renderer = renderer();
     let limits = Limits::new(Size::ZERO, m::WINDOW_SIZE);
     let mut tree = Tree::empty();
@@ -171,6 +175,7 @@ fn capture_visual_baseline() {
     }
 }
 
+#[cfg(test)]
 fn renderer() -> Renderer {
     Renderer::new(
         theme::typography::BODY_FONT,
@@ -178,6 +183,7 @@ fn renderer() -> Renderer {
     )
 }
 
+#[cfg(test)]
 fn capture(path: &Path, state: &app::State, size: Size) -> std::io::Result<()> {
     let theme = theme::iced_theme(state.color_scheme());
     let mut renderer = renderer();
@@ -234,7 +240,13 @@ fn capture(path: &Path, state: &app::State, size: Size) -> std::io::Result<()> {
     file.flush()
 }
 
+#[cfg(test)]
 fn fixture(scheme: ColorScheme) -> app::State {
+    let (chats, messages) = fixture_data();
+    app::visual_fixture(scheme, chats, messages)
+}
+
+fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
     let chats = [
         ("Weekend plans", "I’ll bring a map and a thermos.", 0),
         ("Studio notes", "Updated checklist for the afternoon", 3),
@@ -312,7 +324,7 @@ fn fixture(scheme: ColorScheme) -> app::State {
     messages[4].forwarded_from = Some("Trail notices".into());
     messages[4].is_text = false;
     messages[5].is_edited = true;
-    app::visual_fixture(scheme, chats, messages)
+    (chats, messages)
 }
 
 fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage {
@@ -331,6 +343,91 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         forwarded_from: None,
     }
 }
+fn latin_only() -> bool {
+    std::env::var_os("UI_PERF_LATIN_ONLY").is_some()
+}
+
+fn repeated_chats(template: &[ChatSummary]) -> Vec<ChatSummary> {
+    (1..=50)
+        .map(|id| {
+            let mut chat = template[(id - 1) % template.len()].clone();
+            chat.id = id as i64;
+            chat
+        })
+        .collect()
+}
+
+fn repeated_messages(template: &[ChatMessage], count: i64, latin_only: bool) -> Vec<ChatMessage> {
+    let long_line = if latin_only {
+        "A long formatted line with English, Ellinika and CJK. "
+    } else {
+        "A long formatted line with English, Ελληνικά and 日本語. "
+    };
+    (1..=count)
+        .map(|id| {
+            let mut entry = template[(id - 1) as usize % template.len()].clone();
+            entry.id = id;
+            entry.date = 1_761_819_240 + id as i32 * 30;
+            if id % 11 == 0 {
+                entry.text = long_line.repeat(18);
+                entry.text_runs = Box::new([TextRun {
+                    end: entry.text.len(),
+                    style: TextStyle::BOLD,
+                }]);
+            }
+            entry
+        })
+        .collect()
+}
+
+#[cfg(feature = "native-perf")]
+pub(crate) fn run_perf_fixture() -> iced::Result {
+    use crate::domain::BackendEvent;
+    use iced::Task;
+    use std::sync::Arc;
+
+    let (template_chats, template_messages) = fixture_data();
+    let template_messages: Arc<[ChatMessage]> = template_messages.into();
+    let startup_template = Arc::clone(&template_messages);
+    let mut chats = repeated_chats(&template_chats);
+    let latin_only = latin_only();
+    const HISTORY_LENGTH: i64 = 250;
+    for chat in &mut chats {
+        chat.unread_count = 0;
+        chat.last_message_id = Some(HISTORY_LENGTH);
+    }
+
+    super::run_window(
+        move || {
+            let state = app::visual_fixture(
+                ColorScheme::Light,
+                chats.clone(),
+                repeated_messages(&startup_template, HISTORY_LENGTH, latin_only),
+            );
+            tracing::debug!(target: "tg_desktop_rs::perf", event = "fixture_ready");
+            (state, Task::none())
+        },
+        move |state, message| {
+            let app::Message::OpenChat(chat_id) = message else {
+                return app::update(state, message);
+            };
+            if state.open_chat_id() == Some(chat_id) {
+                return Task::none();
+            }
+            drop(app::update(state, app::Message::OpenChat(chat_id)));
+            app::update(
+                state,
+                app::Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
+                    chat_id,
+                    messages: repeated_messages(&template_messages, HISTORY_LENGTH, latin_only),
+                    has_older_messages: false,
+                }),
+            )
+        },
+        "tg-desktop-rs performance fixture",
+    )
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "reports synthetic layout time and Linux RSS"]
@@ -408,41 +505,12 @@ fn measure_interactive_ui() {
     let count: i64 = std::env::var("UI_PERF_MESSAGES")
         .map_or(250, |count| count.parse().expect("valid message count"));
     let scenario = std::env::var("UI_PERF_SCENARIO").unwrap_or_else(|_| "scroll".into());
-    let latin_only = std::env::var_os("UI_PERF_LATIN_ONLY").is_some();
-    let long_line = if latin_only {
-        "A long formatted line with English, Ellinika and CJK. "
-    } else {
-        "A long formatted line with English, Ελληνικά and 日本語. "
-    };
-    let template = fixture(ColorScheme::Light);
-    let chats: Vec<_> = (1..=50)
-        .map(|id| {
-            let mut chat = template.chats()[(id - 1) % template.chats().len()].clone();
-            chat.id = id as i64;
-            chat
-        })
-        .collect();
-    let messages = || {
-        (1..=count)
-            .map(|id| {
-                let mut entry =
-                    template.messages()[(id - 1) as usize % template.messages().len()].clone();
-                entry.id = id;
-                entry.date = 1_761_819_240 + id as i32 * 30;
-                if id % 11 == 0 {
-                    entry.text = long_line.repeat(18);
-                    entry.text_runs = Box::new([TextRun {
-                        end: entry.text.len(),
-                        style: TextStyle::BOLD,
-                    }]);
-                }
-                entry
-            })
-            .collect::<Vec<_>>()
-    };
+    let (template_chats, template_messages) = fixture_data();
+    let chats = repeated_chats(&template_chats);
+    let latin_only = latin_only();
+    let messages = || repeated_messages(&template_messages, count, latin_only);
     let mut older_page = if scenario == "typing-page" {
-        template
-            .messages()
+        template_messages
             .iter()
             .cycle()
             .take(50)
@@ -459,7 +527,7 @@ fn measure_interactive_ui() {
     };
     let startup = Instant::now();
     let mut state = if scenario == "startup" {
-        let (mut state, _) = app::boot(crate::tg::Adapter::for_tests(), ColorScheme::Light);
+        let (mut state, _) = app::boot(crate::tg::Adapter::fixture(), ColorScheme::Light);
         drop(app::update(
             &mut state,
             app::Message::BackendEvent(BackendEvent::AuthorizationChanged(

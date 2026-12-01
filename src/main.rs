@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod domain;
+mod perf_log;
 mod tg;
 mod ui;
 
@@ -12,14 +13,33 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let fixture = cfg!(feature = "native-perf") && std::env::var_os("TG_PERF_FIXTURE").is_some();
+    let test_dc_required = std::env::var_os("TG_PERF_TEST_DC").is_some();
+    let subscriber = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    let _log_drain = if fixture || test_dc_required {
+        let (sink, drain) =
+            perf_log::Sink::start().context("failed to start performance logging")?;
+        subscriber.with_writer(sink).with_ansi(false).init();
+        tracing::debug!(target: "tg_desktop_rs::perf", event = "start");
+        Some(drain)
+    } else {
+        subscriber.init();
+        None
+    };
+
+    #[cfg(feature = "native-perf")]
+    if fixture {
+        return ui::run_perf_fixture().map_err(Into::into);
+    }
 
     let config =
         config::Config::load("config.toml").context("failed to load application config")?;
+    anyhow::ensure!(
+        !test_dc_required || config.use_test_dc(),
+        "the performance run requires test_dc = true"
+    );
     let data_dir = config
         .data_dir()
         .context("failed to resolve application data directory")?;

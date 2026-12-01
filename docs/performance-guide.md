@@ -128,3 +128,77 @@ changes still invalidate the appropriate geometry. Bound both the data
 window and render state, and check which objects drop when switching chats.
 Check append, prepend, deletion, spoilers, long replies, theme changes and
 narrow windows as well as the happy path.
+
+## Phase 7.5 native replay and event logs
+
+Run this on a local desktop. The built-in replay uses X11 and the system
+`xdotool` command. Keep the window visible, avoid interacting with the desktop
+during the replay, and use a 1024 × 768 client area at 1× scale.
+
+```sh
+scripts/check-ui-perf.sh --out /tmp/tg-ui-replay --refresh-hz 60
+```
+
+The script builds the pinned release binary with the opt-in `native-perf`
+feature. The fixture opens 50 dialogs and a 250-message history in the regular
+iced window, feeds synthetic history on chat switches, and starts no TDLib
+client. The input sequence measures settled idle, wheel scrolls, chat switches,
+composer keystrokes and resizing. Run with `UI_PERF_LATIN_ONLY=1` to control
+for the mixed-script history. On XWayland label the result XWayland. For
+a native Wayland replay, pass a compositor-specific `--driver /path/to/driver`.
+The driver receives `UI_PERF_PID`, `UI_PERF_MODE`, `UI_PERF_INPUT_CSV` and
+`UI_PERF_FRAMES_CSV`. Write inputs to the supplied path with the CSV header
+`input_ns,action` and actions `scroll`, `switch`, `typing` and `resize`.
+Timestamp each input at dispatch. Leave time for the last action and flush the
+files before exiting. With the built-in X11 driver the timestamp includes
+launching the xdotool command.
+
+For frame pacing, export **presentation feedback for the app surface** from
+the compositor into a CSV with the single column `presented_ns`. Pass the
+export with `--frames /path/to/frames.csv`, or let the custom driver populate
+`UI_PERF_FRAMES_CSV`. Inputs and presentation use Unix epoch nanoseconds.
+If the compositor clock is monotonic, take an epoch/monotonic anchor on the
+same machine and convert each timestamp with
+`epoch_ns = anchor_epoch_ns + (presentation_ns - anchor_monotonic_ns)`.
+Capture from launch through the end of replay. The runner leaves presentation
+metrics unset when no display trace is supplied.
+
+Each run writes `timeline.jsonl` and `summary.json`. The report counts
+coincident iced subscription saturation, TDLib queue recovery, rate limiting,
+and stale calloop source warnings by action. A TDLib queue recovery warning
+can represent several dropped updates. The timeline distinguishes raw TDLib
+warnings timestamped on capture from timestamped application logs. It records
+no raw log lines, credentials, chat identifiers, or message contents.
+Profiling runs send formatted tracing records through a bounded queue to
+a logging thread. If the queue drops records, the report flags the run as
+incomplete.
+
+The report gives matched sample counts, median, p95, and maximum. For switching,
+it separates input to chat selection from input to history ready and the time
+spent loading in the TDLib adapter. Candidate input-to-presentation pairs
+require an app marker and a subsequent presentation for the surface before
+the next action or one second, whichever comes first. The compositor trace
+cannot prove that a specific frame contains the visual response. Compare the
+matched counts alongside timings, particularly during bursts where events may
+coalesce. Frame-pacing intervals cover consecutive presentations during the
+scroll, typing, and resize bursts, against the refresh period passed on the
+command line. Check the observed input cadence alongside those intervals
+because the app redraws in response to events.
+
+Run the real backend from a directory with a dedicated Test DC `config.toml`
+(`test_dc = true` and a separate `data_dir`) and Test DC credentials in the
+environment or its local `.env`.
+
+```sh
+/path/to/tg-desktop-rs/scripts/check-ui-perf.sh --test-dc --out /tmp/tg-ui-test-dc
+```
+
+Complete login, open a chat, and leave the app running for at least an hour
+after opening it. The default 65-minute capture allows five minutes for those
+steps. Use `--duration` to extend the run, or shorten it for a smoke check.
+The report includes the first available RSS sample after authorization,
+dialog loading, history loading, and one hour after first history load.
+With an existing session the report measures startup to authorization ready.
+A fresh session also measures the time from the last auth submission. Use
+`--inputs` and `--frames` to correlate manually recorded actions and display
+feedback for this run. Avoid repeating operations during `FLOOD_WAIT`.

@@ -2,8 +2,10 @@
 
 mod components;
 mod theme;
-#[cfg(test)]
+#[cfg(any(test, feature = "native-perf"))]
 mod visual;
+#[cfg(feature = "native-perf")]
+pub(crate) use visual::run_perf_fixture;
 
 use crate::{app, config::ColorScheme, domain::AuthorizationState, tg::Adapter};
 use components::{composer, history, overlay, sidebar};
@@ -19,21 +21,29 @@ use theme::metrics as m;
 
 /// Runs the application window.
 pub fn run(backend: Adapter, scheme: ColorScheme) -> iced::Result {
-    iced::application(
+    run_window(
         move || app::boot(backend.clone(), scheme),
         app::update,
-        view,
+        "tg-desktop-rs",
     )
-    .title(|_: &app::State| String::from("tg-desktop-rs"))
-    .window(window::Settings {
-        size: m::WINDOW_SIZE,
-        min_size: Some(m::MIN_WINDOW_SIZE),
-        ..window::Settings::default()
-    })
-    .subscription(app::subscription)
-    .theme(|state: &app::State| theme::iced_theme(state.color_scheme()))
-    .default_font(theme::typography::BODY_FONT)
-    .run()
+}
+
+fn run_window(
+    boot: impl Fn() -> (app::State, iced::Task<app::Message>) + 'static,
+    update: impl Fn(&mut app::State, app::Message) -> iced::Task<app::Message> + 'static,
+    title: &'static str,
+) -> iced::Result {
+    iced::application(boot, update, view)
+        .title(move |_: &app::State| title.to_owned())
+        .window(window::Settings {
+            size: m::WINDOW_SIZE,
+            min_size: Some(m::MIN_WINDOW_SIZE),
+            ..window::Settings::default()
+        })
+        .subscription(app::subscription)
+        .theme(|state: &app::State| theme::iced_theme(state.color_scheme()))
+        .default_font(theme::typography::BODY_FONT)
+        .run()
 }
 
 fn workspace(state: &app::State) -> Element<'_, app::Message> {

@@ -7,6 +7,7 @@ debug
 !.env.example
 *.session
 *.session-journal
+.cargo 
 
 # Telegram backend experiment data must live outside the repository.
 **/tdlib-data/
