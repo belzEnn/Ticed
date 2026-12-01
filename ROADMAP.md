@@ -159,7 +159,7 @@ measurements.
 
 ## 9.  Desktop integration
 
-- **9.1 Notifications.** ☐ Pure notify/don't-notify decision (incoming,
+- **9.1 Notifications.** ✅ Pure notify/don't-notify decision (incoming,
   unmuted, newer than last read, app in background or chat not open); Linux
   first.
 - **9.2 Search.** ☐ In-chat search and global search of chats and messages.

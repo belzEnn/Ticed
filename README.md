@@ -20,3 +20,6 @@ sponsored by Telegram. You need your own API credentials from
 https://my.telegram.org. Please follow the Telegram API Terms of Service; the
 use of third-party clients can lead to limits on an account, so test with a
 secondary account or the Telegram test servers.
+On Linux, desktop notifications use `notify-send` and the session's
+notification service. Notifications show the chat title and a generic
+message indicator.

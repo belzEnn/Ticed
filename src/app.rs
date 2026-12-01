@@ -22,6 +22,7 @@ use crate::{
     tg::{Adapter, AdapterCommandError},
 };
 
+const NOTIFICATION_DELIVERY_LIMIT: usize = 4;
 const MEDIA_REQUEST_LIMIT: usize = 2;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(1000 / VIDEO_PREVIEW_FPS as u64);
 const REPLY_LOOKUP_BATCH_SIZE: usize = 4;
@@ -50,6 +51,7 @@ pub(crate) struct State {
     open_chat_summary: Option<ChatSummary>,
     forward_chat_summary: Option<ChatSummary>,
     window_focused: bool,
+    notifications_in_flight: usize,
     closing_window: Option<window::Id>,
     history_read: HistoryRead,
     read_in_flight: Option<PendingRead>,
@@ -311,6 +313,7 @@ pub(crate) enum Message {
         result: Result<(), AdapterCommandError>,
     },
     WindowFocusChanged(bool),
+    NotificationDelivered,
     WindowCloseRequested(window::Id),
     BackendShutdownFinished(Result<(), AdapterCommandError>),
     HistoryReadBoundary(MessageAddress),
@@ -411,6 +414,7 @@ pub(crate) fn boot(
         open_chat_summary: None,
         forward_chat_summary: None,
         window_focused: false,
+        notifications_in_flight: 0,
         closing_window: None,
         history_read: HistoryRead::default(),
         read_in_flight: None,
@@ -758,6 +762,39 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::ChatListInvalidated) => {
             state.chat_pages.refresh_required = true;
             return refresh_chat_pages(state);
+        }
+        Message::BackendEvent(BackendEvent::NotificationCandidate {
+            address,
+            title,
+            muted,
+            last_read_message_id,
+        }) => {
+            let read_boundary = state
+                .chat(address.chat_id)
+                .map_or(last_read_message_id, |chat| {
+                    last_read_message_id.max(chat.last_read_inbox_message_id)
+                });
+            if cfg!(target_os = "linux")
+                && state.authorization_state == Some(AuthorizationState::Ready)
+                && !state.logout_pending
+                && state.notifications_in_flight < NOTIFICATION_DELIVERY_LIMIT
+                && should_notify(
+                    true,
+                    muted,
+                    address,
+                    read_boundary,
+                    state.window_focused,
+                    state.open_chat_id,
+                )
+            {
+                state.notifications_in_flight += 1;
+                return Task::perform(deliver_notification(title), |()| {
+                    Message::NotificationDelivered
+                });
+            }
+        }
+        Message::NotificationDelivered => {
+            state.notifications_in_flight = state.notifications_in_flight.saturating_sub(1);
         }
         Message::BackendEvent(BackendEvent::ChatInboxRead {
             chat_id,
@@ -1737,6 +1774,40 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AuthorizationCommandSent(Ok(())) => {}
     }
     Task::none()
+}
+
+fn should_notify(
+    incoming: bool,
+    muted: bool,
+    address: MessageAddress,
+    last_read_message_id: i64,
+    focused: bool,
+    open_chat_id: Option<i64>,
+) -> bool {
+    incoming
+        && !muted
+        && address.message_id > last_read_message_id
+        && (!focused || open_chat_id != Some(address.chat_id))
+}
+
+async fn deliver_notification(title: String) {
+    let (finished, wait) = iced::futures::channel::oneshot::channel();
+    let worker = std::thread::Builder::new()
+        .name("desktop-notification".into())
+        .spawn(move || {
+            use std::process::{Command, Stdio};
+
+            let _ = Command::new("notify-send")
+                .args(["--app-name=Telegram", "--", &title, "New message"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = finished.send(());
+        });
+    if worker.is_ok() {
+        let _ = wait.await;
+    }
 }
 
 fn sort_chats(chats: &mut [ChatSummary]) {
@@ -3999,6 +4070,20 @@ mod tests {
         );
         assert_eq!(state.chats[0].unread_count, 0);
         assert_eq!(state.chats[0].last_read_inbox_message_id, 5);
+    }
+
+    #[test]
+    fn notifications_require_an_unread_incoming_message_in_an_unmuted_chat() {
+        let address = MessageAddress {
+            chat_id: 10,
+            message_id: 42,
+        };
+        assert!(should_notify(true, false, address, 41, false, Some(10)));
+        assert!(should_notify(true, false, address, 41, true, Some(11)));
+        assert!(!should_notify(true, false, address, 41, true, Some(10)));
+        assert!(!should_notify(true, false, address, 42, false, None));
+        assert!(!should_notify(false, false, address, 41, false, None));
+        assert!(!should_notify(true, true, address, 41, false, None));
     }
 
     #[test]

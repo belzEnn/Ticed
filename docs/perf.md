@@ -449,3 +449,11 @@ progress checks while it is active. Saving uses a 64 KiB buffer in a blocking
 worker and publishes the finished file without overwriting an existing name.
 This slice adds no periodic work when idle. Authenticated Test DC download
 latency and RSS after login, opening a chat, and one hour remain unmeasured.
+
+## Desktop notifications (Phase 9.1)
+
+The Linux integration performs settings lookups for incoming events only.
+It bounds concurrent lookups to 12 and system notification deliveries to
+four, with no idle polling or retained message bodies. Authenticated Test DC
+notification latency and RSS after login, opening a chat, and one hour remain
+unmeasured.

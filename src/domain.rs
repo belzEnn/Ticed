@@ -110,6 +110,13 @@ pub enum BackendEvent {
         request_id: u64,
         message: String,
     },
+    /// An incoming message with the effective notification settings.
+    NotificationCandidate {
+        address: MessageAddress,
+        title: String,
+        muted: bool,
+        last_read_message_id: i64,
+    },
     /// A newly received or sent message in a chat.
     NewMessage {
         chat_id: i64,

@@ -5,8 +5,8 @@ use std::{borrow::Cow, cmp::Reverse, sync::Arc};
 use tdlib_rs::{
     enums::{
         AuthorizationState as TdAuthorizationState, ChatList as TdChatList, ChatMemberStatus,
-        ChatType, MessageContent, MessageOrigin, MessageReplyTo, TextEntityType, ThumbnailFormat,
-        Update,
+        ChatType, MessageContent, MessageOrigin, MessageReplyTo, NotificationSettingsScope,
+        TextEntityType, ThumbnailFormat, Update,
     },
     types::{
         Chat, ChatPhotoInfo, File, FormattedText, Minithumbnail, Photo, TextEntity, Thumbnail,
@@ -67,6 +67,32 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
         position: position.order,
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
     })
+}
+
+pub(super) fn notification_scope(chat: &Chat) -> NotificationSettingsScope {
+    match &chat.r#type {
+        ChatType::Private(_) | ChatType::Secret(_) => NotificationSettingsScope::PrivateChats,
+        ChatType::Supergroup(group) if group.is_channel => NotificationSettingsScope::ChannelChats,
+        ChatType::BasicGroup(_) | ChatType::Supergroup(_) => NotificationSettingsScope::GroupChats,
+    }
+}
+
+pub(super) fn notification_candidate(
+    address: MessageAddress,
+    chat: Chat,
+    default_mute_for: i32,
+) -> BackendEvent {
+    let muted = if chat.notification_settings.use_default_mute_for {
+        default_mute_for > 0
+    } else {
+        chat.notification_settings.mute_for > 0
+    };
+    BackendEvent::NotificationCandidate {
+        address,
+        title: chat.title,
+        muted,
+        last_read_message_id: chat.last_read_inbox_message_id,
+    }
 }
 
 pub(super) fn text_permission_changed(update: &Update, chat_id: i64, peer: &ChatType) -> bool {

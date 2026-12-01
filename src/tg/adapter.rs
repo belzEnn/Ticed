@@ -42,6 +42,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const CHAT_PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_HISTORY_LIMIT: usize = 50;
 const SENDER_NAME_CACHE_LIMIT: usize = 2 * CHAT_HISTORY_LIMIT;
+const NOTIFICATION_LOOKUP_LIMIT: usize = 12;
+const NOTIFICATION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(15);
 const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(8);
 const VIDEO_PREVIEW_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -608,6 +610,7 @@ async fn run_supervisor(
     let mut pending_message_ids = HashMap::new();
     let mut pending_forward = None;
     let mut background_requests = JoinSet::new();
+    let mut notification_lookups = JoinSet::new();
     let mut history_page_job: Option<(u64, tokio::task::AbortHandle)> = None;
     let mut open_history_job: Option<tokio::task::AbortHandle> = None;
     let mut chat_page_job: Option<tokio::task::AbortHandle> = None;
@@ -629,6 +632,13 @@ async fn run_supervisor(
                     if events.send(event).await.is_err() {
                         break;
                     }
+                }
+            }
+            Some(result) = notification_lookups.join_next(), if !notification_lookups.is_empty() => {
+                if let Ok(Ok(Some(event))) = result
+                    && events.send(event).await.is_err()
+                {
+                    break;
                 }
             }
             command = commands.recv() => match command {
@@ -942,6 +952,7 @@ async fn run_supervisor(
                             if let Some(job) = chat_page_job.take() {
                                 job.abort();
                             }
+                            notification_lookups.abort_all();
                             client_closed = true;
                             account_user_id = None;
                             open_chat_id = None;
@@ -1028,6 +1039,15 @@ async fn run_supervisor(
                     match update {
                         tdlib_rs::enums::Update::NewMessage(update) => {
                             let chat_id = update.message.chat_id;
+                            if cfg!(target_os = "linux")
+                                && !update.message.is_outgoing
+                                && notification_lookups.len() < NOTIFICATION_LOOKUP_LIMIT
+                            {
+                                let address = MessageAddress { chat_id, message_id: update.message.id };
+                                notification_lookups.spawn(tokio::time::timeout(
+                                    NOTIFICATION_LOOKUP_TIMEOUT, notification_candidate(address, client_id),
+                                ));
+                            }
                             if open_chat_id != Some(chat_id) {
                                 continue;
                             }
@@ -1116,7 +1136,8 @@ async fn run_supervisor(
                                 if let Some(job) = chat_page_job.take() {
                                     job.abort();
                                 }
-                                client_closed = true;
+                                notification_lookups.abort_all();
+                            client_closed = true;
                                 account_user_id = None;
                                 open_chat_id = None;
                                 open_chat_type = None;
@@ -1150,6 +1171,29 @@ async fn run_supervisor(
             },
         }
     }
+}
+
+async fn notification_candidate(address: MessageAddress, client_id: i32) -> Option<BackendEvent> {
+    use tdlib_rs::{enums, functions};
+
+    let enums::Chat::Chat(chat) = functions::get_chat(address.chat_id, client_id).await.ok()?;
+    let default_mute_for = if chat.notification_settings.use_default_mute_for {
+        let enums::ScopeNotificationSettings::ScopeNotificationSettings(settings) =
+            functions::get_scope_notification_settings(
+                mapping::notification_scope(&chat),
+                client_id,
+            )
+            .await
+            .ok()?;
+        settings.mute_for
+    } else {
+        0
+    };
+    Some(mapping::notification_candidate(
+        address,
+        chat,
+        default_mute_for,
+    ))
 }
 
 async fn history_before(
