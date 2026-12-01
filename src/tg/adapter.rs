@@ -24,12 +24,13 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, DeleteScope,
-    Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, MAX_PENDING_SENDS,
-    MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels, MediaSource, MediaViewProgress,
-    MediaViewSource, MessageAction, MessageAddress, SearchCursor, SearchPage, SearchRequest,
-    SearchScope, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES,
-    VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
+    AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage, ChatPageAnchor,
+    ChatPageQuery, DeleteScope, Document, DownloadProgress, HistoryEdge, HistoryLocation,
+    HistoryWindow, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat,
+    MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
+    SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
+    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
+    VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
 };
 
 use super::mapping;
@@ -197,6 +198,7 @@ impl Adapter {
                 let (update_sender, mut update_receiver) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
                 let (overflow_sender, overflow_receiver) = mpsc::channel(1);
                 let (closed_sender, mut closed_receiver) = watch::channel(None);
+                let (folder_sender, folder_receiver) = watch::channel(None);
                 let receiver_running = Arc::new(AtomicBool::new(true));
                 let receiver_running_task = Arc::clone(&receiver_running);
                 let receive_thread =
@@ -209,6 +211,7 @@ impl Adapter {
                                 overflow_sender,
                                 receiver_running_task,
                                 closed_sender,
+                                folder_sender,
                             )
                         });
 
@@ -236,6 +239,7 @@ impl Adapter {
                             command_receiver,
                             &mut update_receiver,
                             overflow_receiver,
+                            folder_receiver,
                             event_sender,
                         ) => None,
                     };
@@ -562,9 +566,19 @@ fn receive_updates(
     overflow_sender: mpsc::Sender<()>,
     running: Arc<AtomicBool>,
     closed: watch::Sender<Option<i32>>,
+    folders: watch::Sender<Option<(i32, Vec<ChatFolder>)>>,
 ) {
     while running.load(Ordering::Acquire) {
         if let Some(update) = tdlib_rs::receive() {
+            // Folder metadata is a snapshot. Coalesce it independently of
+            // history traffic so the latest list survives update overflow.
+            let update = match update {
+                (tdlib_rs::enums::Update::ChatFolders(update), client_id) => {
+                    folders.send_replace(Some((client_id, mapping::chat_folders(update))));
+                    continue;
+                }
+                update => update,
+            };
             if mapping::authorization_state(&update.0) == Some(AuthorizationState::Closed) {
                 closed.send_replace(Some(update.1));
             }
@@ -617,10 +631,13 @@ async fn run_supervisor(
     mut commands: mpsc::Receiver<BackendCommand>,
     updates: &mut mpsc::Receiver<(tdlib_rs::enums::Update, i32)>,
     mut update_overflows: mpsc::Receiver<()>,
+    mut folders: watch::Receiver<Option<(i32, Vec<ChatFolder>)>>,
     events: mpsc::Sender<BackendEvent>,
 ) {
     let mut client_id = *active_client_id;
     let mut client_closed = false;
+    let mut active_chat_list = ChatList::Main;
+    let mut latest_chat_page_request = 0;
     let mut account_user_id = None;
     let mut open_chat_id = None;
     let mut open_chat_type = None;
@@ -652,6 +669,16 @@ async fn run_supervisor(
                     if events.send(event).await.is_err() {
                         break;
                     }
+                }
+            }
+            Ok(()) = folders.changed() => {
+                let snapshot = folders.borrow_and_update().clone();
+                if let Some((folder_client, tabs)) = snapshot
+                    && folder_client == client_id
+                    && !client_closed
+                    && events.send(BackendEvent::ChatFoldersUpdated(tabs)).await.is_err()
+                {
+                    break;
                 }
             }
             Some(result) = notification_lookups.join_next(), if !notification_lookups.is_empty() => {
@@ -722,6 +749,10 @@ async fn run_supervisor(
                     }
                 }
                 Some(BackendCommand::LoadChatPage(query)) => {
+                    if query.request_id < latest_chat_page_request {
+                        continue;
+                    }
+                    latest_chat_page_request = query.request_id;
                     if client_closed {
                         let _ = events.send(BackendEvent::ChatPageFailed {
                             request_id: query.request_id,
@@ -737,6 +768,7 @@ async fn run_supervisor(
                             INITIALIZATION_TIMEOUT, tdlib_rs::functions::get_me(client_id),
                         ).await.ok().and_then(Result::ok).map(mapping::user_id);
                     }
+                    active_chat_list = query.list;
                     chat_page_job = Some(background_requests.spawn(
                         load_chat_page(query, client_id, account_user_id),
                     ));
@@ -998,6 +1030,7 @@ async fn run_supervisor(
                                 job.abort();
                             }
                             notification_lookups.abort_all();
+                            active_chat_list = ChatList::Main;
                             client_closed = true;
                             account_user_id = None;
                             open_chat_id = None;
@@ -1031,42 +1064,33 @@ async fn run_supervisor(
                             break;
                         }
                     }
-                    if let Some(chat_id) = mapping::chat_removed_from_main_list(&update) {
-                        if events.send(BackendEvent::ChatRemoved(chat_id)).await.is_err() {
-                            break;
-                        }
-                    } else if let tdlib_rs::enums::Update::NewChat(new_chat) = &update {
-                        match mapping::chat(&new_chat.chat, account_user_id) {
-                            Some(chat) => {
-                                if events.send(BackendEvent::ChatUpdated(chat)).await.is_err() {
-                                    break;
-                                }
-                                tracing::debug!("published chat summary from new-chat update");
-                            }
-                            None => tracing::debug!(
-                                "new-chat update has no main-list position yet"
-                            ),
-                        }
-                    } else if let Some(chat_id) = mapping::chat_update_id(&update) {
+                    let removed = mapping::chat_removed_from_list(&update, active_chat_list);
+                    if let Some(chat_id) = removed
+                        && events.send(BackendEvent::ChatRemoved(active_chat_list, chat_id)).await.is_err()
+                    {
+                        break;
+                    }
+                    let chat_event = if let tdlib_rs::enums::Update::NewChat(new_chat) = &update {
+                        mapping::chat_list_change(&new_chat.chat, account_user_id, active_chat_list, open_chat_id)
+                    } else if let Some(chat_id) = mapping::chat_update_id(&update)
+                        && (removed.is_none() || open_chat_id == Some(chat_id))
+                    {
                         match tdlib_rs::functions::get_chat(chat_id, client_id).await {
-                            Ok(tdlib_rs::enums::Chat::Chat(td_chat)) => {
-                                match mapping::chat(&td_chat, account_user_id) {
-                                    Some(chat) => {
-                                        if events.send(BackendEvent::ChatUpdated(chat)).await.is_err() {
-                                            break;
-                                        }
-                                        tracing::debug!("published chat summary from chat update");
-                                    }
-                                    None => tracing::debug!(
-                                        "chat update has no main-list position; skipped summary"
-                                    ),
-                                }
-                            }
-                            Err(error) => warn!(
-                                code = error.code,
-                                "could not read chat after Telegram update"
+                            Ok(tdlib_rs::enums::Chat::Chat(chat)) if removed.is_some() => Some(
+                                BackendEvent::OpenChatSummary(mapping::chat_summary(&chat, account_user_id, 0)),
                             ),
+                            Ok(tdlib_rs::enums::Chat::Chat(chat)) =>
+                                mapping::chat_list_change(&chat, account_user_id, active_chat_list, open_chat_id),
+                            Err(error) => {
+                                warn!(code = error.code, "could not read chat after Telegram update");
+                                None
+                            }
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(event) = chat_event && events.send(event).await.is_err() {
+                        break;
                     }
                     if let tdlib_rs::enums::Update::DeleteMessages(deletion) = &update
                         && !deletion.from_cache
@@ -1182,7 +1206,8 @@ async fn run_supervisor(
                                     job.abort();
                                 }
                                 notification_lookups.abort_all();
-                            client_closed = true;
+                                active_chat_list = ChatList::Main;
+                                client_closed = true;
                                 account_user_id = None;
                                 open_chat_id = None;
                                 open_chat_type = None;
@@ -1701,13 +1726,13 @@ async fn read_chat_page(
     client_id: i32,
     account_user_id: Option<i64>,
 ) -> Result<BackendEvent, tdlib_rs::types::Error> {
-    let list = Some(tdlib_rs::enums::ChatList::Main);
+    let list = mapping::td_chat_list(query.list);
     // TDLib's offset-free snapshot provides IDs only. Hydrate just the
     // requested range. Keep a lookahead to avoid requesting an already cached
     // page from the server after scrolling back to it.
     let end = query.offset.saturating_add(query.limit).saturating_add(1);
     let limit = i32::try_from(end).unwrap_or(i32::MAX);
-    let cached_ids = |limit| tdlib_rs::functions::get_chats(list.clone(), limit, client_id);
+    let cached_ids = |limit| tdlib_rs::functions::get_chats(Some(list.clone()), limit, client_id);
     let tdlib_rs::enums::Chats::Chats(mut snapshot) = cached_ids(limit).await?;
     let mut reached_end = false;
     let mut range = chat_page_range(query, &snapshot.chat_ids);
@@ -1715,7 +1740,7 @@ async fn read_chat_page(
         .unwrap_or(i32::MAX);
     if query.load_missing && requested as usize > snapshot.chat_ids.len() {
         let missing = (requested as usize - snapshot.chat_ids.len()).min(query.limit);
-        match tdlib_rs::functions::load_chats(list.clone(), missing as i32, client_id).await {
+        match tdlib_rs::functions::load_chats(Some(list.clone()), missing as i32, client_id).await {
             Ok(()) => {}
             Err(error) if error.code == 404 => reached_end = true,
             Err(error) => return Err(error),
@@ -1738,7 +1763,7 @@ async fn read_chat_page(
     for &chat_id in &snapshot.chat_ids[offset..next_offset] {
         let tdlib_rs::enums::Chat::Chat(chat) =
             tdlib_rs::functions::get_chat(chat_id, client_id).await?;
-        if let Some(chat) = mapping::chat(&chat, account_user_id) {
+        if let Some(chat) = mapping::chat(&chat, account_user_id, &list) {
             chats.push(chat);
         }
     }
@@ -1806,8 +1831,7 @@ async fn refresh_text_permission(
         let Ok(enums::Chat::Chat(chat)) = functions::get_chat(chat_id, client_id).await else {
             return (None, false, None);
         };
-        let summary = mapping::chat(&chat, account_user_id)
-            .unwrap_or_else(|| mapping::chat_summary(&chat, account_user_id, 0));
+        let summary = mapping::chat_summary(&chat, account_user_id, 0);
         let member_can_send = chat.permissions.can_send_basic_messages;
         let allowed = match &chat.r#type {
             enums::ChatType::Private(peer) => {

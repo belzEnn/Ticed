@@ -466,3 +466,11 @@ query cancels its worker. Navigating to a result loads at most 50 history
 rows around its older edge and reuses the existing history paging paths.
 Authenticated Test DC response times and RSS after login, opening a chat,
 and one hour remain unmeasured.
+
+## Chat folders (Phase 9.3)
+
+The adapter coalesces folder metadata in one bounded snapshot. Selecting a
+tab drops the previous chat and avatar list caches, retains the open chat,
+and reuses the existing 150-row list window. Only the active list is paged.
+Authenticated Test DC folder-switch latency and RSS after login, opening a
+chat, and one hour remain unmeasured.

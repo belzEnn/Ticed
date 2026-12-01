@@ -14,10 +14,10 @@ use tdlib_rs::{
 };
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatKind, ChatMessage, ChatSummary, ConnectionState,
-    Document, DownloadProgress, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES,
-    MediaFormat, MediaKind, MediaPreview, MediaSource, MediaViewSource, MessageActions,
-    MessageAddress, MessagePreview, MessageReply, SearchHit, TextRun, TextStyle,
+    AuthorizationState, BackendEvent, ChatFolder, ChatKind, ChatList, ChatMessage, ChatSummary,
+    ConnectionState, Document, DownloadProgress, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES,
+    MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview, MediaSource, MediaViewSource,
+    MessageActions, MessageAddress, MessagePreview, MessageReply, SearchHit, TextRun, TextStyle,
     VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
     VIEW_PHOTO_MAX_EDGE, VideoPreviewSource, conceal_spoilers,
 };
@@ -29,11 +29,48 @@ pub(super) enum MessageSenderReference {
     Chat(i64),
 }
 
-pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSummary> {
+pub(super) fn td_chat_list(list: ChatList) -> TdChatList {
+    match list {
+        ChatList::Main => TdChatList::Main,
+        ChatList::Folder(chat_folder_id) => {
+            TdChatList::Folder(tdlib_rs::types::ChatListFolder { chat_folder_id })
+        }
+    }
+}
+
+pub(super) fn chat_folders(update: tdlib_rs::types::UpdateChatFolders) -> Vec<ChatFolder> {
+    const MAX_FOLDERS: usize = 32;
+    let mut folders: Vec<_> = update
+        .chat_folders
+        .into_iter()
+        .take(MAX_FOLDERS)
+        .map(|folder| ChatFolder {
+            list: ChatList::Folder(folder.id),
+            title: MessagePreview::snippet(&folder.name.text.text),
+        })
+        .collect();
+    let main_index = usize::try_from(update.main_chat_list_position)
+        .unwrap_or_default()
+        .min(folders.len());
+    folders.insert(
+        main_index,
+        ChatFolder {
+            list: ChatList::Main,
+            title: "All chats".into(),
+        },
+    );
+    folders
+}
+
+pub(super) fn chat(
+    chat: &Chat,
+    account_user_id: Option<i64>,
+    list: &TdChatList,
+) -> Option<ChatSummary> {
     let position = chat
         .positions
         .iter()
-        .find(|position| position.list == TdChatList::Main)?;
+        .find(|position| position.list == *list && position.order != 0)?;
     Some(chat_summary(chat, account_user_id, position.order))
 }
 
@@ -837,36 +874,45 @@ pub(super) fn chat_title(chat: &Chat) -> String {
 pub(super) fn chat_update_id(update: &Update) -> Option<i64> {
     match update {
         Update::NewMessage(update) => Some(update.message.chat_id),
-        Update::NewChat(update) => Some(update.chat.id),
         Update::ChatTitle(update) => Some(update.chat_id),
         Update::ChatLastMessage(update) => Some(update.chat_id),
         Update::ChatPosition(update) => Some(update.chat_id),
-        Update::ChatAddedToList(update) if update.chat_list == TdChatList::Main => {
-            Some(update.chat_id)
-        }
-        Update::ChatRemovedFromList(update) if update.chat_list == TdChatList::Main => {
-            Some(update.chat_id)
-        }
+        Update::ChatDraftMessage(update) => Some(update.chat_id),
+        Update::ChatAddedToList(update) => Some(update.chat_id),
+        Update::ChatRemovedFromList(update) => Some(update.chat_id),
         _ => None,
     }
 }
 
-pub(super) fn chat_removed_from_main_list(update: &Update) -> Option<i64> {
+pub(super) fn chat_list_change(
+    chat: &Chat,
+    account_user_id: Option<i64>,
+    list: ChatList,
+    open_chat: Option<i64>,
+) -> Option<BackendEvent> {
+    let summary = self::chat(chat, account_user_id, &td_chat_list(list));
+    match summary {
+        Some(summary) => Some(BackendEvent::ChatUpdated(list, summary)),
+        None if open_chat == Some(chat.id) => Some(BackendEvent::OpenChatSummary(chat_summary(
+            chat,
+            account_user_id,
+            0,
+        ))),
+        None => None,
+    }
+}
+
+pub(super) fn chat_removed_from_list(update: &Update, list: ChatList) -> Option<i64> {
+    let list = td_chat_list(list);
+    let removed =
+        |position: &tdlib_rs::types::ChatPosition| position.list == list && position.order == 0;
     match update {
-        Update::ChatRemovedFromList(update) if update.chat_list == TdChatList::Main => {
+        Update::ChatRemovedFromList(update) if update.chat_list == list => Some(update.chat_id),
+        Update::ChatPosition(update) if removed(&update.position) => Some(update.chat_id),
+        Update::ChatLastMessage(update) if update.positions.iter().any(removed) => {
             Some(update.chat_id)
         }
-        Update::ChatPosition(update)
-            if update.position.list == TdChatList::Main && update.position.order == 0 =>
-        {
-            Some(update.chat_id)
-        }
-        Update::ChatLastMessage(update)
-            if update
-                .positions
-                .iter()
-                .any(|position| position.list == TdChatList::Main && position.order == 0) =>
-        {
+        Update::ChatDraftMessage(update) if update.positions.iter().any(removed) => {
             Some(update.chat_id)
         }
         _ => None,

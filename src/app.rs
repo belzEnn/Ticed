@@ -12,12 +12,12 @@ use tokio::sync::watch;
 
 use crate::{
     domain::{
-        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor,
-        ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, DownloadProgress, HistoryEdge,
-        HistoryLocation, HistoryWindow, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat,
-        MediaPixels, MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
-        MessageActions, MessageAddress, MessagePreview, MessageReply, SearchPage, SearchRequest,
-        SearchScope, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
+        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage,
+        ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, DownloadProgress,
+        HistoryEdge, HistoryLocation, HistoryWindow, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT,
+        MediaFormat, MediaPixels, MediaPreview, MediaSource, MediaViewProgress, MediaViewSource,
+        MessageAction, MessageActions, MessageAddress, MessagePreview, MessageReply, SearchPage,
+        SearchRequest, SearchScope, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -46,6 +46,8 @@ pub(crate) struct State {
     logout_pending: bool,
     chats: Vec<ChatSummary>,
     chat_pages: ChatPages,
+    chat_list: ChatList,
+    folders: Vec<ChatFolder>,
     search: Option<Search>,
     history_location: Option<HistoryLocation>,
     open_chat_id: Option<i64>,
@@ -343,6 +345,7 @@ pub(crate) enum Message {
         location: Option<HistoryLocation>,
         result: Result<(), AdapterCommandError>,
     },
+    SelectChatList(ChatList),
     OpenSearch(SearchScope),
     SearchChanged(String),
     SubmitSearch,
@@ -443,6 +446,8 @@ pub(crate) fn boot(
         logout_pending: false,
         chats: Vec::new(),
         chat_pages: ChatPages::default(),
+        chat_list: ChatList::Main,
+        folders: Vec::new(),
         search: None,
         history_location: None,
         open_chat_id: None,
@@ -580,6 +585,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.chats.clear();
                 state.avatars.reset();
                 state.chat_pages = ChatPages::default();
+                state.chat_list = ChatList::Main;
+                state.folders.clear();
                 state.search = None;
                 state.history_location = None;
                 state.open_chat_id = None;
@@ -678,7 +685,23 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.open_chat_can_send_text = allowed;
             }
         }
-        Message::BackendEvent(BackendEvent::ChatUpdated(chat)) => {
+        Message::BackendEvent(BackendEvent::ChatFoldersUpdated(folders)) => {
+            state.folders = folders;
+            if state.chat_list != ChatList::Main
+                && !state
+                    .folders
+                    .iter()
+                    .any(|folder| folder.list == state.chat_list)
+            {
+                return switch_chat_list(state, ChatList::Main);
+            }
+        }
+        Message::SelectChatList(list) => {
+            if list == ChatList::Main || state.folders.iter().any(|folder| folder.list == list) {
+                return switch_chat_list(state, list);
+            }
+        }
+        Message::BackendEvent(BackendEvent::ChatUpdated(list, chat)) if state.chat_list == list => {
             update_pinned_chat(state, &chat);
             if let Some(existing) = state
                 .chats
@@ -862,7 +885,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }) => {
             return finish_read_receipt(state, request_id, accepted);
         }
-        Message::BackendEvent(BackendEvent::ChatRemoved(chat_id)) => {
+        Message::BackendEvent(BackendEvent::ChatRemoved(list, chat_id))
+            if state.chat_list == list =>
+        {
             let before = state.chats.len();
             state.chats.retain(|chat| chat.id != chat_id);
             if state.chats.len() < before
@@ -881,6 +906,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::BackendEvent(BackendEvent::ChatUpdated(..) | BackendEvent::ChatRemoved(..)) => {}
         Message::BackendEvent(BackendEvent::OpenChatSummary(summary)) => {
             if state.open_chat_id == Some(summary.id) {
                 if let Some(existing) = &mut state.open_chat_summary {
@@ -2001,6 +2027,24 @@ fn restore_chat_scroll(state: &State, viewport: Option<ChatListViewport>) -> Tas
     )
 }
 
+fn switch_chat_list(state: &mut State, list: ChatList) -> Task<Message> {
+    if state.chat_list == list {
+        return Task::none();
+    }
+    state.open_chat_summary = state.open_chat_id.and_then(|id| state.chat(id)).cloned();
+    state.chat_list = list;
+    state.chats.clear();
+    state.chat_pages = ChatPages::default();
+    state.avatars.reset();
+    Task::batch([
+        iced::widget::operation::snap_to(
+            CHAT_LIST_SCROLL_ID,
+            iced::widget::scrollable::RelativeOffset::START,
+        ),
+        request_next_chat_page(state),
+    ])
+}
+
 fn request_next_chat_page(state: &mut State) -> Task<Message> {
     if state.chat_pages.finished {
         return Task::none();
@@ -2076,6 +2120,7 @@ fn request_chat_page(
     }
     let request_id = state.action_request_id();
     let query = ChatPageQuery {
+        list: state.chat_list,
         request_id,
         offset,
         limit,
@@ -3024,6 +3069,14 @@ impl State {
     pub(crate) fn logout_pending(&self) -> bool {
         self.logout_pending
     }
+    pub(crate) fn folders(&self) -> &[ChatFolder] {
+        &self.folders
+    }
+
+    pub(crate) fn chat_list(&self) -> ChatList {
+        self.chat_list
+    }
+
     pub(crate) fn search(&self) -> Option<&Search> {
         self.search.as_ref()
     }
@@ -3873,7 +3926,7 @@ mod tests {
         promoted.position = 250;
         drop(update(
             &mut state,
-            Message::BackendEvent(BackendEvent::ChatUpdated(promoted.clone())),
+            Message::BackendEvent(BackendEvent::ChatUpdated(ChatList::Main, promoted.clone())),
         ));
         assert_eq!(state.chats.len(), CHAT_PAGE_SIZE);
         assert_eq!(state.chats.first(), Some(&promoted));
@@ -4299,6 +4352,52 @@ mod tests {
     }
 
     #[test]
+    fn switching_folders_keeps_the_conversation_and_rejects_stale_list_events() {
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(10)], vec![message(4)]);
+        drop(request_next_chat_page(&mut state));
+        let old_request_id = state.chat_pages.pending.unwrap().0.request_id;
+        let folder = ChatList::Folder(2);
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatFoldersUpdated(vec![ChatFolder {
+                list: folder,
+                title: "Work".into(),
+            }])),
+        ));
+        drop(update(&mut state, Message::SelectChatList(folder)));
+        let current_query = state.chat_pages.pending.unwrap().0;
+        assert_eq!(current_query.list, folder);
+        assert!(state.chats.is_empty());
+        assert!(state.chat(10).is_some());
+        assert_eq!(state.messages[0].id, 4);
+
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatUpdated(ChatList::Main, unread_chat(9))),
+        ));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatPageLoaded {
+                request_id: old_request_id,
+                offset: 0,
+                next_offset: 1,
+                next_after: Some(9),
+                has_more: false,
+                chats: vec![unread_chat(9)],
+            }),
+        ));
+        assert!(state.chats.is_empty());
+
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatFoldersUpdated(vec![])),
+        ));
+        assert_eq!(state.chat_list, ChatList::Main);
+        assert_eq!(state.chat_pages.pending.unwrap().0.list, ChatList::Main);
+        assert_eq!(state.open_chat_id, Some(10));
+    }
+
+    #[test]
     fn search_discards_old_results_and_opens_the_selected_history_window() {
         let mut state =
             visual_fixture(Default::default(), vec![unread_chat(10)], vec![message(99)]);
@@ -4421,7 +4520,7 @@ mod tests {
         }
         let _ = update(
             &mut state,
-            Message::BackendEvent(BackendEvent::ChatUpdated(unread_chat(10))),
+            Message::BackendEvent(BackendEvent::ChatUpdated(ChatList::Main, unread_chat(10))),
         );
 
         let private_chat = state.chats.iter().find(|chat| chat.id == 10).unwrap();

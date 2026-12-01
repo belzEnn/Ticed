@@ -47,8 +47,10 @@ pub enum BackendEvent {
     ConnectionChanged(ConnectionState),
     /// A safe-to-display error from an authorization request.
     AuthorizationError(String),
-    /// A chat in the main list was added or updated.
-    ChatUpdated(ChatSummary),
+    /// A chat in the selected list was added or updated.
+    ChatUpdated(ChatList, ChatSummary),
+    /// Folder tabs in account order, including the main list.
+    ChatFoldersUpdated(Vec<ChatFolder>),
     /// Permission to compose text in the currently open chat.
     ChatTextPermission {
         chat_id: i64,
@@ -59,7 +61,7 @@ pub enum BackendEvent {
         chat_id: i64,
         file_id: Option<i32>,
     },
-    /// A ranked page of main-list summaries from the backend.
+    /// A ranked page of selected-list summaries from the backend.
     ChatPageLoaded {
         request_id: u64,
         offset: usize,
@@ -68,15 +70,15 @@ pub enum BackendEvent {
         has_more: bool,
         chats: Vec<ChatSummary>,
     },
-    /// A main-list page could not be loaded.
+    /// A chat list page could not be loaded.
     ChatPageFailed {
         request_id: u64,
         message: String,
     },
     /// The backend lost some list updates and needs to refresh visible dialogs.
     ChatListInvalidated,
-    /// A chat was removed from the main list.
-    ChatRemoved(i64),
+    /// A chat was removed from the selected list.
+    ChatRemoved(ChatList, i64),
     /// TDLib's latest read boundary and unread count for a chat.
     ChatInboxRead {
         chat_id: i64,
@@ -275,9 +277,25 @@ pub struct SearchPage {
     pub messages_unavailable: bool,
 }
 
-/// Describes a ranked range of main-list chats requested by the app.
+/// A list of chats available as a sidebar tab.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ChatList {
+    #[default]
+    Main,
+    Folder(i32),
+}
+
+/// A sidebar tab with its account-defined display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFolder {
+    pub list: ChatList,
+    pub title: Box<str>,
+}
+
+/// Describes a ranked range of chats requested by the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChatPageQuery {
+    pub list: ChatList,
     pub request_id: u64,
     pub offset: usize,
     pub limit: usize,

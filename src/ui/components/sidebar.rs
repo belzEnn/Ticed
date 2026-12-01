@@ -82,6 +82,28 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
                 }));
         content = content.push(controls);
     }
+    if state.folders().len() > 1 {
+        let tabs = row(state.folders().iter().map(|folder| {
+            let selected = state.chat_list() == folder.list;
+            button(text(folder.title.as_ref()).wrapping(text::Wrapping::None))
+                .style(if selected {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(app::Message::SelectChatList(folder.list))
+                .into()
+        }))
+        .spacing(m::GAP_TINY)
+        .padding(m::SIDEBAR_INSET);
+        content = content.push(
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new(),
+                ))
+                .width(Fill),
+        );
+    }
     content = content.push(viewport);
     if let Some(notice) = notice {
         content = content.push(
