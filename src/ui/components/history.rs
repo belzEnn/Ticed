@@ -867,6 +867,7 @@ mod tests {
 
         let chat = ChatSummary {
             id: 17,
+            kind: crate::domain::ChatKind::Private,
             title: "History".into(),
             avatar_file_id: None,
             last_message_id: None,
@@ -1180,6 +1181,7 @@ mod tests {
 
         let chat = ChatSummary {
             id: 17,
+            kind: crate::domain::ChatKind::Private,
             title: String::new(),
             avatar_file_id: None,
             last_message_id: None,

@@ -514,6 +514,7 @@ async fn run_supervisor(
     let mut client_closed = false;
     let mut account_user_id = None;
     let mut open_chat_id = None;
+    let mut open_chat_type = None;
     let mut pending_message_ids = HashMap::new();
     let mut pending_forward = None;
     let mut background_requests = JoinSet::new();
@@ -612,6 +613,7 @@ async fn run_supervisor(
                     }
                     if open_chat_id != Some(chat_id) {
                         if let Some(previous) = open_chat_id.take() {
+                            open_chat_type = None;
                             let _ = tokio::time::timeout(
                                 INITIALIZATION_TIMEOUT, tdlib_rs::functions::close_chat(previous, client_id),
                             ).await;
@@ -634,6 +636,11 @@ async fn run_supervisor(
                             continue;
                         }
                         open_chat_id = Some(chat_id);
+                    }
+                    let (peer, allowed) = refresh_text_permission(chat_id, client_id).await;
+                    open_chat_type = peer;
+                    if events.send(BackendEvent::ChatTextPermission { chat_id, allowed }).await.is_err() {
+                        break;
                     }
                     let result = tokio::time::timeout(
                         HISTORY_TIMEOUT, load_initial_history(chat_id, client_id),
@@ -825,6 +832,7 @@ async fn run_supervisor(
                             client_closed = true;
                             account_user_id = None;
                             open_chat_id = None;
+                            open_chat_type = None;
                             pending_message_ids.clear();
                             pending_forward = None;
                         }
@@ -841,6 +849,17 @@ async fn run_supervisor(
                             let _ = events
                                 .send(BackendEvent::AuthorizationError(error.into()))
                                 .await;
+                        }
+                    }
+                    if let (Some(chat_id), Some(peer)) = (open_chat_id, &open_chat_type)
+                        && mapping::text_permission_changed(&update, chat_id, peer)
+                    {
+                        let (peer, allowed) = refresh_text_permission(chat_id, client_id).await;
+                        if peer.is_some() {
+                            open_chat_type = peer;
+                        }
+                        if events.send(BackendEvent::ChatTextPermission { chat_id, allowed }).await.is_err() {
+                            break;
                         }
                     }
                     if let Some(chat_id) = mapping::chat_removed_from_main_list(&update) {
@@ -1371,6 +1390,43 @@ async fn read_chat_page(
         has_more,
         chats,
     })
+}
+
+async fn refresh_text_permission(
+    chat_id: i64,
+    client_id: i32,
+) -> (Option<tdlib_rs::enums::ChatType>, bool) {
+    use tdlib_rs::{enums, functions};
+
+    tokio::time::timeout(INITIALIZATION_TIMEOUT, async {
+        let Ok(enums::Chat::Chat(chat)) = functions::get_chat(chat_id, client_id).await else {
+            return (None, false);
+        };
+        let member_can_send = chat.permissions.can_send_basic_messages;
+        let allowed = match &chat.r#type {
+            enums::ChatType::Private(peer) => {
+                chat.block_list.is_none()
+                    && matches!(
+                        functions::can_send_message_to_user(peer.user_id, true, client_id).await,
+                        Ok(enums::CanSendMessageToUserResult::Ok)
+                    )
+            }
+            enums::ChatType::BasicGroup(peer) => matches!(
+                functions::get_basic_group(peer.basic_group_id, client_id).await,
+                Ok(enums::BasicGroup::BasicGroup(group))
+                    if group.is_active && mapping::can_post_text(&group.status, false, member_can_send)
+            ),
+            enums::ChatType::Supergroup(peer) => matches!(
+                functions::get_supergroup(peer.supergroup_id, client_id).await,
+                Ok(enums::Supergroup::Supergroup(group))
+                    if mapping::can_post_text(&group.status, peer.is_channel, member_can_send)
+            ),
+            enums::ChatType::Secret(_) => false,
+        };
+        (Some(chat.r#type), allowed)
+    })
+    .await
+    .unwrap_or((None, false))
 }
 
 fn chat_page_range(query: ChatPageQuery, ids: &[i64]) -> std::ops::Range<usize> {

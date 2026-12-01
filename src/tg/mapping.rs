@@ -4,8 +4,9 @@ use std::{borrow::Cow, cmp::Reverse, sync::Arc};
 
 use tdlib_rs::{
     enums::{
-        AuthorizationState as TdAuthorizationState, ChatList as TdChatList, MessageContent,
-        MessageOrigin, MessageReplyTo, TextEntityType, ThumbnailFormat, Update,
+        AuthorizationState as TdAuthorizationState, ChatList as TdChatList, ChatMemberStatus,
+        ChatType, MessageContent, MessageOrigin, MessageReplyTo, TextEntityType, ThumbnailFormat,
+        Update,
     },
     types::{
         Chat, ChatPhotoInfo, File, FormattedText, Minithumbnail, Photo, TextEntity, Thumbnail,
@@ -13,9 +14,9 @@ use tdlib_rs::{
 };
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatMessage, ChatSummary, ConnectionState, MEDIA_MAX_EDGE,
-    MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
-    MediaSource, MediaViewProgress, MediaViewSource, MessageActions, MessageAddress,
+    AuthorizationState, BackendEvent, ChatKind, ChatMessage, ChatSummary, ConnectionState,
+    MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind,
+    MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageActions, MessageAddress,
     MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
     VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
     conceal_spoilers,
@@ -44,6 +45,11 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
     let last_message = chat.last_message.as_ref();
     Some(ChatSummary {
         id: chat.id,
+        kind: match &chat.r#type {
+            ChatType::Private(_) | ChatType::Secret(_) => ChatKind::Private,
+            ChatType::Supergroup(group) if group.is_channel => ChatKind::Channel,
+            ChatType::BasicGroup(_) | ChatType::Supergroup(_) => ChatKind::Group,
+        },
         title: chat.title.clone(),
         avatar_file_id: avatar_file_id(chat.photo.as_ref()),
         last_message_id: last_message.map(|message| message.id),
@@ -61,6 +67,37 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
         position: position.order,
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
     })
+}
+
+pub(super) fn text_permission_changed(update: &Update, chat_id: i64, peer: &ChatType) -> bool {
+    match (update, peer) {
+        (Update::ChatPermissions(update), _) => update.chat_id == chat_id,
+        (Update::ChatBlockList(update), _) => update.chat_id == chat_id,
+        (Update::BasicGroup(update), ChatType::BasicGroup(peer)) => {
+            update.basic_group.id == peer.basic_group_id
+        }
+        (Update::Supergroup(update), ChatType::Supergroup(peer)) => {
+            update.supergroup.id == peer.supergroup_id
+        }
+        (Update::User(update), ChatType::Private(peer)) => update.user.id == peer.user_id,
+        _ => false,
+    }
+}
+
+pub(super) fn can_post_text(
+    status: &ChatMemberStatus,
+    is_channel: bool,
+    member_can_send: bool,
+) -> bool {
+    match status {
+        ChatMemberStatus::Creator(owner) => owner.is_member || is_channel,
+        ChatMemberStatus::Administrator(admin) => !is_channel || admin.rights.can_post_messages,
+        ChatMemberStatus::Member(_) => !is_channel && member_can_send,
+        ChatMemberStatus::Restricted(member) => {
+            !is_channel && member.is_member && member.permissions.can_send_basic_messages
+        }
+        ChatMemberStatus::Left | ChatMemberStatus::Banned(_) => false,
+    }
 }
 
 fn avatar_file_id(photo: Option<&ChatPhotoInfo>) -> Option<i32> {

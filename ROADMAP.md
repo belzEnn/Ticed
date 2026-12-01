@@ -69,7 +69,7 @@ measurements.
   - ✅ New messages update the main-list order, last-message previews, and
     unread counts without a restart.
   - ✅ Connection-state banner.
-- **2.3 Chat kinds.** ☐ Private, group and channel chats listed and labelled;
+- **2.3 Chat kinds.** ✅ Private, group and channel chats listed and labelled;
   composer hidden where posting is not possible.
 
 ## 3. Reading

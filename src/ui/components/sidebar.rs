@@ -285,6 +285,9 @@ fn chat_row<'a>(
         )
         .width(Fill)
         .clip(true),
+        text(chat.kind.label())
+            .size(ty::CAPTION)
+            .style(appearance::muted_text),
     ]
     .align_y(iced::Alignment::Center)
     .spacing(m::GAP_INLINE);
@@ -384,6 +387,7 @@ mod tests {
         let chats = (1..=4)
             .map(|id| ChatSummary {
                 id,
+                kind: crate::domain::ChatKind::Private,
                 title: String::new(),
                 avatar_file_id: Some(id as i32),
                 last_message_id: None,

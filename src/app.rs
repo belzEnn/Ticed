@@ -45,6 +45,7 @@ pub(crate) struct State {
     chats: Vec<ChatSummary>,
     chat_pages: ChatPages,
     open_chat_id: Option<i64>,
+    open_chat_can_send_text: bool,
     open_chat_summary: Option<ChatSummary>,
     forward_chat_summary: Option<ChatSummary>,
     window_focused: bool,
@@ -374,6 +375,7 @@ pub(crate) fn boot(
         chats: Vec::new(),
         chat_pages: ChatPages::default(),
         open_chat_id: None,
+        open_chat_can_send_text: false,
         open_chat_summary: None,
         forward_chat_summary: None,
         window_focused: false,
@@ -545,6 +547,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.authorization_error = Some(error);
             state.password.clear();
             state.logout_pending = false;
+        }
+        Message::BackendEvent(BackendEvent::ChatTextPermission { chat_id, allowed }) => {
+            if state.open_chat_id == Some(chat_id) {
+                state.open_chat_can_send_text = allowed;
+            }
         }
         Message::BackendEvent(BackendEvent::ChatUpdated(chat)) => {
             update_pinned_chat(state, &chat);
@@ -1048,6 +1055,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
                 state.open_chat_summary = state.chat(chat_id).cloned();
                 state.open_chat_id = Some(chat_id);
+                state.open_chat_can_send_text = false;
                 state.history_read = HistoryRead::default();
                 state.edit = None;
                 state.delete_confirmation = None;
@@ -1488,6 +1496,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     message_id: edit.message_id,
                 };
                 return start_message_mutation(state, address, MessageAction::Edit(text));
+            }
+            if !state.open_chat_can_send_text() {
+                return Task::none();
             }
             if state.pending_sends.len() >= MAX_PENDING_SENDS {
                 state.send_error = Some("Wait for earlier messages to finish sending.".into());
@@ -2486,6 +2497,10 @@ fn current_unix_timestamp() -> i32 {
 }
 
 impl State {
+    pub(crate) fn open_chat_can_send_text(&self) -> bool {
+        self.open_chat_id.is_some() && self.open_chat_can_send_text
+    }
+
     pub(crate) fn color_scheme(&self) -> crate::config::ColorScheme {
         self.color_scheme
     }
@@ -2713,6 +2728,7 @@ pub(crate) fn visual_fixture(
     let (mut state, _) = boot(Adapter::fixture(), scheme);
     state.authorization_state = Some(AuthorizationState::Ready);
     state.open_chat_id = chats.first().map(|chat| chat.id);
+    state.open_chat_can_send_text = true;
     state.chats = chats;
     state.messages = messages;
     state
@@ -2721,6 +2737,25 @@ pub(crate) fn visual_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_permission_only_changes_the_open_chat_and_blocks_sending() {
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(10)], vec![]);
+        state.composer = text_editor::Content::with_text("Draft");
+        for (chat_id, expected) in [(11, true), (10, false)] {
+            drop(update(
+                &mut state,
+                Message::BackendEvent(BackendEvent::ChatTextPermission {
+                    chat_id,
+                    allowed: false,
+                }),
+            ));
+            assert_eq!(state.open_chat_can_send_text(), expected);
+        }
+        assert_eq!(update(&mut state, Message::Submit).units(), 0);
+        assert_eq!(state.composer().text(), "Draft");
+        assert!(state.messages.is_empty());
+    }
 
     #[test]
     fn media_viewer_cancels_inline_video_and_ignores_a_result_after_escape() {
@@ -3600,6 +3635,7 @@ mod tests {
     fn unread_chat(id: i64) -> ChatSummary {
         ChatSummary {
             id,
+            kind: crate::domain::ChatKind::Private,
             title: "Chat".into(),
             avatar_file_id: None,
             last_message_id: Some(5),

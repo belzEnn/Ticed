@@ -262,6 +262,7 @@ fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
     .enumerate()
     .map(|(index, (title, preview, unread_count))| ChatSummary {
         id: index as i64 + 1,
+        kind: crate::domain::ChatKind::Private,
         title: title.into(),
         avatar_file_id: None,
         last_message_id: (index != 4).then_some(if index == 0 { 9 } else { 6 }),

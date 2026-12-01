@@ -58,7 +58,7 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
             components::chat_header(state, open_chat),
             history::view(state, open_chat),
         ];
-        if open_chat.is_some() {
+        if state.open_chat_can_send_text() || state.is_editing() {
             conversation = conversation.push(composer::view(state));
         }
         row![

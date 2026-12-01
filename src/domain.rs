@@ -49,6 +49,11 @@ pub enum BackendEvent {
     AuthorizationError(String),
     /// A chat in the main list was added or updated.
     ChatUpdated(ChatSummary),
+    /// Permission to compose text in the currently open chat.
+    ChatTextPermission {
+        chat_id: i64,
+        allowed: bool,
+    },
     /// Telegram replaced or removed a chat's small avatar.
     ChatAvatarChanged {
         chat_id: i64,
@@ -523,10 +528,29 @@ impl MessageReply {
     }
 }
 
+/// The conversation category as shown in the main list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatKind {
+    Private,
+    Group,
+    Channel,
+}
+
+impl ChatKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Private => "Private",
+            Self::Group => "Group",
+            Self::Channel => "Channel",
+        }
+    }
+}
+
 /// The small amount of chat data needed to render one main-list row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSummary {
     pub id: i64,
+    pub kind: ChatKind,
     pub title: String,
     pub avatar_file_id: Option<i32>,
     pub last_message_id: Option<i64>,
