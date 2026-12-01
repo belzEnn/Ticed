@@ -215,7 +215,7 @@ struct VideoPlayback {
     next_frame: Option<Instant>,
 }
 
-/// The photo or video currently open from the chat.
+/// The attachment currently being viewed or played from the chat.
 pub(crate) struct MediaViewer {
     address: MessageAddress,
     pub source: MediaViewSource,
@@ -224,7 +224,7 @@ pub(crate) struct MediaViewer {
 }
 
 /// Display state of the media viewer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaViewerStatus {
     Waiting,
     ShowingPhoto,
@@ -569,6 +569,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::WindowCloseRequested(id) => {
             state.closing_window = Some(id);
+            close_media_view(state);
             let backend = state.backend.clone();
             return Task::perform(
                 async move { backend.shutdown().await },
@@ -1492,10 +1493,22 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::DismissLinkError => state.link_error = None,
         Message::OpenMedia(address) => {
-            if state.media_viewer.is_none()
+            if state.media_viewer().is_none()
                 && let Some(source) = viewable_media(state, address).and_then(|media| media.viewer)
             {
-                state.video.select(None);
+                let stop = state
+                    .voice_status(address)
+                    .is_some_and(|status| !matches!(status, MediaViewerStatus::Failed(_)));
+                close_media_view(state);
+                if stop {
+                    return request_video_preview(state);
+                }
+                let video_target = if matches!(source, MediaViewSource::Voice { .. }) {
+                    state.video.target
+                } else {
+                    None
+                };
+                state.video.select(video_target);
                 state.message_menu = None;
                 state.media_viewer = Some(MediaViewer {
                     address,
@@ -1536,7 +1549,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::VisibleVideoChanged { chat_id, target } => {
             if state.open_chat_id == Some(chat_id)
-                && state.media_viewer.is_none()
+                && state.media_viewer().is_none()
                 && state.video.target != target
             {
                 state.video.select(target);
@@ -2699,7 +2712,12 @@ fn request_video_preview(state: &mut State) -> Task<Message> {
         return Task::none();
     };
     if state.video.pending.is_some()
-        || state.media_viewer.is_some()
+        || state.media_viewer.as_ref().is_some_and(|viewer| {
+            !matches!(
+                (viewer.source, viewer.status),
+                (MediaViewSource::Voice { .. }, MediaViewerStatus::Failed(_))
+            )
+        })
         || state.media_view_job.is_some()
     {
         return Task::none();
@@ -2794,7 +2812,7 @@ fn request_media_view(state: &mut State) -> Task<Message> {
     {
         return Task::none();
     }
-    let (chat_id, source) = (viewer.address.chat_id, viewer.source);
+    let (address, source) = (viewer.address, viewer.source);
     let request_id = state.action_request_id();
     let (sender, cancel) = watch::channel(());
     state.media_view_job = Some(PendingMediaView {
@@ -2805,7 +2823,7 @@ fn request_media_view(state: &mut State) -> Task<Message> {
     Task::perform(
         async move {
             backend
-                .open_media(chat_id, request_id, source, cancel)
+                .open_media(address, request_id, source, cancel)
                 .await
         },
         move |result| Message::MediaViewQueued { request_id, result },
@@ -2842,8 +2860,14 @@ fn finish_media_view(
             ));
             viewer.status = MediaViewerStatus::ShowingPhoto;
         }
-        Ok(None) => close_media_view(state),
-        Err(error) => viewer.status = MediaViewerStatus::Failed(error),
+        Ok(None) => {
+            close_media_view(state);
+            return request_video_preview(state);
+        }
+        Err(error) => {
+            viewer.status = MediaViewerStatus::Failed(error);
+            return request_video_preview(state);
+        }
     }
     Task::none()
 }
@@ -3267,7 +3291,18 @@ impl State {
     }
 
     pub(crate) fn media_viewer(&self) -> Option<&MediaViewer> {
-        self.media_viewer.as_ref()
+        self.media_viewer
+            .as_ref()
+            .filter(|viewer| !matches!(viewer.source, MediaViewSource::Voice { .. }))
+    }
+
+    pub(crate) fn voice_status(&self, address: MessageAddress) -> Option<MediaViewerStatus> {
+        self.media_viewer
+            .as_ref()
+            .filter(|viewer| {
+                viewer.address == address && matches!(viewer.source, MediaViewSource::Voice { .. })
+            })
+            .map(|viewer| viewer.status)
     }
 
     pub(crate) fn media_viewer_image<'a>(
@@ -3593,6 +3628,74 @@ mod tests {
         state.messages[0].media.as_mut().unwrap().hidden = true;
         drop(update(&mut state, Message::OpenMedia(address)));
         assert!(state.media_viewer().is_none());
+    }
+
+    #[test]
+    fn voice_playback_replaces_the_previous_request_and_stops_on_chat_switch() {
+        let (mut state, _) = boot(Adapter::fixture(), crate::config::ColorScheme::Light);
+        state.open_chat_id = Some(1);
+        for id in [7, 8] {
+            let mut entry = message(id);
+            entry.media = Some(MediaPreview {
+                kind: crate::domain::MediaKind::Voice {
+                    duration_seconds: 20,
+                },
+                width: 4,
+                height: 3,
+                hidden: false,
+                caption_above: false,
+                source: None,
+                video: None,
+                viewer: Some(MediaViewSource::Voice { file_id: id as i32 }),
+                document: None,
+            });
+            state.messages.push(entry);
+        }
+        let address = |message_id| MessageAddress {
+            chat_id: 1,
+            message_id,
+        };
+        assert_eq!(
+            update(&mut state, Message::OpenMedia(address(7))).units(),
+            1
+        );
+        assert_eq!(
+            state.voice_status(address(7)),
+            Some(MediaViewerStatus::Waiting)
+        );
+        assert!(state.media_viewer().is_none());
+        let first = state.media_view_job.as_ref().unwrap().request_id;
+
+        assert_eq!(
+            update(&mut state, Message::OpenMedia(address(8))).units(),
+            0
+        );
+        assert!(state.media_view_job.as_ref().unwrap().cancel.is_none());
+        assert_eq!(finish_media_view(&mut state, first, Ok(None)).units(), 1);
+        let second = state.media_view_job.as_ref().unwrap().request_id;
+        assert_ne!(first, second);
+        drop(finish_media_view(
+            &mut state,
+            first,
+            Err("Previous playback failed."),
+        ));
+        assert_eq!(
+            state.voice_status(address(8)),
+            Some(MediaViewerStatus::Waiting)
+        );
+
+        drop(update(&mut state, Message::OpenMedia(address(8))));
+        assert_eq!(state.voice_status(address(8)), None);
+        assert!(state.media_view_job.as_ref().unwrap().cancel.is_none());
+        drop(finish_media_view(&mut state, second, Ok(None)));
+
+        assert_eq!(
+            update(&mut state, Message::OpenMedia(address(7))).units(),
+            1
+        );
+        drop(open_conversation(&mut state, 2, None));
+        assert_eq!(state.voice_status(address(7)), None);
+        assert!(state.media_view_job.as_ref().unwrap().cancel.is_none());
     }
 
     #[test]

@@ -270,6 +270,9 @@ fn preview_text(content: &MessageContent) -> Cow<'_, str> {
             caption_preview(&message.caption, MediaKind::Gif.label())
         }
         MessageContent::MessageVideo(message) => caption_preview(&message.caption, "Video"),
+        MessageContent::MessageVoiceNote(message) => {
+            caption_preview(&message.caption, "Voice message")
+        }
         MessageContent::MessageSticker(_) => Cow::Borrowed(MediaKind::Sticker.label()),
         MessageContent::MessageDocument(message) => {
             caption_preview(&message.caption, MediaKind::Document.label())
@@ -458,6 +461,20 @@ fn display_content(content: MessageContent, media_protected: bool) -> MessageBod
             if !hidden && downloadable_file(&video.video) {
                 preview.viewer = Some(MediaViewSource::Video {
                     file_id: video.video.id,
+                });
+            }
+            (message.caption, Some(preview))
+        }
+        MessageContent::MessageVoiceNote(message) => {
+            let voice = message.voice_note;
+            let hidden = media_protected;
+            let kind = MediaKind::Voice {
+                duration_seconds: u32::try_from(voice.duration).unwrap_or_default(),
+            };
+            let mut preview = media_preview(kind, None, hidden, false, None);
+            if !hidden && downloadable_file(&voice.voice) {
+                preview.viewer = Some(MediaViewSource::Voice {
+                    file_id: voice.voice.id,
                 });
             }
             (message.caption, Some(preview))
@@ -1047,6 +1064,51 @@ pub(super) fn authorization_error(message: String) -> String {
 mod tests {
     use super::*;
     use tdlib_rs::types::UpdateDeleteMessages;
+
+    #[test]
+    fn voice_notes_expose_only_playable_file_ids_and_keep_the_caption() {
+        use tdlib_rs::types::{LocalFile, MessageVoiceNote, VoiceNote};
+
+        let mut note = MessageVoiceNote {
+            voice_note: VoiceNote {
+                duration: 74,
+                voice: File {
+                    id: 3,
+                    local: LocalFile {
+                        is_downloading_completed: true,
+                        ..LocalFile::default()
+                    },
+                    ..File::default()
+                },
+                ..VoiceNote::default()
+            },
+            ..MessageVoiceNote::default()
+        };
+        assert_eq!(
+            preview_text(&MessageContent::MessageVoiceNote(note.clone())),
+            "Voice message"
+        );
+        note.caption.text = "Caption".into();
+        let content = MessageContent::MessageVoiceNote(note);
+        assert_eq!(preview_text(&content), "Caption");
+        for (protected, source) in [
+            (false, Some(MediaViewSource::Voice { file_id: 3 })),
+            (true, None),
+        ] {
+            let body = display_content(content.clone(), protected);
+            let media = body.media.unwrap();
+            assert_eq!(body.text, "Caption");
+            assert_eq!(
+                media.kind,
+                MediaKind::Voice {
+                    duration_seconds: 74
+                }
+            );
+            assert_eq!(media.hidden, protected);
+            assert_eq!(media.viewer, source);
+            assert!(media.source.is_none());
+        }
+    }
 
     #[test]
     fn chat_photo_updates_use_the_small_variant_and_clear_removed_photos() {

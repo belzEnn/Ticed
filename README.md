@@ -26,3 +26,8 @@ message indicator.
 
 On Linux, web links in messages open in the default browser via `xdg-open`.
 Telegram links to chats and messages open in the client.
+
+Install `mpv` and make it available on `PATH` to play voice messages. Select
+**Play** in the conversation to download and open a recording. Use the mpv
+window to pause or seek, and **Cancel** or **Stop** in the conversation to end
+the transfer or playback.

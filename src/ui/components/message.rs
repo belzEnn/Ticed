@@ -1,8 +1,8 @@
 use super::{delivery_mark, history::HistoryEvent, time_label};
-use crate::app::DocumentStatus;
+use crate::app::{DocumentStatus, MediaViewerStatus};
 use crate::domain::{
-    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MessageAddress, MessageLink,
-    SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
+    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MediaViewProgress, MessageAddress,
+    MessageLink, SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
@@ -22,6 +22,7 @@ pub(super) fn layout_signature(
     message: &ChatMessage,
     grouped: bool,
     document_status: Option<DocumentStatus>,
+    voice_status: Option<MediaViewerStatus>,
 ) -> u64 {
     let mut hash = DefaultHasher::new();
     grouped.hash(&mut hash);
@@ -38,6 +39,16 @@ pub(super) fn layout_signature(
         .as_ref()
         .map(|media| (media.kind, media.width, media.height, media.caption_above))
         .hash(&mut hash);
+    if let Some(voice_status) = voice_status {
+        std::mem::discriminant(&voice_status).hash(&mut hash);
+        match voice_status {
+            MediaViewerStatus::Transferring(progress) => {
+                std::mem::discriminant(&progress).hash(&mut hash);
+            }
+            MediaViewerStatus::Failed(error) => error.hash(&mut hash),
+            _ => {}
+        }
+    }
     if let Some(document) = message
         .media
         .as_ref()
@@ -65,6 +76,7 @@ pub(super) fn view<'a>(
     grouped: bool,
     preview: Option<&image::Handle>,
     document_status: Option<DocumentStatus>,
+    voice_status: Option<MediaViewerStatus>,
 ) -> Element<'a, HistoryEvent> {
     let address = MessageAddress {
         chat_id: chat.id,
@@ -108,8 +120,16 @@ pub(super) fn view<'a>(
         if media.caption_above && !message.text.is_empty() {
             body = body.push(content.view(address, link));
         }
-        let thumbnail = if let Some(document) = &media.document {
-            document_row(
+        let can_open = message.can_reference && !media.hidden && media.viewer.is_some();
+        if let MediaKind::Voice { duration_seconds } = media.kind {
+            body = body.push(voice_row(
+                address,
+                duration_seconds,
+                can_open && !message.media_protected,
+                voice_status,
+            ));
+        } else if let Some(document) = &media.document {
+            body = body.push(document_row(
                 document,
                 address,
                 message.can_reference
@@ -117,19 +137,19 @@ pub(super) fn view<'a>(
                     && !media.hidden
                     && !message.media_protected,
                 document_status.unwrap_or(DocumentStatus::Ready),
-            )
+            ));
         } else {
-            media_preview(media, preview)
-        };
-        body = if message.can_reference && !media.hidden && media.viewer.is_some() {
-            body.push(
-                mouse_area(thumbnail)
-                    .on_press(HistoryEvent::OpenMedia(address))
-                    .interaction(mouse::Interaction::Pointer),
-            )
-        } else {
-            body.push(thumbnail)
-        };
+            let thumbnail = media_preview(media, preview);
+            body = if can_open {
+                body.push(
+                    mouse_area(thumbnail)
+                        .on_press(HistoryEvent::OpenMedia(address))
+                        .interaction(mouse::Interaction::Pointer),
+                )
+            } else {
+                body.push(thumbnail)
+            };
+        }
         if media.caption_above || message.text.is_empty() {
             body = body.extend(meta);
         } else {
@@ -253,6 +273,45 @@ fn document_row(
     content.into()
 }
 
+fn voice_row(
+    address: MessageAddress,
+    duration_seconds: u32,
+    can_open: bool,
+    status: Option<MediaViewerStatus>,
+) -> Element<'static, HistoryEvent> {
+    let (action, detail) = match status {
+        Some(MediaViewerStatus::Waiting) => ("Cancel", "Opening…".to_owned()),
+        Some(MediaViewerStatus::Transferring(MediaViewProgress::Downloading {
+            downloaded,
+            total,
+        })) => {
+            let detail = total.filter(|&total| total > 0).map_or_else(
+                || "Downloading…".to_owned(),
+                |total| {
+                    let percent = downloaded.saturating_mul(100) / total;
+                    format!("Downloading {}%", percent.min(100))
+                },
+            );
+            ("Cancel", detail)
+        }
+        Some(MediaViewerStatus::Transferring(MediaViewProgress::Playing)) => {
+            ("Stop", "Playing in mpv".to_owned())
+        }
+        Some(MediaViewerStatus::Failed(error)) => ("Retry", error.to_owned()),
+        _ => (
+            "Play",
+            format!("Voice message · {}", media_duration(duration_seconds)),
+        ),
+    };
+    row![
+        button(action).on_press_maybe(can_open.then_some(HistoryEvent::OpenMedia(address))),
+        text(detail).size(ty::CAPTION).style(appearance::muted_text),
+    ]
+    .align_y(iced::Alignment::Center)
+    .spacing(m::GAP_INLINE)
+    .into()
+}
+
 fn download_button_visible(allowed: bool, document: &Document, status: DocumentStatus) -> bool {
     (allowed && document.file_id.is_some())
         || matches!(
@@ -313,7 +372,7 @@ fn media_preview<'a>(
         && !media.hidden
     {
         let badge = container(
-            text(video_duration(duration_seconds))
+            text(media_duration(duration_seconds))
                 .size(ty::CAPTION)
                 .color(Color::WHITE),
         )
@@ -328,7 +387,7 @@ fn media_preview<'a>(
     thumbnail.into()
 }
 
-fn video_duration(seconds: u32) -> String {
+fn media_duration(seconds: u32) -> String {
     let hours = seconds / 3600;
     let minutes = seconds / 60 % 60;
     let seconds = seconds % 60;
@@ -632,8 +691,8 @@ mod tests {
             });
             assert_eq!(has_badge, matches!(kind, MediaKind::Video { .. }));
         }
-        assert_eq!(video_duration(74), "1:14");
-        assert_eq!(video_duration(3661), "1:01:01");
+        assert_eq!(media_duration(74), "1:14");
+        assert_eq!(media_duration(3661), "1:01:01");
     }
 
     #[test]
