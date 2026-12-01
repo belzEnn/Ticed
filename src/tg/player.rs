@@ -504,7 +504,9 @@ mod tests {
             assert!(
                 image
                     .rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[0] > 100 && pixel[3] == 255)
             );
             eprintln!("Two frames in {:?}", started.elapsed());

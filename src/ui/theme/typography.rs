@@ -10,7 +10,6 @@ pub(crate) const HEADING_FONT: Font = Font {
     weight: Weight::Semibold,
     ..BODY_FONT
 };
-pub(crate) const BODY_SIZE: u32 = 14;
 pub(crate) const MESSAGE_SIZE: u32 = 15;
 pub(crate) const MESSAGE_METADATA: u32 = 13;
 pub(crate) const DIALOG_METADATA: u32 = 11;

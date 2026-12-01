@@ -39,6 +39,10 @@ pub(crate) const CHAT_COMPOSER_ID: &str = "chat-composer";
 /// State owned by the application's update loop.
 pub(crate) struct State {
     color_scheme: crate::config::ColorScheme,
+    sidebar_preferred: Option<f32>,
+    sidebar_drag: Option<SidebarDrag>,
+    account_menu: bool,
+    reduce_motion: bool,
     backend: Adapter,
     authorization_state: Option<AuthorizationState>,
     connection_state: Option<ConnectionState>,
@@ -98,6 +102,12 @@ pub(crate) struct State {
     forward_selection: Option<ForwardSelection>,
     forward_pending: bool,
     forward_status: Option<String>,
+}
+
+struct SidebarDrag {
+    origin: f32,
+    width: f32,
+    preferred: Option<f32>,
 }
 
 /// Distances to the edges of the active history viewport.
@@ -323,6 +333,17 @@ pub(crate) enum HistoryScrollDirection {
 pub(crate) enum Message {
     BackendEvent(BackendEvent),
     ToggleTheme,
+    ToggleAccountMenu,
+    CloseAccountMenu,
+    ToggleReduceMotion,
+    StartSidebarDrag {
+        origin: f32,
+        width: f32,
+    },
+    MoveSidebarDivider(f32),
+    FinishSidebarDrag,
+    ResetSidebarWidth,
+    SearchInOpenChat,
     Initialized(Result<(), AdapterCommandError>),
     PhoneChanged(String),
     CodeChanged(String),
@@ -463,6 +484,10 @@ pub(crate) fn boot(
         code: String::new(),
         password: String::new(),
         authorization_error: None,
+        sidebar_preferred: None,
+        sidebar_drag: None,
+        account_menu: false,
+        reduce_motion: false,
         logout_pending: false,
         chats: Vec::new(),
         chat_pages: ChatPages::default(),
@@ -528,6 +553,7 @@ pub(crate) fn subscription(state: &State) -> Subscription<Message> {
     let events = Subscription::batch([
         state.backend.subscription().map(Message::BackendEvent),
         event::listen_with(window_focus_event),
+        event::listen_with(workspace_shortcut),
     ]);
     if state.message_menu.is_some()
         || state.edit.is_some()
@@ -553,12 +579,28 @@ fn window_focus_event(event: Event, _: event::Status, id: window::Id) -> Option<
     }
 }
 
-fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
+fn workspace_shortcut(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
     match event {
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(Named::Escape),
             ..
-        }) => Some(Message::Escape),
+        }) if status == event::Status::Ignored => Some(Message::Escape),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat: false,
+            ..
+        }) if modifiers.control() && !modifiers.alt() && !modifiers.logo() => match key.as_ref() {
+            keyboard::Key::Character("k" | "K") => Some(Message::OpenSearch(SearchScope::Global)),
+            keyboard::Key::Character("f" | "F") => Some(Message::SearchInOpenChat),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
+    match event {
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
             if status == event::Status::Ignored =>
         {
@@ -591,6 +633,34 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             if let Some(id) = state.closing_window {
                 return window::close(id);
+            }
+        }
+        Message::ToggleAccountMenu => {
+            state.account_menu = !state.account_menu;
+            state.message_menu = None;
+        }
+        Message::CloseAccountMenu => state.account_menu = false,
+        Message::ToggleReduceMotion => state.reduce_motion = !state.reduce_motion,
+        Message::StartSidebarDrag { origin, width } => {
+            state.sidebar_drag = Some(SidebarDrag {
+                origin,
+                width,
+                preferred: state.sidebar_preferred,
+            });
+        }
+        Message::MoveSidebarDivider(position) => {
+            if let Some(drag) = &state.sidebar_drag {
+                state.sidebar_preferred = Some(drag.width + position - drag.origin);
+            }
+        }
+        Message::FinishSidebarDrag => state.sidebar_drag = None,
+        Message::ResetSidebarWidth => {
+            state.sidebar_preferred = None;
+            state.sidebar_drag = None;
+        }
+        Message::SearchInOpenChat => {
+            if let Some(id) = state.open_chat_id {
+                return update(state, Message::OpenSearch(SearchScope::Chat(id)));
             }
         }
         Message::ToggleTheme => {
@@ -1287,6 +1357,21 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             return open_conversation(state, chat_id, None);
         }
         Message::OpenSearch(scope) => {
+            if state.authorization_state != Some(AuthorizationState::Ready)
+                || state.media_viewer.is_some()
+                || state.delete_confirmation.is_some()
+            {
+                return Task::none();
+            }
+            state.account_menu = false;
+            state.message_menu = None;
+            if state
+                .search
+                .as_ref()
+                .is_some_and(|search| search.scope == scope)
+            {
+                return iced::widget::operation::focus("sidebar-search");
+            }
             state.search = Some(Search {
                 scope,
                 query: String::new(),
@@ -1298,6 +1383,13 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             return iced::widget::operation::focus("sidebar-search");
         }
         Message::SearchChanged(query) => {
+            if state.search.is_none() {
+                let task = update(state, Message::OpenSearch(SearchScope::Global));
+                if let Some(search) = &mut state.search {
+                    search.query = query.chars().take(256).collect();
+                }
+                return task;
+            }
             if let Some(search) = &mut state.search {
                 search.query = query.chars().take(256).collect();
                 search.pending = None;
@@ -1307,7 +1399,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::SubmitSearch => return request_search(state, false),
         Message::NextSearchPage => return request_search(state, true),
-        Message::CloseSearch => state.search = None,
+        Message::CloseSearch => {
+            state.search = None;
+            return restore_chat_scroll(state, state.chat_pages.viewport)
+                .chain(iced::widget::operation::focus("sidebar-search"));
+        }
         Message::SearchQueued {
             request_id,
             result: Err(_),
@@ -1342,6 +1438,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             } else {
                 state.history_read.viewed_through = 0;
                 state.message_menu = None;
+                state.account_menu = false;
+                state.sidebar_drag = None;
             }
         }
         Message::HistoryReadBoundary(address) => {
@@ -1720,16 +1818,20 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::Escape => {
             if state.media_viewer.is_some() {
                 close_media_view(state);
-            } else if state.message_menu.is_none()
-                && state.delete_confirmation.is_none()
-                && state.search.take().is_some()
-            {
-                return Task::none();
-            } else if state.message_menu.take().is_none()
-                && (state.delete_confirmation.take().is_some() || !state.mutation_pending())
-            {
-                restore_composer(state);
+            } else if state.delete_confirmation.take().is_some() {
                 state.message_action_error = None;
+            } else if state.account_menu {
+                state.account_menu = false;
+            } else if state.message_menu.take().is_some() {
+                // Only the topmost menu closes.
+            } else if let Some(drag) = state.sidebar_drag.take() {
+                state.sidebar_preferred = drag.preferred;
+            } else if state.search.is_some() {
+                return update(state, Message::CloseSearch);
+            } else if state.edit.is_some() && !state.mutation_pending() {
+                return update(state, Message::CancelEdit);
+            } else if state.reply_to.is_some() {
+                return update(state, Message::CancelReply);
             }
         }
         Message::StartEdit(message_id) => {
@@ -3257,6 +3359,22 @@ impl State {
 
     pub(crate) fn open_chat_can_send_text(&self) -> bool {
         self.open_chat_id.is_some() && self.open_chat_can_send_text
+    }
+
+    pub(crate) fn sidebar_preferred(&self) -> Option<f32> {
+        self.sidebar_preferred
+    }
+
+    pub(crate) fn sidebar_dragging(&self) -> bool {
+        self.sidebar_drag.is_some()
+    }
+
+    pub(crate) fn account_menu(&self) -> bool {
+        self.account_menu
+    }
+
+    pub(crate) fn reduce_motion(&self) -> bool {
+        self.reduce_motion
     }
 
     pub(crate) fn color_scheme(&self) -> crate::config::ColorScheme {

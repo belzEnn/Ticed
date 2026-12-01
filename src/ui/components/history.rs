@@ -184,7 +184,8 @@ impl<'a> History<'a> {
     ) -> f32 {
         const ESTIMATED_ROW_HEIGHT: f32 = 48.0;
         let padding = f32::from(m::CONVERSATION_PADDING);
-        let width = (limits.max().width - 2.0 * padding).max(0.0);
+        let lane_inset = m::lane_inset(limits.max().width);
+        let width = (limits.max().width - 2.0 * lane_inset).max(0.0);
         let height = limits.max().height;
         let history_end_revision = source.state.history_end_revision();
         if state.chat_id != Some(source.chat.id) {
@@ -381,7 +382,7 @@ impl<'a> History<'a> {
         children.extend(newer_status);
         let history = Column::from_vec(children)
             .width(iced::Fill)
-            .padding(m::CONVERSATION_PADDING);
+            .padding(iced::Padding::new(padding).horizontal(lane_inset));
         self.content = scrollable(history)
             .width(iced::Fill)
             .id(app::CHAT_HISTORY_SCROLL_ID)

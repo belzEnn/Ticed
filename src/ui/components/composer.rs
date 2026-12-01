@@ -1,4 +1,7 @@
-use super::message::reply_preview;
+use super::{
+    controls::{Icon, icon_button},
+    message::reply_preview,
+};
 use crate::app;
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use iced::{
@@ -7,13 +10,13 @@ use iced::{
     widget::{button, column, container, row, text, text_editor},
 };
 
-pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
+pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Message> {
     let forward_selection = state.forward_selection();
     let editing = state.is_editing();
     let editing_pending = editing && state.mutation_pending();
     let composer = text_editor(state.composer())
         .id(app::CHAT_COMPOSER_ID)
-        .size(ty::BODY_SIZE)
+        .size(ty::MESSAGE_SIZE)
         .line_height(ty::MESSAGE_LINE_HEIGHT)
         .style(appearance::composer)
         .placeholder("Write a message")
@@ -105,17 +108,28 @@ pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
     conversation = conversation.push(
         row![
             composer,
-            button(if editing { "Save" } else { "Send" })
-                .style(appearance::toolbar_action)
-                .padding(m::ACTION_PADDING)
-                .on_press_maybe((!editing_pending).then_some(app::Message::Submit)),
+            icon_button(
+                if editing { Icon::Save } else { Icon::Send },
+                if editing {
+                    "Save changes (Enter)"
+                } else {
+                    "Send (Enter)"
+                },
+                40,
+                (!editing_pending).then_some(app::Message::Submit),
+                appearance::primary_action
+            ),
         ]
         .spacing(m::GAP)
-        .align_y(iced::Alignment::Center),
+        .align_y(iced::alignment::Vertical::Bottom),
     );
     container(conversation.spacing(m::GAP))
-        .style(appearance::surface)
-        .padding(m::COMPOSER_PADDING)
+        .style(|theme| appearance::surface_edge(theme, true))
+        .padding(
+            iced::Padding::new(f32::from(m::COMPOSER_PADDING))
+                .left(inset)
+                .right(inset),
+        )
         .width(Fill)
         .into()
 }

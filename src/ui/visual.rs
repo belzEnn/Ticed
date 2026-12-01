@@ -47,7 +47,12 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
     let renderer = renderer();
     let mut element = view(&state);
     let mut tree = Tree::new(&element);
-    for size in [m::WINDOW_SIZE, m::MIN_WINDOW_SIZE, WIDE_SIZE] {
+    for size in [
+        m::WINDOW_SIZE,
+        m::MIN_WINDOW_SIZE,
+        Size::new(1440.0, 900.0),
+        WIDE_SIZE,
+    ] {
         let node =
             element
                 .as_widget_mut()
@@ -73,8 +78,12 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
         let short_bubble = messages.child(rendered).child(0).bounds();
         assert!((34.0..=40.0).contains(&short_bubble.height));
         assert_eq!(
-            outgoing.x + outgoing.width + f32::from(m::CONVERSATION_PADDING),
+            outgoing.x + outgoing.width + m::lane_inset(history.width),
             history.x + history.width,
+            "outgoing={outgoing:?} history={history:?} content={:?} scroll={:?} row={:?}",
+            messages.bounds(),
+            scrollable.bounds(),
+            messages.child(1 + outgoing_index - first).bounds()
         );
         assert!(outgoing.width <= m::MESSAGE_MAX_WIDTH as f32);
         let scrollable = scrollable.bounds();
@@ -83,7 +92,11 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
             assert!(scrollable.y > history.y);
         }
         assert_eq!(composer.y + composer.height, size.height);
-        assert_eq!(composer.x + composer.width, size.width);
+        assert_eq!(
+            composer.x + composer.width,
+            size.width,
+            "composer={composer:?} history={history:?} header={header:?}"
+        );
     }
 }
 
@@ -120,7 +133,15 @@ fn authorization_screens_follow_backend_events() {
         let mut screen = view(&state);
         tree.diff(&screen);
         let node = screen.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        assert_eq!(Layout::new(&node).child(0).children().len(), 5);
+        assert_eq!(
+            Layout::new(&node)
+                .child(0)
+                .child(0)
+                .child(0)
+                .children()
+                .len(),
+            5
+        );
         drop(screen);
         assert!(app::update(&mut state, submit).units() > 0);
     }
