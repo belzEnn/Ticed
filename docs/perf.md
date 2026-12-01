@@ -8,6 +8,14 @@ dialog and history reads once when TDLib is online. Sends are never replayed by
 this recovery. Simulated coverage includes a timeout reported after reconnection.
 Authenticated Test DC RSS and reconnect latency still need a live measurement.
 
+## Clean shutdown (Phase 5.2)
+
+Closing the window stops the supervisor, asks TDLib to flush its databases,
+and waits for the matching closed state with a ten-second limit. There is
+no new periodic work. A native X11 smoke test sent a window-close request
+to an isolated instance before sign-in. TDLib confirmed closure and the
+process exited successfully. Authenticated RSS is covered by the release gate.
+
 ## Synthetic software-renderer UI
 
 Three release runs of the iced/tiny-skia synthetic chat screen. The screen has

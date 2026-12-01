@@ -49,6 +49,7 @@ pub(crate) struct State {
     open_chat_summary: Option<ChatSummary>,
     forward_chat_summary: Option<ChatSummary>,
     window_focused: bool,
+    closing_window: Option<window::Id>,
     history_read: HistoryRead,
     read_in_flight: Option<PendingRead>,
     messages: Vec<ChatMessage>,
@@ -289,6 +290,8 @@ pub(crate) enum Message {
         result: Result<(), AdapterCommandError>,
     },
     WindowFocusChanged(bool),
+    WindowCloseRequested(window::Id),
+    BackendShutdownFinished(Result<(), AdapterCommandError>),
     HistoryReadBoundary(MessageAddress),
     ReadReceiptQueued {
         request_id: u64,
@@ -381,6 +384,7 @@ pub(crate) fn boot(
         open_chat_summary: None,
         forward_chat_summary: None,
         window_focused: false,
+        closing_window: None,
         history_read: HistoryRead::default(),
         read_in_flight: None,
         messages: Vec::new(),
@@ -439,10 +443,11 @@ pub(crate) fn subscription(state: &State) -> Subscription<Message> {
     }
 }
 
-fn window_focus_event(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
+fn window_focus_event(event: Event, _: event::Status, id: window::Id) -> Option<Message> {
     match event {
         Event::Window(window::Event::Focused) => Some(Message::WindowFocusChanged(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
+        Event::Window(window::Event::CloseRequested) => Some(Message::WindowCloseRequested(id)),
         Event::Window(window::Event::Resized(_)) => {
             tracing::debug!(target: "tg_desktop_rs::perf", event = "resize_seen");
             None
@@ -470,7 +475,26 @@ fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Opt
 
 /// Applies backend events and command results to application state.
 pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
+    if state.closing_window.is_some() && !matches!(message, Message::BackendShutdownFinished(_)) {
+        return Task::none();
+    }
     match message {
+        Message::WindowCloseRequested(id) => {
+            state.closing_window = Some(id);
+            let backend = state.backend.clone();
+            return Task::perform(
+                async move { backend.shutdown().await },
+                Message::BackendShutdownFinished,
+            );
+        }
+        Message::BackendShutdownFinished(result) => {
+            if let Err(error) = result {
+                tracing::warn!(%error, "Telegram shutdown did not complete cleanly");
+            }
+            if let Some(id) = state.closing_window {
+                return window::close(id);
+            }
+        }
         Message::ToggleTheme => {
             use crate::config::ColorScheme;
             state.color_scheme = match state.color_scheme {
@@ -2572,6 +2596,10 @@ fn current_unix_timestamp() -> i32 {
 }
 
 impl State {
+    pub(crate) fn closing_window(&self) -> bool {
+        self.closing_window.is_some()
+    }
+
     pub(crate) fn open_chat_can_send_text(&self) -> bool {
         self.open_chat_id.is_some() && self.open_chat_can_send_text
     }
@@ -2812,6 +2840,25 @@ pub(crate) fn visual_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_request_waits_for_the_backend_and_ignores_duplicate_requests() {
+        let (mut state, _) = boot(Adapter::fixture(), Default::default());
+        let id = window::Id::unique();
+        assert_eq!(
+            update(&mut state, Message::WindowCloseRequested(id)).units(),
+            1
+        );
+        assert!(state.closing_window());
+        assert_eq!(
+            update(&mut state, Message::WindowCloseRequested(id)).units(),
+            0
+        );
+        assert_eq!(
+            update(&mut state, Message::BackendShutdownFinished(Ok(()))).units(),
+            1
+        );
+    }
 
     #[test]
     fn reconnect_retries_read_requests_once_and_preserves_the_draft() {

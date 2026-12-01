@@ -18,7 +18,7 @@ use base64::prelude::*;
 use iced::{Subscription, futures::SinkExt, stream};
 use thiserror::Error;
 use tokio::{
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tracing::{error, info, warn};
@@ -38,6 +38,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 const UPDATE_CHANNEL_CAPACITY: usize = 64;
 const COMMAND_CHANNEL_CAPACITY: usize = 8;
 const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const CHAT_PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_HISTORY_LIMIT: usize = 50;
 const SENDER_NAME_CACHE_LIMIT: usize = 2 * CHAT_HISTORY_LIMIT;
@@ -63,13 +64,18 @@ pub(crate) enum AdapterError {
 pub(crate) enum AdapterCommandError {
     #[error("TDLib worker has stopped")]
     WorkerStopped,
+    #[error("TDLib did not finish closing in time")]
+    ShutdownTimedOut,
 }
+
+type ShutdownReply = oneshot::Sender<Result<(), AdapterCommandError>>;
 
 /// Handle used by the application to control TDLib and subscribe to its events.
 #[derive(Clone)]
 pub(crate) struct Adapter {
     commands: mpsc::Sender<BackendCommand>,
     events: SubscriptionSource,
+    shutdown: Option<mpsc::Sender<ShutdownReply>>,
 }
 
 enum BackendCommand {
@@ -158,6 +164,7 @@ impl Adapter {
     ) -> Result<Self, AdapterError> {
         let (command_sender, command_receiver) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_sender, event_receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let (shutdown, mut shutdown_requests) = mpsc::channel::<ShutdownReply>(1);
         let (runtime_result_sender, runtime_result_receiver) = std::sync::mpsc::sync_channel(1);
 
         thread::Builder::new()
@@ -175,8 +182,9 @@ impl Adapter {
                 };
 
                 let client_id = tdlib_rs::create_client();
-                let (update_sender, update_receiver) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
+                let (update_sender, mut update_receiver) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
                 let (overflow_sender, overflow_receiver) = mpsc::channel(1);
+                let (closed_sender, mut closed_receiver) = watch::channel(None);
                 let receiver_running = Arc::new(AtomicBool::new(true));
                 let receiver_running_task = Arc::clone(&receiver_running);
                 let receive_thread =
@@ -188,6 +196,7 @@ impl Adapter {
                                 update_sender,
                                 overflow_sender,
                                 receiver_running_task,
+                                closed_sender,
                             )
                         });
 
@@ -200,19 +209,33 @@ impl Adapter {
                 };
 
                 let _ = runtime_result_sender.send(Ok(()));
-                runtime.block_on(run_supervisor(
-                    client_id,
-                    use_test_dc,
-                    credentials,
-                    data_dir,
-                    command_receiver,
-                    update_receiver,
-                    overflow_receiver,
-                    event_sender,
-                ));
+                let (reply, result) = runtime.block_on(async {
+                    let mut active_client_id = client_id;
+                    // Closing the window can interrupt an outstanding network
+                    // request or a stalled event consumer.
+                    let reply = tokio::select! {
+                        biased;
+                        request = shutdown_requests.recv() => request,
+                        () = run_supervisor(
+                            &mut active_client_id,
+                            use_test_dc,
+                            credentials,
+                            data_dir,
+                            command_receiver,
+                            &mut update_receiver,
+                            overflow_receiver,
+                            event_sender,
+                        ) => None,
+                    };
+                    let result = close_tdlib(active_client_id, &mut closed_receiver).await;
+                    (reply, result)
+                });
                 receiver_running.store(false, Ordering::Release);
                 if receive_thread.join().is_err() {
                     error!("TDLib update receiver thread stopped unexpectedly");
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
                 }
             })?;
 
@@ -222,6 +245,7 @@ impl Adapter {
 
         Ok(Self {
             commands: command_sender,
+            shutdown: Some(shutdown),
             events: SubscriptionSource {
                 id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
                 receiver: Arc::new(Mutex::new(event_receiver)),
@@ -235,11 +259,27 @@ impl Adapter {
         let (_, events) = mpsc::channel(1);
         Self {
             commands,
+            shutdown: None,
             events: SubscriptionSource {
                 id: NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed),
                 receiver: Arc::new(Mutex::new(events)),
             },
         }
+    }
+
+    /// Flushes TDLib databases and shuts down the worker while preserving the session.
+    pub(crate) async fn shutdown(&self) -> Result<(), AdapterCommandError> {
+        let Some(shutdown) = &self.shutdown else {
+            return Ok(());
+        };
+        let (reply, result) = oneshot::channel();
+        shutdown
+            .send(reply)
+            .await
+            .map_err(|_| AdapterCommandError::WorkerStopped)?;
+        result
+            .await
+            .map_err(|_| AdapterCommandError::WorkerStopped)?
     }
 
     /// Starts TDLib authorization and sets its internal log verbosity.
@@ -482,9 +522,13 @@ fn receive_updates(
     sender: mpsc::Sender<(tdlib_rs::enums::Update, i32)>,
     overflow_sender: mpsc::Sender<()>,
     running: Arc<AtomicBool>,
+    closed: watch::Sender<Option<i32>>,
 ) {
     while running.load(Ordering::Acquire) {
         if let Some(update) = tdlib_rs::receive() {
+            if mapping::authorization_state(&update.0) == Some(AuthorizationState::Closed) {
+                closed.send_replace(Some(update.1));
+            }
             match sender.try_send(update) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -499,18 +543,44 @@ fn receive_updates(
     tracing::debug!(client_id, "TDLib update receiver stopped");
 }
 
+async fn close_tdlib(
+    client_id: i32,
+    closed: &mut watch::Receiver<Option<i32>>,
+) -> Result<(), AdapterCommandError> {
+    tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+        let on_closed = closed.wait_for(|last_closed| *last_closed == Some(client_id));
+        tokio::pin!(on_closed);
+        tokio::select! {
+            biased;
+            result = &mut on_closed => {
+                result.map_err(|_| AdapterCommandError::WorkerStopped)?;
+            }
+            result = tdlib_rs::functions::close(client_id) => {
+                if let Err(error) = result {
+                    warn!(code = error.code, "TDLib close request returned an error");
+                }
+                on_closed.await.map_err(|_| AdapterCommandError::WorkerStopped)?;
+            }
+        }
+        tracing::debug!("TDLib databases closed");
+        Ok(())
+    })
+    .await
+    .map_err(|_| AdapterCommandError::ShutdownTimedOut)?
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
-    initial_client_id: i32,
+    active_client_id: &mut i32,
     use_test_dc: bool,
     credentials: Option<(i32, String)>,
     data_dir: PathBuf,
     mut commands: mpsc::Receiver<BackendCommand>,
-    mut updates: mpsc::Receiver<(tdlib_rs::enums::Update, i32)>,
+    updates: &mut mpsc::Receiver<(tdlib_rs::enums::Update, i32)>,
     mut update_overflows: mpsc::Receiver<()>,
     events: mpsc::Sender<BackendEvent>,
 ) {
-    let mut client_id = initial_client_id;
+    let mut client_id = *active_client_id;
     let mut client_closed = false;
     let mut account_user_id = None;
     let mut open_chat_id = None;
@@ -545,6 +615,7 @@ async fn run_supervisor(
                 Some(BackendCommand::Initialize) => {
                     if client_closed {
                         client_id = tdlib_rs::create_client();
+                        *active_client_id = client_id;
                         client_closed = false;
                     }
                     if tdlib_rs::functions::set_log_verbosity_level(2, client_id).await.is_err() {

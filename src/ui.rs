@@ -38,6 +38,7 @@ fn run_window(
         .window(window::Settings {
             size: m::WINDOW_SIZE,
             min_size: Some(m::MIN_WINDOW_SIZE),
+            exit_on_close_request: false,
             ..window::Settings::default()
         })
         .subscription(app::subscription)
@@ -99,6 +100,9 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
 }
 
 fn view(state: &app::State) -> Element<'_, app::Message> {
+    if state.closing_window() {
+        return iced::widget::center(text("Closing Telegram…")).into();
+    }
     if state.authorization_state() == Some(AuthorizationState::Ready) {
         return workspace(state);
     }

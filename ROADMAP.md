@@ -93,7 +93,7 @@ measurements.
 
 - **5.1 Network loss and recovery.** ✅ Reconnect handling, banner, no panics
   while offline.
-- **5.2 Clean shutdown.** ☐ Backend closed properly on window close.
+- **5.2 Clean shutdown.** ✅ Backend closed properly on window close.
 - **5.3 MVP release.** ☐ README with build steps from a clean system,
   screenshots, known-issues list, final RSS measurements, tag `v0.1.0`.
   **Gate C**: continue or stop, recorded in `docs/decisions/0003-continue.md`.
