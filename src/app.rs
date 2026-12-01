@@ -7,18 +7,21 @@ use iced::{
     mouse, window,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use crate::{
     domain::{
         AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary,
         DeleteScope, HistoryEdge, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaPixels,
         MediaPreview, MediaSource, MessageAction, MessageActions, MessageAddress, MessagePreview,
-        MessageReply, TextRun, TextStyle,
+        MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
     },
     tg::{Adapter, AdapterCommandError},
 };
 
 const MEDIA_REQUEST_LIMIT: usize = 2;
+const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(1000 / VIDEO_PREVIEW_FPS as u64);
 const REPLY_LOOKUP_BATCH_SIZE: usize = 4;
 const CHAT_PAGE_SIZE: usize = 50;
 const CHAT_CACHE_LIMIT: usize = 150;
@@ -47,6 +50,7 @@ pub(crate) struct State {
     read_in_flight: Option<PendingRead>,
     messages: Vec<ChatMessage>,
     media: VisibleMedia,
+    video: VideoPlayback,
     history_pins: Vec<ChatMessage>,
     history_loading: bool,
     history_error: Option<String>,
@@ -151,6 +155,32 @@ impl VisibleMedia {
 }
 
 #[derive(Default)]
+struct VideoPlayback {
+    target: Option<(i64, VideoPreviewSource)>,
+    pending: Option<PendingVideo>,
+    frames: Vec<image::Handle>,
+    frame: usize,
+    next_frame: Option<Instant>,
+}
+
+struct PendingVideo {
+    request_id: u64,
+    cancel: Option<watch::Sender<()>>,
+}
+
+impl VideoPlayback {
+    fn select(&mut self, target: Option<(i64, VideoPreviewSource)>) {
+        self.target = target;
+        if let Some(pending) = &mut self.pending {
+            pending.cancel = None;
+        }
+        self.frames.clear();
+        self.frame = 0;
+        self.next_frame = None;
+    }
+}
+
+#[derive(Default)]
 struct HistoryRead {
     viewed_through: i64,
     accepted_through: i64,
@@ -225,6 +255,15 @@ pub(crate) enum Message {
         chat_id: i64,
         sources: Vec<MediaSource>,
     },
+    VisibleVideoChanged {
+        chat_id: i64,
+        target: Option<(i64, VideoPreviewSource)>,
+    },
+    VideoPreviewQueued {
+        request_id: u64,
+        result: Result<(), AdapterCommandError>,
+    },
+    VideoFrameDue(Instant),
     MediaPreviewQueued {
         request_id: u64,
         result: Result<(), AdapterCommandError>,
@@ -292,6 +331,7 @@ pub(crate) fn boot(
         read_in_flight: None,
         messages: Vec::new(),
         media: VisibleMedia::default(),
+        video: VideoPlayback::default(),
         history_pins: Vec::new(),
         history_loading: false,
         history_error: None,
@@ -394,6 +434,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.message_action_error = None;
                 state.messages.clear();
                 state.media.reset();
+                state.video.select(None);
                 state.history_pins.clear();
                 state.pending_sends.clear();
                 state.has_older_messages = false;
@@ -938,6 +979,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.forward_status = None;
                 state.messages.clear();
                 state.media.reset();
+                state.video.select(None);
                 state.history_pins.clear();
                 state.pending_sends.clear();
                 state.has_older_messages = false;
@@ -1011,6 +1053,32 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             return finish_media_request(state, request_id, None);
         }
         Message::MediaPreviewQueued { result: Ok(()), .. } => {}
+        Message::VisibleVideoChanged { chat_id, target } => {
+            if state.open_chat_id == Some(chat_id) && state.video.target != target {
+                state.video.select(target);
+                return request_video_preview(state);
+            }
+        }
+        Message::BackendEvent(BackendEvent::VideoPreviewLoaded { request_id, frames }) => {
+            return finish_video_preview(state, request_id, frames);
+        }
+        Message::VideoPreviewQueued {
+            request_id,
+            result: Err(_),
+        } => {
+            return finish_video_preview(state, request_id, Vec::new());
+        }
+        Message::VideoPreviewQueued { result: Ok(()), .. } => {}
+        Message::VideoFrameDue(now) => {
+            if state
+                .video
+                .next_frame
+                .is_some_and(|deadline| now >= deadline)
+            {
+                state.video.frame = (state.video.frame + 1) % state.video.frames.len();
+                state.video.next_frame = Some(now + VIDEO_FRAME_INTERVAL);
+            }
+        }
         Message::HistoryScrolled(viewport) => {
             if state.open_chat_id == Some(viewport.chat_id) {
                 state.history_viewport = Some(viewport);
@@ -1832,6 +1900,61 @@ fn finish_media_request(
     request_visible_media(state)
 }
 
+fn request_video_preview(state: &mut State) -> Task<Message> {
+    let (Some(chat_id), Some((_, source))) = (state.open_chat_id, state.video.target) else {
+        return Task::none();
+    };
+    if state.video.pending.is_some() {
+        return Task::none();
+    }
+    let request_id = state.action_request_id();
+    let (sender, cancel) = watch::channel(());
+    state.video.pending = Some(PendingVideo {
+        request_id,
+        cancel: Some(sender),
+    });
+    let backend = state.backend.clone();
+    Task::perform(
+        async move {
+            backend
+                .load_video_preview(chat_id, request_id, source, cancel)
+                .await
+        },
+        move |result| Message::VideoPreviewQueued { request_id, result },
+    )
+}
+
+fn finish_video_preview(
+    state: &mut State,
+    request_id: u64,
+    frames: Vec<MediaPixels>,
+) -> Task<Message> {
+    let Some(pending) = state
+        .video
+        .pending
+        .take_if(|pending| pending.request_id == request_id)
+    else {
+        return Task::none();
+    };
+    if pending.cancel.is_none() {
+        return request_video_preview(state);
+    }
+    if frames.len() > 1 {
+        state.video.frames = frames
+            .into_iter()
+            .map(|pixels| {
+                image::Handle::from_rgba(
+                    pixels.width,
+                    pixels.height,
+                    std::sync::Arc::unwrap_or_clone(pixels.rgba),
+                )
+            })
+            .collect();
+        state.video.next_frame = Some(Instant::now() + VIDEO_FRAME_INTERVAL);
+    }
+    Task::none()
+}
+
 fn apply_message_content(
     messages: &mut [ChatMessage],
     open_chat_id: Option<i64>,
@@ -1892,6 +2015,7 @@ fn apply_message_content(
         {
             media.hidden = true;
             media.source = None;
+            media.video = None;
         }
         messages[index].media = media;
     }
@@ -2180,6 +2304,22 @@ impl State {
     pub(crate) fn open_chat_id(&self) -> Option<i64> {
         self.open_chat_id
     }
+    pub(crate) fn video_frame(
+        &self,
+        message_id: i64,
+        media: &MediaPreview,
+    ) -> Option<&image::Handle> {
+        let source = media.video?;
+        if self.video.target != Some((message_id, source)) {
+            return None;
+        }
+        self.video.frames.get(self.video.frame)
+    }
+
+    pub(crate) fn video_frame_deadline(&self) -> Option<Instant> {
+        self.video.next_frame
+    }
+
     pub(crate) fn media_image(&self, media: &MediaPreview) -> Option<&image::Handle> {
         self.media.images.get(media.source.as_ref()?)?.as_ref()
     }
@@ -2295,6 +2435,58 @@ pub(crate) fn visual_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoplay_advances_frames_and_discards_results_after_scrolling_away() {
+        let (mut state, _) = boot(Adapter::fixture(), crate::config::ColorScheme::Light);
+        state.open_chat_id = Some(1);
+        let target = |id| {
+            Some((
+                id,
+                VideoPreviewSource {
+                    animated_thumbnail: None,
+                    video_file: Some(id as i32),
+                    width: 160,
+                    height: 90,
+                },
+            ))
+        };
+        let select = |state: &mut State, target| {
+            update(state, Message::VisibleVideoChanged { chat_id: 1, target })
+        };
+        let frames = || {
+            (0..2)
+                .map(|channel| MediaPixels {
+                    width: 1,
+                    height: 1,
+                    rgba: std::sync::Arc::new(vec![channel, 0, 0, 255]),
+                })
+                .collect()
+        };
+
+        assert_eq!(select(&mut state, target(2)).units(), 1);
+        let first = state.video.pending.as_ref().unwrap().request_id;
+        assert_eq!(select(&mut state, target(3)).units(), 0);
+        assert!(state.video.pending.as_ref().unwrap().cancel.is_none());
+        assert_eq!(finish_video_preview(&mut state, first, frames()).units(), 1);
+        assert!(state.video.frames.is_empty());
+
+        let second = state.video.pending.as_ref().unwrap().request_id;
+        drop(finish_video_preview(&mut state, second, frames()));
+        let deadline = state.video.next_frame.unwrap();
+        assert_eq!(state.video.frame, 0);
+        drop(update(&mut state, Message::VideoFrameDue(deadline)));
+        assert_eq!(state.video.frame, 1);
+        drop(update(
+            &mut state,
+            Message::VideoFrameDue(deadline + VIDEO_FRAME_INTERVAL),
+        ));
+        assert_eq!(state.video.frame, 0);
+
+        drop(select(&mut state, None));
+        assert!(state.video.frames.is_empty());
+        assert!(state.video.next_frame.is_none());
+    }
 
     #[test]
     fn media_previews_respect_viewport_limits_and_ignore_previous_chat_results() {

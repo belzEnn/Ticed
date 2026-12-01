@@ -6,6 +6,7 @@ use crate::{
     app::{self, HistoryScrollDirection},
     domain::{
         ChatMessage, ChatSummary, HistoryEdge, MEDIA_VISIBLE_LIMIT, MediaSource, MessageAddress,
+        VideoPreviewSource,
     },
 };
 use iced::{
@@ -93,6 +94,7 @@ struct HistoryViewport {
     scroll_direction: Option<HistoryScrollDirection>,
     visible_ids: Vec<i64>,
     reported_media: Vec<MediaSource>,
+    reported_video: Option<(i64, VideoPreviewSource)>,
     has_status: bool,
 }
 
@@ -219,10 +221,12 @@ impl<'a> History<'a> {
             let grouped = index
                 .checked_sub(1)
                 .is_some_and(|previous| continues_group(&messages[previous], entry, private_chat));
-            let preview = entry
-                .media
-                .as_ref()
-                .and_then(|media| source.state.media_image(media));
+            let preview = entry.media.as_ref().and_then(|media| {
+                source
+                    .state
+                    .video_frame(entry.id, media)
+                    .or_else(|| source.state.media_image(media))
+            });
             let mut row = message::view(source.chat, entry, link, grouped, preview);
             let signature = message::layout_signature(source.chat, entry, grouped);
             let measurement = state.heights.entry(entry.id);
@@ -500,6 +504,28 @@ impl VisibleHistory<'_> {
         sources
     }
 
+    fn visible_video(
+        &self,
+        chat: &ChatSummary,
+        content: Layout<'_>,
+        viewport: Rectangle,
+        scroll_y: f32,
+    ) -> Option<(i64, VideoPreviewSource)> {
+        let translation = Vector::new(0.0, scroll_y);
+        let center = viewport.center_y();
+        self.messages
+            .iter()
+            .zip(content.children().skip(self.first_message))
+            .filter_map(|(entry, row)| {
+                let source = entry.media.as_ref()?.video?;
+                let bounds = message::video_preview_bounds(chat, entry, row)? - translation;
+                bounds.intersection(&viewport)?;
+                Some(((entry.id, source), (bounds.center_y() - center).abs()))
+            })
+            .min_by(|(_, left), (_, right)| left.total_cmp(right))
+            .map(|(target, _)| target)
+    }
+
     fn boundary(
         &self,
         content: Layout<'_>,
@@ -749,6 +775,29 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
                     chat_id: rows.chat_id,
                     sources,
                 });
+            }
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event
+            && let Some(source) = &self.source
+            && let Some(rows) = &self.visible
+            && let Some(content) = layout.children().next()
+        {
+            let target = layout.bounds().intersection(viewport).and_then(|visible| {
+                rows.visible_video(source.chat, content, visible, scroll.value.y)
+            });
+            let state = tree.state.downcast_mut::<HistoryViewport>();
+            if state.reported_video != target {
+                state.reported_video = target;
+                shell.publish(app::Message::VisibleVideoChanged {
+                    chat_id: rows.chat_id,
+                    target,
+                });
+            } else if let Some(deadline) = source.state.video_frame_deadline() {
+                if *now >= deadline {
+                    shell.publish(app::Message::VideoFrameDue(*now));
+                } else {
+                    shell.request_redraw_at(deadline);
+                }
             }
         }
     }
@@ -1118,6 +1167,104 @@ mod tests {
     }
 
     #[test]
+    fn autoplay_uses_the_visible_preview_instead_of_the_caption() {
+        use crate::domain::{MediaKind, MediaPreview};
+        use iced::{Color, Font, Pixels};
+
+        let chat = ChatSummary {
+            id: 17,
+            title: String::new(),
+            last_message_id: None,
+            last_message_date: None,
+            last_message_is_outgoing: false,
+            last_message_preview: String::new(),
+            unread_count: 0,
+            last_read_inbox_message_id: 0,
+            last_read_outbox_message_id: None,
+            position: 1,
+            can_receive_forwards: true,
+        };
+        let messages = [1, 2].map(|id| ChatMessage {
+            id,
+            date: 0,
+            sender_name: "Sender".into(),
+            text: if id == 1 {
+                "Caption\n".repeat(10)
+            } else {
+                String::new()
+            },
+            text_runs: Box::default(),
+            is_outgoing: false,
+            can_reference: true,
+            is_text: false,
+            media: Some(MediaPreview {
+                kind: MediaKind::Video {
+                    duration_seconds: 12,
+                },
+                width: 160,
+                height: 90,
+                hidden: false,
+                caption_above: true,
+                source: None,
+                video: Some(VideoPreviewSource {
+                    animated_thumbnail: None,
+                    video_file: Some(id as i32),
+                    width: 160,
+                    height: 90,
+                }),
+            }),
+            media_protected: false,
+            is_edited: false,
+            spoilers_revealed: false,
+            reply: None,
+            forwarded_from: None,
+        });
+        let mut column: Element<'_, HistoryEvent> = Column::from_vec(
+            messages
+                .iter()
+                .map(|entry| message::view(&chat, entry, Color::BLACK, false, None))
+                .collect(),
+        )
+        .width(Fill)
+        .into();
+        let renderer = Renderer::new(Font::default(), Pixels(16.0));
+        let mut tree = Tree::new(&column);
+        let layout = column.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(360.0, 800.0)),
+        );
+        let content = Layout::new(&layout);
+        let history = VisibleHistory {
+            chat_id: chat.id,
+            after: None,
+            first_message: 0,
+            messages: &messages,
+        };
+        let viewport = Rectangle::with_size(Size::new(360.0, 60.0));
+        let first = message::video_preview_bounds(&chat, &messages[0], content.child(0)).unwrap();
+        let second = message::video_preview_bounds(&chat, &messages[1], content.child(1)).unwrap();
+        assert!(first.y > viewport.height);
+        assert_eq!(history.visible_video(&chat, content, viewport, 0.0), None);
+        assert_eq!(
+            history
+                .visible_video(&chat, content, viewport, first.y)
+                .map(|(id, _)| id),
+            Some(1)
+        );
+        assert_eq!(
+            history
+                .visible_video(&chat, content, viewport, second.y)
+                .map(|(id, _)| id),
+            Some(2)
+        );
+        assert_eq!(
+            history.visible_video(&chat, content, viewport, second.y + second.height),
+            None
+        );
+    }
+
+    #[test]
     fn visible_history_reports_intersecting_media_and_only_fully_read_rows() {
         use crate::domain::{MediaFormat, MediaKind, MediaPreview};
         use iced::{
@@ -1149,6 +1296,7 @@ mod tests {
                 hidden: false,
                 caption_above: false,
                 source: Some(source(id as i32)),
+                video: None,
             }),
             media_protected: false,
             is_edited: false,

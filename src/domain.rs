@@ -132,6 +132,11 @@ pub enum BackendEvent {
         request_id: u64,
         pixels: Option<MediaPixels>,
     },
+    /// A bounded sequence of frames for inline video playback.
+    VideoPreviewLoaded {
+        request_id: u64,
+        frames: Vec<MediaPixels>,
+    },
     /// Telegram marked a message as edited.
     MessageEdited(MessageAddress),
     /// Messages were deleted or became inaccessible.
@@ -245,6 +250,9 @@ pub(crate) const MEDIA_MAX_EDGE: u32 = 320;
 pub(crate) const MEDIA_MAX_FILE_BYTES: u64 = 128 * 1024;
 pub(crate) const MEDIA_MAX_INLINE_BYTES: usize = 4096;
 pub(crate) const MEDIA_VISIBLE_LIMIT: usize = 12;
+pub(crate) const VIDEO_PREVIEW_FPS: u32 = 8;
+pub(crate) const VIDEO_PREVIEW_THUMBNAIL_BYTES: u64 = 512 * 1024;
+pub(crate) const VIDEO_PREVIEW_PREFIX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The static image format of a remote thumbnail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -265,6 +273,7 @@ pub enum MediaSource {
 pub enum MediaKind {
     Photo,
     Gif,
+    Video { duration_seconds: u32 },
     Sticker,
 }
 
@@ -273,9 +282,19 @@ impl MediaKind {
         match self {
             Self::Photo => "Photo",
             Self::Gif => "GIF",
+            Self::Video { .. } => "Video",
             Self::Sticker => "Sticker",
         }
     }
+}
+
+/// TDLib-independent references to a short animation or the start of a video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VideoPreviewSource {
+    pub animated_thumbnail: Option<i32>,
+    pub video_file: Option<i32>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// The display geometry and optional image source of a chat attachment.
@@ -287,6 +306,7 @@ pub struct MediaPreview {
     pub hidden: bool,
     pub caption_above: bool,
     pub source: Option<MediaSource>,
+    pub video: Option<VideoPreviewSource>,
 }
 
 /// Bounded decoded RGBA data ready for the renderer.

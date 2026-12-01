@@ -7,13 +7,14 @@ use tdlib_rs::{
         AuthorizationState as TdAuthorizationState, ChatList as TdChatList, MessageContent,
         MessageOrigin, MessageReplyTo, TextEntityType, ThumbnailFormat, Update,
     },
-    types::{Chat, File, FormattedText, Minithumbnail, TextEntity, Thumbnail},
+    types::{Chat, File, FormattedText, Minithumbnail, Photo, TextEntity, Thumbnail},
 };
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatSummary, MEDIA_MAX_EDGE,
     MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
     MediaSource, MessageActions, MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle,
+    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VideoPreviewSource,
     conceal_spoilers,
 };
 
@@ -119,19 +120,20 @@ fn preview_text(content: &MessageContent) -> Cow<'_, str> {
     match content {
         MessageContent::MessageText(message) => formatted_preview(&message.text),
         MessageContent::MessagePhoto(message) => {
-            caption_preview(&message.caption, MediaKind::Photo)
+            caption_preview(&message.caption, MediaKind::Photo.label())
         }
         MessageContent::MessageAnimation(message) => {
-            caption_preview(&message.caption, MediaKind::Gif)
+            caption_preview(&message.caption, MediaKind::Gif.label())
         }
+        MessageContent::MessageVideo(message) => caption_preview(&message.caption, "Video"),
         MessageContent::MessageSticker(_) => Cow::Borrowed(MediaKind::Sticker.label()),
         _ => Cow::Borrowed("Unsupported message"),
     }
 }
 
-fn caption_preview(caption: &FormattedText, kind: MediaKind) -> Cow<'_, str> {
+fn caption_preview<'a>(caption: &'a FormattedText, label: &'static str) -> Cow<'a, str> {
     if caption.text.trim().is_empty() {
-        Cow::Borrowed(kind.label())
+        Cow::Borrowed(label)
     } else {
         formatted_preview(caption)
     }
@@ -201,32 +203,12 @@ fn display_content(
         MessageContent::MessageText(message) => (message.text, None),
         MessageContent::MessagePhoto(message) => {
             let photo = message.photo;
-            let dimensions = photo
-                .sizes
-                .iter()
-                .filter_map(|size| dimensions(size.width, size.height))
-                .max_by_key(|&(width, height)| u64::from(width) * u64::from(height))
-                .or_else(|| {
-                    photo
-                        .minithumbnail
-                        .as_ref()
-                        .and_then(|thumb| dimensions(thumb.width, thumb.height))
-                });
+            let dimensions = photo_dimensions(&photo);
             let hidden = media_protected || message.has_spoiler || message.is_secret;
             let source = if hidden {
                 None
             } else {
-                photo
-                    .sizes
-                    .iter()
-                    .filter_map(|size| {
-                        let (width, height) = dimensions_of_thumbnail(size.width, size.height)?;
-                        let source = thumbnail_file(&size.photo, MediaFormat::Jpeg)?;
-                        Some((width * height, source))
-                    })
-                    .max_by_key(|(area, _)| *area)
-                    .map(|(_, source)| source)
-                    .or_else(|| inline_jpeg(photo.minithumbnail))
+                photo_thumbnail(&photo).or_else(|| inline_jpeg(photo.minithumbnail))
             };
             (
                 message.caption,
@@ -262,6 +244,43 @@ fn display_content(
                     source,
                 )),
             )
+        }
+        MessageContent::MessageVideo(message) => {
+            let video = message.video;
+            let dimensions = message
+                .cover
+                .as_ref()
+                .and_then(photo_dimensions)
+                .or_else(|| dimensions(video.width, video.height))
+                .or_else(|| {
+                    let thumbnail = video.thumbnail.as_ref()?;
+                    dimensions(thumbnail.width, thumbnail.height)
+                });
+            let hidden = media_protected || message.has_spoiler || message.is_secret;
+            let playback = (!hidden).then(|| video_playback_source(&video)).flatten();
+            let source = if hidden {
+                None
+            } else {
+                message
+                    .cover
+                    .as_ref()
+                    .and_then(photo_thumbnail)
+                    .or_else(|| static_thumbnail(video.thumbnail.as_ref()))
+                    .or_else(|| inline_jpeg(message.cover.and_then(|cover| cover.minithumbnail)))
+                    .or_else(|| inline_jpeg(video.minithumbnail))
+            };
+            let kind = MediaKind::Video {
+                duration_seconds: u32::try_from(video.duration).unwrap_or_default(),
+            };
+            let mut preview = media_preview(
+                kind,
+                dimensions,
+                hidden,
+                message.show_caption_above_media,
+                source,
+            );
+            preview.video = playback;
+            (message.caption, Some(preview))
         }
         MessageContent::MessageSticker(message) => {
             let sticker = message.sticker;
@@ -300,7 +319,89 @@ fn media_preview(
         hidden,
         caption_above,
         source,
+        video: None,
     }
+}
+
+fn video_playback_source(video: &tdlib_rs::types::Video) -> Option<VideoPreviewSource> {
+    let valid_file = |file: &File| {
+        file.id > 0 && (file.local.can_be_downloaded || file.local.is_downloading_completed)
+    };
+    let size = |file: &File| {
+        if file.size > 0 {
+            file.size
+        } else {
+            file.expected_size
+        }
+    };
+    let animated_thumbnail = video
+        .thumbnail
+        .as_ref()
+        .filter(|thumbnail| {
+            thumbnail.format == ThumbnailFormat::Mpeg4
+                && valid_file(&thumbnail.file)
+                && (0..=VIDEO_PREVIEW_THUMBNAIL_BYTES as i64).contains(&size(&thumbnail.file))
+        })
+        .map(|thumbnail| thumbnail.file.id);
+    let video_file = (valid_file(&video.video)
+        && (video.supports_streaming
+            || (1..=VIDEO_PREVIEW_PREFIX_BYTES as i64).contains(&size(&video.video))))
+    .then_some(video.video.id);
+    if animated_thumbnail.is_none() && video_file.is_none() {
+        return None;
+    }
+    let (width, height) = dimensions(video.width, video.height)
+        .or_else(|| {
+            let thumbnail = video.thumbnail.as_ref()?;
+            dimensions(thumbnail.width, thumbnail.height)
+        })
+        .unwrap_or((16, 9));
+    Some(VideoPreviewSource {
+        animated_thumbnail,
+        video_file,
+        width,
+        height,
+    })
+}
+
+pub(super) fn video_prefix(file: tdlib_rs::enums::File, limit: u64) -> Option<(String, u64, bool)> {
+    let tdlib_rs::enums::File::File(file) = file;
+    if file.local.is_downloading_completed && (1..=limit as i64).contains(&file.size) {
+        return Some((file.local.path, file.size as u64, true));
+    }
+    if file.local.download_offset != 0 || file.local.downloaded_prefix_size <= 0 {
+        return None;
+    }
+    Some((
+        file.local.path,
+        (file.local.downloaded_prefix_size as u64).min(limit),
+        false,
+    ))
+}
+
+fn photo_dimensions(photo: &Photo) -> Option<(u32, u32)> {
+    photo
+        .sizes
+        .iter()
+        .filter_map(|size| dimensions(size.width, size.height))
+        .max_by_key(|&(width, height)| u64::from(width) * u64::from(height))
+        .or_else(|| {
+            let thumbnail = photo.minithumbnail.as_ref()?;
+            dimensions(thumbnail.width, thumbnail.height)
+        })
+}
+
+fn photo_thumbnail(photo: &Photo) -> Option<MediaSource> {
+    photo
+        .sizes
+        .iter()
+        .filter_map(|size| {
+            let (width, height) = dimensions_of_thumbnail(size.width, size.height)?;
+            let source = thumbnail_file(&size.photo, MediaFormat::Jpeg)?;
+            Some((width * height, source))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, source)| source)
 }
 
 fn dimensions(width: i32, height: i32) -> Option<(u32, u32)> {
@@ -694,6 +795,124 @@ mod tests {
         let media = media.unwrap();
         assert_eq!(media.kind, MediaKind::Gif);
         assert!(matches!(media.source, Some(MediaSource::InlineJpeg(_))));
+    }
+
+    #[test]
+    fn video_prefers_a_bounded_cover_and_falls_back_to_static_thumbnails() {
+        use tdlib_rs::types::{LocalFile, MessageVideo, PhotoSize, Video};
+
+        let downloadable = |id| File {
+            id,
+            size: 8192,
+            local: LocalFile {
+                can_be_downloaded: true,
+                ..LocalFile::default()
+            },
+            ..File::default()
+        };
+        let mut message = MessageVideo {
+            video: Video {
+                duration: 74,
+                width: 1920,
+                height: 1080,
+                file_name: String::new(),
+                mime_type: "video/mp4".into(),
+                has_stickers: false,
+                supports_streaming: true,
+                minithumbnail: Some(Minithumbnail {
+                    width: 32,
+                    height: 18,
+                    data: "YWJj".into(),
+                }),
+                thumbnail: Some(Thumbnail {
+                    format: ThumbnailFormat::Jpeg,
+                    width: 320,
+                    height: 180,
+                    file: downloadable(2),
+                }),
+                video: downloadable(3),
+            },
+            alternative_videos: Vec::new(),
+            storyboards: Vec::new(),
+            cover: Some(Photo {
+                sizes: vec![PhotoSize {
+                    width: 160,
+                    height: 120,
+                    photo: downloadable(1),
+                    ..PhotoSize::default()
+                }],
+                ..Photo::default()
+            }),
+            start_timestamp: 0,
+            caption: FormattedText {
+                text: "Clip".into(),
+                entities: Vec::new(),
+            },
+            show_caption_above_media: true,
+            has_spoiler: false,
+            is_secret: false,
+        };
+        let thumbnail = |id| {
+            Some(MediaSource::Thumbnail {
+                id,
+                format: MediaFormat::Jpeg,
+            })
+        };
+        let (caption, _, is_text, media) =
+            display_content(MessageContent::MessageVideo(message.clone()), false);
+        let media = media.unwrap();
+        assert_eq!(caption, "Clip");
+        assert!(!is_text);
+        assert!(media.caption_above);
+        assert_eq!(
+            media.kind,
+            MediaKind::Video {
+                duration_seconds: 74
+            }
+        );
+        assert_eq!((media.width, media.height), (160, 120));
+        assert_eq!(media.source, thumbnail(1));
+        assert_eq!(
+            media.video,
+            Some(VideoPreviewSource {
+                animated_thumbnail: None,
+                video_file: Some(3),
+                width: 1920,
+                height: 1080,
+            })
+        );
+
+        message.cover.as_mut().unwrap().sizes[0].width = 640;
+        let (_, _, _, media) =
+            display_content(MessageContent::MessageVideo(message.clone()), false);
+        assert_eq!(media.unwrap().source, thumbnail(2));
+
+        message.video.thumbnail.as_mut().unwrap().format = ThumbnailFormat::Mpeg4;
+        message.caption = FormattedText::default();
+        assert_eq!(
+            preview_text(&MessageContent::MessageVideo(message.clone())),
+            "Video"
+        );
+        let (_, _, _, media) =
+            display_content(MessageContent::MessageVideo(message.clone()), false);
+        let media = media.unwrap();
+        assert!(matches!(media.source, Some(MediaSource::InlineJpeg(_))));
+        assert_eq!(media.video.unwrap().animated_thumbnail, Some(2));
+
+        for (has_spoiler, is_secret, protected) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            message.has_spoiler = has_spoiler;
+            message.is_secret = is_secret;
+            let (_, _, _, media) =
+                display_content(MessageContent::MessageVideo(message.clone()), protected);
+            let media = media.unwrap();
+            assert!(media.hidden);
+            assert!(media.source.is_none());
+            assert!(media.video.is_none());
+        }
     }
 
     #[test]

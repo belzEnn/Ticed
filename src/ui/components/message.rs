@@ -1,14 +1,15 @@
 use super::{delivery_mark, history::HistoryEvent, time_label};
 use crate::domain::{
-    ChatMessage, ChatSummary, MediaPreview, MessageAddress, TextRun, TextStyle, conceal_spoilers,
-    spoiler_mask,
+    ChatMessage, ChatSummary, MediaKind, MediaPreview, MessageAddress, TextRun, TextStyle,
+    conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
-    Color, ContentFit, Element, Fill, Font,
+    Border, Color, ContentFit, Element, Fill, Font, Rectangle,
+    advanced::Layout,
     alignment::Horizontal,
     font,
-    widget::{column, container, image, mouse_area, rich_text, row, span, text},
+    widget::{column, container, image, mouse_area, rich_text, row, span, stack, text},
 };
 use std::{
     borrow::Cow,
@@ -60,7 +61,7 @@ pub(super) fn view<'a>(
     };
     let outgoing = message.is_outgoing;
     let mut body = column![].spacing(m::GAP_TINY);
-    if !outgoing && chat.last_read_outbox_message_id.is_none() && !message.sender_name.is_empty() {
+    if show_sender(chat, message) {
         body = body.push(
             text(&message.sender_name)
                 .size(ty::CAPTION)
@@ -126,6 +127,29 @@ pub(super) fn view<'a>(
         .into()
 }
 
+fn show_sender(chat: &ChatSummary, message: &ChatMessage) -> bool {
+    !message.is_outgoing
+        && chat.last_read_outbox_message_id.is_none()
+        && !message.sender_name.is_empty()
+}
+
+pub(super) fn video_preview_bounds(
+    chat: &ChatSummary,
+    message: &ChatMessage,
+    row: Layout<'_>,
+) -> Option<Rectangle> {
+    let media = message.media.as_ref()?;
+    let preview_index = usize::from(show_sender(chat, message))
+        + usize::from(message.forwarded_from.is_some())
+        + usize::from(message.reply.is_some())
+        + usize::from(media.caption_above && !message.text.is_empty());
+    // The row wraps the bubble, and the bubble wraps the message column.
+    let body = row.children().next()?.children().next()?;
+    body.children()
+        .nth(preview_index)
+        .map(|preview| preview.bounds())
+}
+
 fn content_with_metadata<'a>(
     content: Element<'a, HistoryEvent>,
     metadata: Option<Element<'a, HistoryEvent>>,
@@ -146,7 +170,7 @@ fn media_preview<'a>(
     preview: Option<&image::Handle>,
 ) -> Element<'a, HistoryEvent> {
     let aspect = (media.width as f32 / media.height as f32).clamp(0.25, 4.0);
-    let max_edge = if media.kind == crate::domain::MediaKind::Sticker {
+    let max_edge = if media.kind == MediaKind::Sticker {
         112.0
     } else {
         240.0
@@ -170,13 +194,41 @@ fn media_preview<'a>(
             .style(appearance::muted_text)
             .into()
     };
-    container(body)
+    let thumbnail = container(body)
         .width(width)
         .height(height)
         .align_x(Horizontal::Center)
         .align_y(iced::alignment::Vertical::Center)
-        .style(appearance::surface)
-        .into()
+        .style(appearance::surface);
+    if let MediaKind::Video { duration_seconds } = media.kind
+        && duration_seconds > 0
+        && !media.hidden
+    {
+        let badge = container(
+            text(video_duration(duration_seconds))
+                .size(ty::CAPTION)
+                .color(Color::WHITE),
+        )
+        .padding([m::GAP_TINY as f32, m::GAP_INLINE as f32])
+        .style(|_| container::Style {
+            background: Some(Color::BLACK.scale_alpha(0.75).into()),
+            border: Border::default().rounded(m::BADGE_RADIUS),
+            ..container::Style::default()
+        });
+        return stack![thumbnail, container(badge).padding(m::GAP_INLINE as f32)].into();
+    }
+    thumbnail.into()
+}
+
+fn video_duration(seconds: u32) -> String {
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if hours == 0 {
+        format!("{minutes}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
 }
 
 fn metadata<'a>(message: &ChatMessage, check: Option<&'static str>) -> Element<'a, HistoryEvent> {
@@ -361,57 +413,75 @@ pub(super) fn reply_preview<'a, Message: 'a>(
 mod tests {
     use super::*;
     use iced::{
-        Event, Point, Rectangle, Renderer, Size,
-        advanced::{Layout, Shell, layout, widget::Tree},
+        Event, Point, Renderer, Size,
+        advanced::{Shell, layout, widget::Tree},
         mouse,
     };
 
     #[test]
-    fn loaded_preview_draws_without_changing_its_layout_bounds() {
-        use crate::domain::MediaKind;
+    fn loaded_previews_draw_without_changing_layout_bounds() {
         use iced::{
             Pixels, Rectangle, Renderer, Size, Theme,
             advanced::renderer::{self, Headless},
         };
 
-        let media = MediaPreview {
-            kind: MediaKind::Photo,
-            width: 320,
-            height: 240,
-            hidden: false,
-            caption_above: false,
-            source: None,
-        };
-        let handle = image::Handle::from_rgba(1, 1, vec![255, 0, 255, 255]);
-        let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
-        let size = Size::new(300.0, 260.0);
-        let limits = layout::Limits::new(Size::ZERO, size);
-        let mut placeholder = media_preview(&media, None);
-        let mut tree = Tree::new(&placeholder);
-        let before = placeholder
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        let mut loaded = media_preview(&media, Some(&handle));
-        tree.diff(&loaded);
-        let after = loaded.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        assert_eq!(before.size(), after.size());
-        assert_eq!(after.size(), Size::new(240.0, 180.0));
-
-        let theme = Theme::Light;
-        loaded.as_widget().draw(
-            &tree,
-            &mut renderer,
-            &theme,
-            &renderer::Style {
-                text_color: Color::BLACK,
+        for kind in [
+            MediaKind::Photo,
+            MediaKind::Video {
+                duration_seconds: 74,
             },
-            Layout::new(&after),
-            mouse::Cursor::Unavailable,
-            &Rectangle::with_size(size),
-        );
-        let pixels = renderer.screenshot(Size::new(300, 260), 1.0, Color::WHITE);
-        let center = 4 * (90 * 300 + 120);
-        assert_eq!(&pixels[center..center + 4], &[255, 0, 255, 255]);
+        ] {
+            let media = MediaPreview {
+                kind,
+                width: 320,
+                height: 240,
+                hidden: false,
+                caption_above: false,
+                source: None,
+                video: None,
+            };
+            let handle = image::Handle::from_rgba(1, 1, vec![255, 0, 255, 255]);
+            let mut renderer = Renderer::new(Font::default(), Pixels(16.0));
+            let size = Size::new(300.0, 260.0);
+            let limits = layout::Limits::new(Size::ZERO, size);
+            let mut placeholder = media_preview(&media, None);
+            let mut tree = Tree::new(&placeholder);
+            let before = placeholder
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let mut loaded = media_preview(&media, Some(&handle));
+            tree.diff(&loaded);
+            let after = loaded.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            assert_eq!(before.size(), after.size());
+            assert_eq!(after.size(), Size::new(240.0, 180.0));
+
+            let theme = Theme::Light;
+            loaded.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &theme,
+                &renderer::Style {
+                    text_color: Color::BLACK,
+                },
+                Layout::new(&after),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(size),
+            );
+            let pixels = renderer.screenshot(Size::new(300, 260), 1.0, Color::WHITE);
+            let center = 4 * (90 * 300 + 120);
+            assert_eq!(&pixels[center..center + 4], &[255, 0, 255, 255]);
+            let has_badge = (0..25).any(|y| {
+                (0..45).any(|x| {
+                    let offset = 4 * (y * 300 + x);
+                    pixels[offset..offset + 3]
+                        .iter()
+                        .all(|&component| component < 120)
+                })
+            });
+            assert_eq!(has_badge, matches!(kind, MediaKind::Video { .. }));
+        }
+        assert_eq!(video_duration(74), "1:14");
+        assert_eq!(video_duration(3661), "1:01:01");
     }
 
     #[test]

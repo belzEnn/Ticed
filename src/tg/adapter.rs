@@ -4,20 +4,21 @@ use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     io::{Cursor, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::prelude::*;
 use iced::{Subscription, futures::SinkExt, stream};
 use thiserror::Error;
 use tokio::{
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
     task::JoinSet,
 };
 use tracing::{error, info, warn};
@@ -25,7 +26,8 @@ use tracing::{error, info, warn};
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, DeleteScope,
     HistoryEdge, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels,
-    MediaSource, MessageAction, MessageAddress,
+    MediaSource, MessageAction, MessageAddress, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES,
+    VIDEO_PREVIEW_THUMBNAIL_BYTES, VideoPreviewSource,
 };
 
 use super::mapping;
@@ -40,6 +42,10 @@ const CHAT_HISTORY_LIMIT: usize = 50;
 const SENDER_NAME_CACHE_LIMIT: usize = 2 * CHAT_HISTORY_LIMIT;
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(15);
 const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(8);
+const VIDEO_PREVIEW_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
+const VIDEO_PREVIEW_DECODE_TIMEOUT: Duration = Duration::from_secs(4);
+const VIDEO_PREVIEW_FRAMES: usize = 3 * VIDEO_PREVIEW_FPS as usize;
+const VIDEO_PREVIEW_EDGE: u32 = 192;
 const REPLY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Errors raised while starting the TDLib adapter.
@@ -77,6 +83,12 @@ enum BackendCommand {
         chat_id: i64,
         request_id: u64,
         source: MediaSource,
+    },
+    LoadVideoPreview {
+        chat_id: i64,
+        request_id: u64,
+        source: VideoPreviewSource,
+        cancel: watch::Receiver<()>,
     },
     MarkRead {
         address: MessageAddress,
@@ -332,6 +344,23 @@ impl Adapter {
             chat_id,
             request_id,
             source,
+        })
+        .await
+    }
+
+    /// Queues a cancellable request for the visible video's inline frames.
+    pub(crate) async fn load_video_preview(
+        &self,
+        chat_id: i64,
+        request_id: u64,
+        source: VideoPreviewSource,
+        cancel: watch::Receiver<()>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadVideoPreview {
+            chat_id,
+            request_id,
+            source,
+            cancel,
         })
         .await
     }
@@ -602,6 +631,21 @@ async fn run_supervisor(
                         let _ = events.send(BackendEvent::MediaPreviewLoaded {
                             request_id,
                             pixels: None,
+                        }).await;
+                    }
+                }
+                Some(BackendCommand::LoadVideoPreview { chat_id, request_id, source, cancel }) => {
+                    if open_chat_id == Some(chat_id) && !client_closed {
+                        background_requests.spawn(async move {
+                            BackendEvent::VideoPreviewLoaded {
+                                request_id,
+                                frames: load_video_preview(client_id, source, cancel).await,
+                            }
+                        });
+                    } else {
+                        let _ = events.send(BackendEvent::VideoPreviewLoaded {
+                            request_id,
+                            frames: Vec::new(),
                         }).await;
                     }
                 }
@@ -1359,6 +1403,221 @@ fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat) -> Option<MediaPixels> 
     })
 }
 
+async fn load_video_preview(
+    client_id: i32,
+    source: VideoPreviewSource,
+    mut cancel: watch::Receiver<()>,
+) -> Vec<MediaPixels> {
+    let Ok(Some(ffmpeg)) = tokio::task::spawn_blocking(ffmpeg_path).await else {
+        return Vec::new();
+    };
+    for (id, limit) in [
+        (source.animated_thumbnail, VIDEO_PREVIEW_THUMBNAIL_BYTES),
+        (source.video_file, VIDEO_PREVIEW_PREFIX_BYTES),
+    ] {
+        let Some(id) = id else { continue };
+        let Some((path, bytes, complete)) =
+            download_video_prefix(client_id, id, limit, &mut cancel).await
+        else {
+            continue;
+        };
+        let cancel_decode = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let (width, height) = video_frame_size(source.width, source.height);
+            decode_video_preview(
+                ffmpeg,
+                Path::new(&path),
+                bytes,
+                complete,
+                (width, height),
+                &cancel_decode,
+            )
+        })
+        .await;
+        if let Ok(Some(frames)) = result
+            && frames.len() > 1
+            && cancel.has_changed().is_ok()
+        {
+            return frames;
+        }
+    }
+    Vec::new()
+}
+
+fn ffmpeg_path() -> Option<&'static Path> {
+    static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FFMPEG
+        .get_or_init(|| {
+            let path = std::env::var_os("PATH")?;
+            let executable = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+            std::env::split_paths(&path)
+                .map(|directory| directory.join(&executable))
+                .find(|candidate| candidate.is_file())
+        })
+        .as_deref()
+}
+
+async fn download_video_prefix(
+    client_id: i32,
+    id: i32,
+    limit: u64,
+    cancel: &mut watch::Receiver<()>,
+) -> Option<(String, u64, bool)> {
+    use tdlib_rs::functions::{cancel_download_file, download_file, get_file};
+
+    if cancel.has_changed().is_err() {
+        return None;
+    }
+    let result = tokio::select! {
+        biased;
+        _ = cancel.changed() => None,
+        result = tokio::time::timeout(
+            VIDEO_PREVIEW_DOWNLOAD_TIMEOUT,
+            download_file(id, 1, 0, limit as i64, true, client_id),
+        ) => result.ok().and_then(Result::ok),
+    };
+    if result.is_none() || cancel.has_changed().is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            cancel_download_file(id, false, client_id),
+        )
+        .await;
+    }
+    if cancel.has_changed().is_err() {
+        return None;
+    }
+    let file = match result {
+        Some(file) => file,
+        None => tokio::time::timeout(Duration::from_secs(1), get_file(id, client_id))
+            .await
+            .ok()?
+            .ok()?,
+    };
+    mapping::video_prefix(file, limit)
+}
+
+fn video_frame_size(width: u32, height: u32) -> (u32, u32) {
+    let largest = u64::from(width.max(height).max(1));
+    let scale = |edge| {
+        let scaled = (u64::from(edge) * u64::from(VIDEO_PREVIEW_EDGE) / largest) as u32;
+        (scaled & !1).max(2)
+    };
+    (scale(width), scale(height))
+}
+
+fn decode_video_preview(
+    ffmpeg: &Path,
+    path: &Path,
+    bytes: u64,
+    complete: bool,
+    (width, height): (u32, u32),
+    cancel: &watch::Receiver<()>,
+) -> Option<Vec<MediaPixels>> {
+    if cancel.has_changed().is_err() {
+        return None;
+    }
+    let input = (!complete)
+        .then(|| std::fs::File::open(path))
+        .transpose()
+        .ok()?;
+    let filter = format!(
+        "fps={VIDEO_PREVIEW_FPS},scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    );
+    let mut child = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-max_alloc",
+            "33554432",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-max_pixels",
+            "8294400",
+            "-protocol_whitelist",
+            if complete { "file,pipe" } else { "pipe" },
+            "-format_whitelist",
+            "mov,matroska,webm",
+        ])
+        .arg("-i")
+        .arg(if complete {
+            path.as_os_str()
+        } else {
+            std::ffi::OsStr::new("pipe:0")
+        })
+        .args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &filter,
+            "-frames:v",
+        ])
+        .arg(VIDEO_PREVIEW_FRAMES.to_string())
+        .args([
+            "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+        ])
+        .stdin(if complete {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let (Some(file), Some(mut stdin)) = (input, stdin) {
+                let _ = std::io::copy(&mut file.take(bytes), &mut stdin);
+            }
+        });
+        let reader = scope.spawn(move || {
+            let Some(stdout) = &mut stdout else {
+                return Vec::new();
+            };
+            let mut frames = Vec::new();
+            for _ in 0..VIDEO_PREVIEW_FRAMES {
+                let mut rgba = vec![0; (width * height * 4) as usize];
+                if stdout.read_exact(&mut rgba).is_err() {
+                    break;
+                }
+                frames.push(MediaPixels {
+                    width,
+                    height,
+                    rgba: Arc::new(rgba),
+                });
+            }
+            frames
+        });
+        let deadline = Instant::now() + VIDEO_PREVIEW_DECODE_TIMEOUT;
+        let completed = loop {
+            if cancel.has_changed().is_err() || Instant::now() >= deadline {
+                break false;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Err(_) => break false,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        if !completed {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = writer.join();
+        let frames = reader.join().ok()?;
+        (completed && cancel.has_changed().is_ok()).then_some(frames)
+    })
+}
+
 async fn configure_tdlib(
     client_id: i32,
     use_test_dc: bool,
@@ -1419,6 +1678,82 @@ async fn configure_tdlib(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires system ffmpeg for a generated MP4 fixture"]
+    fn video_decoder_reads_a_bounded_loop_from_complete_and_partial_mp4() {
+        use std::io::Write;
+
+        let ffmpeg = ffmpeg_path().unwrap();
+        let fixture = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=12",
+                "-t",
+                "4",
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "12",
+                "-movflags",
+                "+frag_keyframe+empty_moov",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(fixture.status.success());
+        let path = std::env::temp_dir().join(format!("tg-preview-{}.mp4", std::process::id()));
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(&fixture.stdout)
+            .unwrap();
+        let (sender, cancel) = watch::channel(());
+        let size = video_frame_size(1000, 550);
+        assert_eq!(size, (192, 104));
+        let complete = decode_video_preview(
+            ffmpeg,
+            &path,
+            fixture.stdout.len() as u64,
+            true,
+            size,
+            &cancel,
+        );
+        let partial = decode_video_preview(
+            ffmpeg,
+            &path,
+            (fixture.stdout.len() * 3 / 4) as u64,
+            false,
+            size,
+            &cancel,
+        );
+        drop(sender);
+        let cancelled = decode_video_preview(
+            ffmpeg,
+            &path,
+            fixture.stdout.len() as u64,
+            true,
+            size,
+            &cancel,
+        );
+        std::fs::remove_file(path).unwrap();
+
+        let complete = complete.unwrap();
+        assert_eq!(complete.len(), VIDEO_PREVIEW_FRAMES);
+        let partial = partial.unwrap();
+        assert!(partial.len() > 1 && partial.len() <= VIDEO_PREVIEW_FRAMES);
+        for frames in [complete, partial] {
+            assert_eq!((frames[0].width, frames[0].height), size);
+            assert_ne!(frames[0].rgba, frames[1].rgba);
+        }
+        assert!(cancelled.is_none());
+    }
 
     #[test]
     fn thumbnail_decode_limits_file_bytes_and_image_dimensions() {
