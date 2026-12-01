@@ -868,6 +868,7 @@ mod tests {
         let chat = ChatSummary {
             id: 17,
             title: "History".into(),
+            avatar_file_id: None,
             last_message_id: None,
             last_message_date: None,
             last_message_is_outgoing: false,
@@ -1180,6 +1181,7 @@ mod tests {
         let chat = ChatSummary {
             id: 17,
             title: String::new(),
+            avatar_file_id: None,
             last_message_id: None,
             last_message_date: None,
             last_message_is_outgoing: false,

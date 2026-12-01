@@ -6,7 +6,7 @@ pub(super) mod sidebar;
 
 use iced::{
     Element, Fill,
-    widget::{button, container, row, text},
+    widget::{button, container, image, row, text},
 };
 
 use crate::{app, domain::ChatSummary};
@@ -19,16 +19,24 @@ pub(super) fn chat_header<'a>(
 ) -> Element<'a, app::Message> {
     let title = chat.map_or("", |chat| chat.title.as_str());
     let logout_pending = state.logout_pending();
-    container(
-        row![
+    let title = row![]
+        .extend(chat.map(|chat| chat_avatar(state, chat)))
+        .push(
             container(
                 text(title)
                     .size(ty::CHAT_TITLE)
                     .font(ty::HEADING_FONT)
-                    .wrapping(text::Wrapping::None)
+                    .wrapping(text::Wrapping::None),
             )
             .width(Fill)
             .clip(true),
+        )
+        .align_y(iced::Alignment::Center)
+        .spacing(m::GAP)
+        .width(Fill);
+    container(
+        row![
+            title,
             super::theme_button(state.color_scheme()),
             button(if logout_pending {
                 "Logging out…"
@@ -48,6 +56,26 @@ pub(super) fn chat_header<'a>(
     .align_y(iced::Alignment::Center)
     .padding([0, m::CONVERSATION_PADDING])
     .into()
+}
+
+fn chat_avatar<'a>(state: &app::State, chat: &ChatSummary) -> Element<'a, app::Message> {
+    if let Some(handle) = state.chat_avatar(chat) {
+        return image(handle.clone())
+            .width(m::AVATAR_SIZE)
+            .height(m::AVATAR_SIZE)
+            .into();
+    }
+    let initial = chat
+        .title
+        .chars()
+        .find(|character| !character.is_whitespace())
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    container(text(initial).font(ty::HEADING_FONT))
+        .center(m::AVATAR_SIZE)
+        .style(appearance::avatar)
+        .into()
 }
 
 fn time_label(unix_seconds: Option<i32>, prefix: &str, suffix: &str) -> String {

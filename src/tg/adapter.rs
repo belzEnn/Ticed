@@ -81,7 +81,7 @@ enum BackendCommand {
     OpenChat(i64),
     LoadChatPage(ChatPageQuery),
     LoadMediaPreview {
-        chat_id: i64,
+        chat_id: Option<i64>,
         request_id: u64,
         source: MediaSource,
     },
@@ -348,7 +348,21 @@ impl Adapter {
         source: MediaSource,
     ) -> Result<(), AdapterCommandError> {
         self.send_command(BackendCommand::LoadMediaPreview {
-            chat_id,
+            chat_id: Some(chat_id),
+            request_id,
+            source,
+        })
+        .await
+    }
+
+    /// Queues a small avatar independently of the open chat.
+    pub(crate) async fn load_chat_avatar(
+        &self,
+        request_id: u64,
+        source: MediaSource,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadMediaPreview {
+            chat_id: None,
             request_id,
             source,
         })
@@ -644,11 +658,11 @@ async fn run_supervisor(
                     let _ = events.send(event).await;
                 }
                 Some(BackendCommand::LoadMediaPreview { chat_id, request_id, source }) => {
-                    if open_chat_id == Some(chat_id) && !client_closed {
+                    if !client_closed && (chat_id.is_none() || open_chat_id == chat_id) {
                         background_requests.spawn(async move {
                             BackendEvent::MediaPreviewLoaded {
                                 request_id,
-                                pixels: load_media_preview(client_id, source).await,
+                                pixels: load_media_preview(client_id, source, chat_id.is_none()).await,
                             }
                         });
                     } else {
@@ -1370,12 +1384,17 @@ fn chat_page_range(query: ChatPageQuery, ids: &[i64]) -> std::ops::Range<usize> 
     offset..offset.saturating_add(query.limit)
 }
 
-async fn load_media_preview(client_id: i32, source: MediaSource) -> Option<MediaPixels> {
+async fn load_media_preview(
+    client_id: i32,
+    source: MediaSource,
+    avatar: bool,
+) -> Option<MediaPixels> {
     match source {
         MediaSource::InlineJpeg(encoded) => tokio::task::spawn_blocking(move || {
             decode_thumbnail(
                 BASE64_STANDARD.decode(encoded.as_bytes()).ok()?,
                 MediaFormat::Jpeg,
+                avatar,
             )
         })
         .await
@@ -1413,7 +1432,7 @@ async fn load_media_preview(client_id: i32, source: MediaSource) -> Option<Media
                     .take(MEDIA_MAX_FILE_BYTES + 1)
                     .read_to_end(&mut bytes)
                     .ok()?;
-                decode_thumbnail(bytes, format)
+                decode_thumbnail(bytes, format, avatar)
             })
             .await
             .ok()?
@@ -1421,7 +1440,7 @@ async fn load_media_preview(client_id: i32, source: MediaSource) -> Option<Media
     }
 }
 
-fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat) -> Option<MediaPixels> {
+fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat, avatar: bool) -> Option<MediaPixels> {
     if bytes.len() as u64 > MEDIA_MAX_FILE_BYTES {
         return None;
     }
@@ -1429,7 +1448,31 @@ fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat) -> Option<MediaPixels> 
         MediaFormat::Jpeg => image::ImageFormat::Jpeg,
         MediaFormat::Webp => image::ImageFormat::WebP,
     };
-    decode_raster(Cursor::new(bytes), format, MEDIA_MAX_EDGE, 4 * 1024 * 1024)
+    let pixels = decode_raster(
+        Cursor::new(bytes),
+        format,
+        if avatar { 160 } else { MEDIA_MAX_EDGE },
+        4 * 1024 * 1024,
+    )?;
+    Some(media_pixels(if avatar {
+        circular_avatar(pixels)
+    } else {
+        pixels.into_rgba8()
+    }))
+}
+
+fn circular_avatar(image: image::DynamicImage) -> image::RgbaImage {
+    const EDGE: u32 = 64;
+    let mut image = image
+        .resize_to_fill(EDGE, EDGE, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    let radius = EDGE as f32 / 2.0;
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+        let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+        pixel.0[3] = (f32::from(pixel.0[3]) * coverage).round() as u8;
+    }
+    image
 }
 
 fn decode_raster(
@@ -1437,19 +1480,22 @@ fn decode_raster(
     format: image::ImageFormat,
     max_edge: u32,
     max_bytes: u64,
-) -> Option<MediaPixels> {
+) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::with_format(input, format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_edge);
     limits.max_image_height = Some(max_edge);
     limits.max_alloc = Some(max_bytes);
     reader.limits(limits);
-    let rgba = reader.decode().ok()?.into_rgba8();
-    Some(MediaPixels {
+    reader.decode().ok()
+}
+
+fn media_pixels(rgba: image::RgbaImage) -> MediaPixels {
+    MediaPixels {
         width: rgba.width(),
         height: rgba.height(),
         rgba: Arc::new(rgba.into_raw()),
-    })
+    }
 }
 
 async fn open_media(
@@ -1506,6 +1552,7 @@ async fn open_media(
                 VIEW_PHOTO_MAX_EDGE,
                 32 * 1024 * 1024,
             )
+            .map(|image| media_pixels(image.into_rgba8()))
         })
         .await
         .ok()
@@ -1963,6 +2010,19 @@ mod tests {
     }
 
     #[test]
+    fn avatars_are_small_rgba_images_with_transparent_corners() {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            160,
+            160,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let avatar = circular_avatar(image);
+        assert_eq!(avatar.dimensions(), (64, 64));
+        assert_eq!(avatar.get_pixel(0, 0).0[3], 0);
+        assert_eq!(avatar.get_pixel(32, 32).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
     fn thumbnail_decode_limits_file_bytes_and_image_dimensions() {
         fn jpeg(width: u32) -> Vec<u8> {
             let mut encoded = Vec::new();
@@ -1976,16 +2036,17 @@ mod tests {
                 .unwrap();
             encoded
         }
-        let pixels = decode_thumbnail(jpeg(32), MediaFormat::Jpeg).unwrap();
+        let pixels = decode_thumbnail(jpeg(32), MediaFormat::Jpeg, false).unwrap();
         assert_eq!(
             (pixels.width, pixels.height, pixels.rgba.len()),
             (32, 1, 128)
         );
-        assert!(decode_thumbnail(jpeg(MEDIA_MAX_EDGE + 1), MediaFormat::Jpeg).is_none());
+        assert!(decode_thumbnail(jpeg(MEDIA_MAX_EDGE + 1), MediaFormat::Jpeg, false).is_none());
         assert!(
             decode_thumbnail(
                 vec![0; MEDIA_MAX_FILE_BYTES as usize + 1],
-                MediaFormat::Webp
+                MediaFormat::Webp,
+                false
             )
             .is_none()
         );

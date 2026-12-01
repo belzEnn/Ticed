@@ -1,12 +1,21 @@
 use std::borrow::Cow;
 
-use super::{delivery_mark, time_label};
+use super::{chat_avatar, delivery_mark, time_label};
 
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
-use crate::{app, domain::ChatSummary};
+use crate::{
+    app,
+    domain::{AVATAR_VISIBLE_LIMIT, ChatSummary},
+};
 use iced::{
-    Element, Fill, Length,
+    Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme, Vector,
+    advanced::{
+        Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+        widget::{Id, Operation, Tree, operation, tree},
+    },
+    mouse,
     widget::{button, column, container, row, scrollable, text},
+    window,
 };
 
 pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Message> {
@@ -39,11 +48,219 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
                 near_end: offset_y > 0.0 && remaining_y <= viewport_height,
             })
         });
-    container(list)
-        .style(appearance::surface)
-        .width(width)
-        .height(Length::Fill)
-        .into()
+    container(Element::new(AvatarViewport {
+        list: list.into(),
+        chats: state.chats(),
+        open_avatar: state
+            .open_chat_id()
+            .and_then(|id| state.chat(id))
+            .and_then(|chat| chat.avatar_file_id),
+    }))
+    .style(appearance::surface)
+    .width(width)
+    .height(Length::Fill)
+    .into()
+}
+
+// Scrollable suppresses on_scroll when all rows fit. Inspect its layout on
+// redraw so a short list and a long, scrolled list both request their avatars.
+struct AvatarViewport<'a> {
+    list: Element<'a, app::Message>,
+    chats: &'a [ChatSummary],
+    open_avatar: Option<i32>,
+}
+
+#[derive(Default)]
+struct AvatarSources {
+    visible: Vec<i32>,
+    next: Vec<i32>,
+}
+
+#[derive(Default)]
+struct ScrollOffset(f32);
+
+impl Operation for ScrollOffset {
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        _: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn operation::Scrollable,
+    ) {
+        self.0 = translation.y;
+    }
+}
+
+impl Widget<app::Message, Theme, Renderer> for AvatarViewport<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<AvatarSources>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(AvatarSources::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.list)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.list]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.list.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.list
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.list
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, app::Message>,
+        viewport: &Rectangle,
+    ) {
+        let list = self.list.as_widget_mut();
+        list.update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            let mut offset = ScrollOffset::default();
+            list.operate(&mut tree.children[0], layout, renderer, &mut offset);
+            let sources = tree.state.downcast_mut::<AvatarSources>();
+            let bounds = layout.bounds();
+            let visible = bounds
+                .intersection(viewport)
+                .map(|clip| (clip.y - bounds.y + offset.0, clip.height));
+            collect_avatar_sources(&mut sources.next, self.chats, self.open_avatar, visible);
+            if sources.visible != sources.next {
+                sources.visible.clone_from(&sources.next);
+                shell.publish(app::Message::VisibleChatAvatarsChanged(
+                    sources.visible.clone(),
+                ));
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.list.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.list.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, app::Message, Theme, Renderer>> {
+        self.list.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+fn collect_avatar_sources(
+    sources: &mut Vec<i32>,
+    chats: &[ChatSummary],
+    open_avatar: Option<i32>,
+    visible: Option<(f32, f32)>,
+) {
+    sources.clear();
+    sources.extend(open_avatar);
+    if let Some((top, height)) = visible {
+        let row_height = m::CHAT_ROW_HEIGHT as f32;
+        let top = top - f32::from(m::SIDEBAR_INSET);
+        let first = (top / row_height).floor().max(0.0) as usize;
+        let end = ((top + height) / row_height).ceil().max(0.0) as usize;
+        for file_id in chats
+            .iter()
+            .take(end)
+            .skip(first)
+            .filter_map(|chat| chat.avatar_file_id)
+        {
+            if !sources.contains(&file_id) {
+                sources.push(file_id);
+                if sources.len() == AVATAR_VISIBLE_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn chat_row<'a>(
@@ -53,13 +270,6 @@ fn chat_row<'a>(
 ) -> Element<'a, app::Message> {
     let selected = state.open_chat_id() == Some(chat.id);
     let preview = single_line_preview(&chat.last_message_preview);
-    let initial = chat
-        .title
-        .chars()
-        .find(|character| !character.is_whitespace())
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
     let destination = if forwarding {
         (chat.can_receive_forwards && !state.forward_pending() && !selected)
             .then_some(app::Message::SelectForwardDestination(chat.id))
@@ -119,9 +329,7 @@ fn chat_row<'a>(
     };
     button(
         row![
-            container(text(initial).font(ty::HEADING_FONT))
-                .center(m::AVATAR_SIZE)
-                .style(appearance::avatar),
+            chat_avatar(state, chat),
             column![heading, details].spacing(m::GAP_TINY).width(Fill),
         ]
         .spacing(m::GAP)
@@ -163,4 +371,89 @@ fn single_line_preview(message: &str) -> Cow<'_, str> {
     }
 
     Cow::Owned(preview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{Font, Pixels, advanced::clipboard, widget::space};
+    use std::time::Instant;
+
+    #[test]
+    fn reports_avatars_initially_and_only_for_the_scrolled_viewport() {
+        let chats = (1..=4)
+            .map(|id| ChatSummary {
+                id,
+                title: String::new(),
+                avatar_file_id: Some(id as i32),
+                last_message_id: None,
+                last_message_date: None,
+                last_message_is_outgoing: false,
+                last_message_preview: String::new(),
+                unread_count: 0,
+                last_read_inbox_message_id: 0,
+                last_read_outbox_message_id: None,
+                position: 100 - id,
+                can_receive_forwards: true,
+            })
+            .collect::<Vec<_>>();
+        let rows = iced::widget::Column::from_vec(
+            chats
+                .iter()
+                .map(|_| space().height(m::CHAT_ROW_HEIGHT).width(Fill).into())
+                .collect(),
+        )
+        .padding(m::SIDEBAR_INSET)
+        .width(Fill);
+        let mut widget = Element::new(AvatarViewport {
+            list: scrollable(rows)
+                .width(Fill)
+                .height(Fill)
+                .id(app::CHAT_LIST_SCROLL_ID)
+                .into(),
+            chats: &chats,
+            open_avatar: Some(1),
+        });
+        let renderer = Renderer::new(Font::default(), Pixels(16.0));
+        let mut tree = Tree::new(&widget);
+        for (height, scroll, expected) in [
+            (300.0, 0.0, &[1, 2, 3, 4][..]),
+            (124.0, 0.0, &[1, 2][..]),
+            (124.0, 124.0, &[1, 3, 4][..]),
+        ] {
+            let size = Size::new(240.0, height);
+            let node = widget.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let view = Layout::new(&node);
+            widget.as_widget_mut().operate(
+                &mut tree,
+                view,
+                &renderer,
+                &mut operation::scrollable::scroll_to(
+                    Id::new(app::CHAT_LIST_SCROLL_ID),
+                    operation::scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(scroll),
+                    },
+                ),
+            );
+            let mut events = Vec::new();
+            widget.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                view,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut events),
+                &Rectangle::with_size(size),
+            );
+            assert!(
+                matches!(events.as_slice(), [app::Message::VisibleChatAvatarsChanged(files)] if files == expected)
+            );
+        }
+    }
 }

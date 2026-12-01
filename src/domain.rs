@@ -39,6 +39,11 @@ pub enum BackendEvent {
     AuthorizationError(String),
     /// A chat in the main list was added or updated.
     ChatUpdated(ChatSummary),
+    /// Telegram replaced or removed a chat's small avatar.
+    ChatAvatarChanged {
+        chat_id: i64,
+        file_id: Option<i32>,
+    },
     /// A ranked page of main-list summaries from the backend.
     ChatPageLoaded {
         request_id: u64,
@@ -260,6 +265,7 @@ pub(crate) const MEDIA_MAX_EDGE: u32 = 320;
 pub(crate) const MEDIA_MAX_FILE_BYTES: u64 = 128 * 1024;
 pub(crate) const MEDIA_MAX_INLINE_BYTES: usize = 4096;
 pub(crate) const MEDIA_VISIBLE_LIMIT: usize = 12;
+pub(crate) const AVATAR_VISIBLE_LIMIT: usize = 24;
 pub(crate) const VIEW_PHOTO_MAX_EDGE: u32 = 2048;
 pub(crate) const VIEW_PHOTO_MAX_BYTES: u64 = 12 * 1024 * 1024;
 pub(crate) const VIDEO_PREVIEW_FPS: u32 = 8;
@@ -512,6 +518,7 @@ impl MessageReply {
 pub struct ChatSummary {
     pub id: i64,
     pub title: String,
+    pub avatar_file_id: Option<i32>,
     pub last_message_id: Option<i64>,
     pub last_message_date: Option<i32>,
     pub last_message_is_outgoing: bool,

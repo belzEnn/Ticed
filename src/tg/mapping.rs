@@ -7,7 +7,9 @@ use tdlib_rs::{
         AuthorizationState as TdAuthorizationState, ChatList as TdChatList, MessageContent,
         MessageOrigin, MessageReplyTo, TextEntityType, ThumbnailFormat, Update,
     },
-    types::{Chat, File, FormattedText, Minithumbnail, Photo, TextEntity, Thumbnail},
+    types::{
+        Chat, ChatPhotoInfo, File, FormattedText, Minithumbnail, Photo, TextEntity, Thumbnail,
+    },
 };
 
 use crate::domain::{
@@ -43,6 +45,7 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
     Some(ChatSummary {
         id: chat.id,
         title: chat.title.clone(),
+        avatar_file_id: avatar_file_id(chat.photo.as_ref()),
         last_message_id: last_message.map(|message| message.id),
         last_message_date: last_message
             .map(|message| message.date)
@@ -58,6 +61,12 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
         position: position.order,
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
     })
+}
+
+fn avatar_file_id(photo: Option<&ChatPhotoInfo>) -> Option<i32> {
+    let file = &photo?.small;
+    (downloadable_file(file) && (0..=MEDIA_MAX_FILE_BYTES as i64).contains(&file_size(file)))
+        .then_some(file.id)
 }
 
 pub(super) fn message_sender(message: &tdlib_rs::types::Message) -> MessageSenderReference {
@@ -607,6 +616,10 @@ pub(super) fn message_actions(properties: tdlib_rs::enums::MessageProperties) ->
 
 pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
     match update {
+        Update::ChatPhoto(update) => Some(BackendEvent::ChatAvatarChanged {
+            chat_id: update.chat_id,
+            file_id: avatar_file_id(update.photo.as_ref()),
+        }),
         Update::ChatReadInbox(update) => Some(BackendEvent::ChatInboxRead {
             chat_id: update.chat_id,
             last_read_message_id: update.last_read_inbox_message_id,
@@ -745,6 +758,44 @@ pub(super) fn authorization_error(message: String) -> String {
 mod tests {
     use super::*;
     use tdlib_rs::types::UpdateDeleteMessages;
+
+    #[test]
+    fn chat_photo_updates_use_the_small_variant_and_clear_removed_photos() {
+        use tdlib_rs::types::{LocalFile, UpdateChatPhoto};
+
+        let downloadable = |id| File {
+            id,
+            size: 4096,
+            local: LocalFile {
+                can_be_downloaded: true,
+                ..LocalFile::default()
+            },
+            ..File::default()
+        };
+        let mut update = UpdateChatPhoto {
+            chat_id: 22,
+            photo: Some(ChatPhotoInfo {
+                small: downloadable(1),
+                big: downloadable(2),
+                ..ChatPhotoInfo::default()
+            }),
+        };
+        assert_eq!(
+            message_change(Update::ChatPhoto(update.clone())),
+            Some(BackendEvent::ChatAvatarChanged {
+                chat_id: 22,
+                file_id: Some(1)
+            }),
+        );
+        update.photo = None;
+        assert_eq!(
+            message_change(Update::ChatPhoto(update)),
+            Some(BackendEvent::ChatAvatarChanged {
+                chat_id: 22,
+                file_id: None
+            }),
+        );
+    }
 
     #[test]
     fn photos_pick_a_bounded_variant_and_keep_spoilers_hidden() {

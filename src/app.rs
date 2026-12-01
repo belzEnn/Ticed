@@ -12,11 +12,11 @@ use tokio::sync::watch;
 
 use crate::{
     domain::{
-        AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary,
-        DeleteScope, HistoryEdge, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaPixels,
-        MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
-        MessageActions, MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle,
-        VIDEO_PREVIEW_FPS, VideoPreviewSource,
+        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor,
+        ChatPageQuery, ChatSummary, DeleteScope, HistoryEdge, MAX_PENDING_SENDS,
+        MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview, MediaSource,
+        MediaViewProgress, MediaViewSource, MessageAction, MessageActions, MessageAddress,
+        MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -51,6 +51,7 @@ pub(crate) struct State {
     read_in_flight: Option<PendingRead>,
     messages: Vec<ChatMessage>,
     media: VisibleMedia,
+    avatars: VisibleMedia,
     video: VideoPlayback,
     media_viewer: Option<MediaViewer>,
     media_view_job: Option<PendingMediaView>,
@@ -138,6 +139,21 @@ pub(crate) struct ChatListViewport {
     pub row_height: f32,
     pub near_start: bool,
     pub near_end: bool,
+}
+
+#[derive(Clone, Copy)]
+enum VisibleImageScope {
+    History(i64),
+    ChatAvatars,
+}
+
+impl VisibleImageScope {
+    fn cache(self, state: &mut State) -> &mut VisibleMedia {
+        match self {
+            Self::History(_) => &mut state.media,
+            Self::ChatAvatars => &mut state.avatars,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -276,6 +292,7 @@ pub(crate) enum Message {
     },
     ChatOpenCommandSent(Result<(), AdapterCommandError>),
     HistoryScrolled(HistoryViewport),
+    VisibleChatAvatarsChanged(Vec<i32>),
     VisibleMediaChanged {
         chat_id: i64,
         sources: Vec<MediaSource>,
@@ -362,6 +379,7 @@ pub(crate) fn boot(
         read_in_flight: None,
         messages: Vec::new(),
         media: VisibleMedia::default(),
+        avatars: VisibleMedia::default(),
         video: VideoPlayback::default(),
         media_viewer: None,
         media_view_job: None,
@@ -459,6 +477,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.authorization_error = None;
                 state.logout_pending = false;
                 state.chats.clear();
+                state.avatars.reset();
                 state.chat_pages = ChatPages::default();
                 state.open_chat_id = None;
                 state.open_chat_summary = None;
@@ -533,6 +552,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 sort_chats(&mut state.chats);
             } else if state.chat_pages.started {
                 add_live_chat(state, chat);
+            }
+        }
+        Message::BackendEvent(BackendEvent::ChatAvatarChanged { chat_id, file_id }) => {
+            for chat in state.chat_entries_mut(chat_id) {
+                chat.avatar_file_id = file_id;
             }
         }
         Message::BackendEvent(BackendEvent::ChatPageLoaded {
@@ -1083,6 +1107,21 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if result.is_err() {
                 return finish_read_receipt(state, request_id, false);
             }
+        }
+        Message::VisibleChatAvatarsChanged(files) => {
+            if state.authorization_state != Some(AuthorizationState::Ready) {
+                return Task::none();
+            }
+            state.avatars.wanted = files
+                .into_iter()
+                .take(AVATAR_VISIBLE_LIMIT)
+                .map(avatar_source)
+                .collect();
+            state
+                .avatars
+                .images
+                .retain(|source, _| state.avatars.wanted.contains(source));
+            return request_visible_images(state, VisibleImageScope::ChatAvatars);
         }
         Message::VisibleMediaChanged { chat_id, sources } => {
             if state.open_chat_id == Some(chat_id) {
@@ -1948,32 +1987,53 @@ fn take_menu_actions(state: &mut State, message_id: i64) -> MessageActions {
         .map_or_else(MessageActions::default, |menu| menu.actions)
 }
 
+fn avatar_source(file_id: i32) -> MediaSource {
+    MediaSource::Thumbnail {
+        id: file_id,
+        format: MediaFormat::Jpeg,
+    }
+}
+
 fn request_visible_media(state: &mut State) -> Task<Message> {
     let Some(chat_id) = state.open_chat_id else {
         return Task::none();
     };
+    request_visible_images(state, VisibleImageScope::History(chat_id))
+}
+
+fn request_visible_images(state: &mut State, scope: VisibleImageScope) -> Task<Message> {
     let mut tasks = Vec::new();
-    while state.media.pending.len() < MEDIA_REQUEST_LIMIT {
-        let next = state.media.wanted.iter().find(|source| {
-            !state.media.images.contains_key(*source)
-                && !state
-                    .media
+    loop {
+        let cache = scope.cache(state);
+        if cache.pending.len() >= MEDIA_REQUEST_LIMIT {
+            break;
+        }
+        let next = cache.wanted.iter().find(|source| {
+            !cache.images.contains_key(*source)
+                && !cache
                     .pending
                     .values()
                     .any(|(_, pending)| pending == *source)
         });
         let Some(source) = next.cloned() else { break };
         let request_id = state.action_request_id();
-        state
-            .media
+        let cache = scope.cache(state);
+        cache
             .pending
-            .insert(request_id, (state.media.generation, source.clone()));
+            .insert(request_id, (cache.generation, source.clone()));
         let backend = state.backend.clone();
         tasks.push(Task::perform(
             async move {
-                backend
-                    .load_media_preview(chat_id, request_id, source)
-                    .await
+                match scope {
+                    VisibleImageScope::History(chat_id) => {
+                        backend
+                            .load_media_preview(chat_id, request_id, source)
+                            .await
+                    }
+                    VisibleImageScope::ChatAvatars => {
+                        backend.load_chat_avatar(request_id, source).await
+                    }
+                }
             },
             move |result| Message::MediaPreviewQueued { request_id, result },
         ));
@@ -1986,17 +2046,26 @@ fn finish_media_request(
     request_id: u64,
     pixels: Option<MediaPixels>,
 ) -> Task<Message> {
-    let Some((generation, source)) = state.media.pending.remove(&request_id) else {
+    let scope = if state.avatars.pending.contains_key(&request_id) {
+        VisibleImageScope::ChatAvatars
+    } else if let Some(chat_id) = state.open_chat_id {
+        VisibleImageScope::History(chat_id)
+    } else {
+        state.media.pending.remove(&request_id);
         return Task::none();
     };
-    if generation == state.media.generation && state.media.wanted.contains(&source) {
+    let cache = scope.cache(state);
+    let Some((generation, source)) = cache.pending.remove(&request_id) else {
+        return Task::none();
+    };
+    if generation == cache.generation && cache.wanted.contains(&source) {
         let handle = pixels.map(|pixels| {
             let rgba = std::sync::Arc::unwrap_or_clone(pixels.rgba);
             image::Handle::from_rgba(pixels.width, pixels.height, rgba)
         });
-        state.media.images.insert(source, handle);
+        cache.images.insert(source, handle);
     }
-    request_visible_media(state)
+    request_visible_images(state, scope)
 }
 
 fn request_video_preview(state: &mut State) -> Task<Message> {
@@ -2522,6 +2591,13 @@ impl State {
         self.video.next_frame
     }
 
+    pub(crate) fn chat_avatar(&self, chat: &ChatSummary) -> Option<&image::Handle> {
+        self.avatars
+            .images
+            .get(&avatar_source(chat.avatar_file_id?))?
+            .as_ref()
+    }
+
     pub(crate) fn media_image(&self, media: &MediaPreview) -> Option<&image::Handle> {
         self.media.images.get(media.source.as_ref()?)?.as_ref()
     }
@@ -2788,6 +2864,71 @@ mod tests {
         drop(select(&mut state, None));
         assert!(state.video.frames.is_empty());
         assert!(state.video.next_frame.is_none());
+    }
+
+    #[test]
+    fn avatar_cache_drops_offscreen_results_and_refreshes_pinned_chats() {
+        let (mut state, _) = boot(Adapter::fixture(), crate::config::ColorScheme::Light);
+        state.authorization_state = Some(AuthorizationState::Ready);
+        let mut chat = unread_chat(1);
+        chat.avatar_file_id = Some(1);
+        state.open_chat_id = Some(1);
+        state.open_chat_summary = Some(chat.clone());
+        state.chats.push(chat);
+        let mut desired = (1..=30).collect::<Vec<_>>();
+        assert_eq!(
+            update(
+                &mut state,
+                Message::VisibleChatAvatarsChanged(desired.clone())
+            )
+            .units(),
+            MEDIA_REQUEST_LIMIT
+        );
+        assert_eq!(state.avatars.wanted.len(), AVATAR_VISIBLE_LIMIT);
+        let first = state
+            .avatars
+            .pending
+            .iter()
+            .find_map(|(&id, (_, source))| (*source == avatar_source(1)).then_some(id))
+            .unwrap();
+
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatAvatarChanged {
+                chat_id: 1,
+                file_id: Some(31),
+            }),
+        ));
+        assert_eq!(state.chats[0].avatar_file_id, Some(31));
+        assert_eq!(
+            state.open_chat_summary.as_ref().unwrap().avatar_file_id,
+            Some(31)
+        );
+        desired[0] = 31;
+        drop(update(
+            &mut state,
+            Message::VisibleChatAvatarsChanged(desired),
+        ));
+        let image = || MediaPixels {
+            width: 1,
+            height: 1,
+            rgba: std::sync::Arc::new(vec![255; 4]),
+        };
+        drop(finish_media_request(&mut state, first, Some(image())));
+        assert!(!state.avatars.images.contains_key(&avatar_source(1)));
+        let replacement = state
+            .avatars
+            .pending
+            .iter()
+            .find_map(|(&id, (_, source))| (*source == avatar_source(31)).then_some(id))
+            .unwrap();
+        drop(finish_media_request(&mut state, replacement, Some(image())));
+        assert!(state.chat_avatar(&state.chats[0]).is_some());
+        drop(update(
+            &mut state,
+            Message::VisibleChatAvatarsChanged(vec![2]),
+        ));
+        assert!(state.chat_avatar(&state.chats[0]).is_none());
     }
 
     #[test]
@@ -3452,6 +3593,7 @@ mod tests {
         ChatSummary {
             id,
             title: "Chat".into(),
+            avatar_file_id: None,
             last_message_id: Some(5),
             last_message_date: Some(60),
             last_message_is_outgoing: false,

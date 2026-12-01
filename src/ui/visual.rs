@@ -263,6 +263,7 @@ fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
     .map(|(index, (title, preview, unread_count))| ChatSummary {
         id: index as i64 + 1,
         title: title.into(),
+        avatar_file_id: None,
         last_message_id: (index != 4).then_some(if index == 0 { 9 } else { 6 }),
         last_message_date: (index != 4).then_some(1_761_819_600),
         last_message_is_outgoing: index == 1,
