@@ -30,10 +30,10 @@ use crate::domain::{
     MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
     SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
     VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
-    VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
+    VIEW_PHOTO_MAX_EDGE, VideoControls, VideoPreviewSource, VideoUpdate,
 };
 
-use super::mapping;
+use super::{mapping, player};
 
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -114,7 +114,8 @@ enum BackendCommand {
         address: MessageAddress,
         request_id: u64,
         source: MediaViewSource,
-        cancel: watch::Receiver<()>,
+        controls: watch::Receiver<VideoControls>,
+        frames: Option<watch::Sender<VideoUpdate>>,
     },
     DownloadDocument {
         request_id: u64,
@@ -481,13 +482,15 @@ impl Adapter {
         address: MessageAddress,
         request_id: u64,
         source: MediaViewSource,
-        cancel: watch::Receiver<()>,
+        controls: watch::Receiver<VideoControls>,
+        frames: Option<watch::Sender<VideoUpdate>>,
     ) -> Result<(), AdapterCommandError> {
         self.send_command(BackendCommand::OpenMedia {
             address,
             request_id,
             source,
-            cancel,
+            controls,
+            frames,
         })
         .await
     }
@@ -908,13 +911,13 @@ async fn run_supervisor(
                         }).await;
                     }
                 }
-                Some(BackendCommand::OpenMedia { address, request_id, source, cancel }) => {
+                Some(BackendCommand::OpenMedia { address, request_id, source, controls, frames }) => {
                     if open_chat_id == Some(address.chat_id) && !client_closed {
                         let updates = events.clone();
                         background_requests.spawn(async move {
                             BackendEvent::MediaViewFinished {
                                 request_id,
-                                result: open_media(client_id, request_id, address, source, cancel, &updates).await,
+                                result: open_media(client_id, request_id, address, source, controls, frames, &updates).await,
                             }
                         });
                     } else {
@@ -2070,36 +2073,36 @@ async fn open_media(
     request_id: u64,
     address: MessageAddress,
     source: MediaViewSource,
-    mut cancel: watch::Receiver<()>,
+    mut controls: watch::Receiver<VideoControls>,
+    frames: Option<watch::Sender<VideoUpdate>>,
     events: &mpsc::Sender<BackendEvent>,
 ) -> Result<Option<MediaPixels>, &'static str> {
-    let is_voice = matches!(source, MediaViewSource::Voice { .. });
-    let (file_id, limit, player) = match source {
+    let (file_id, limit) = match source {
         MediaViewSource::Photo {
             file_id: Some(file_id),
-        } => (file_id, VIEW_PHOTO_MAX_BYTES, None),
+        } => (file_id, VIEW_PHOTO_MAX_BYTES),
         MediaViewSource::Photo { file_id: None } => {
             return Err("A larger photo is unavailable.");
         }
-        MediaViewSource::Video { file_id } | MediaViewSource::Voice { file_id } => {
-            let player = tokio::task::spawn_blocking(|| executable_on_path("mpv"))
+        MediaViewSource::Video { file_id } | MediaViewSource::Voice { file_id } => (file_id, 0),
+    };
+    let voice_player = if matches!(source, MediaViewSource::Voice { .. }) {
+        Some(
+            tokio::task::spawn_blocking(|| executable_on_path("mpv"))
                 .await
                 .ok()
                 .flatten()
-                .ok_or(if is_voice {
-                    "Install mpv to play voice messages."
-                } else {
-                    "Install mpv to open videos."
-                })?;
-            (file_id, 0, Some(player))
-        }
+                .ok_or("Install mpv to play voice messages.")?,
+        )
+    } else {
+        None
     };
-    if cancel.has_changed().is_err() {
+    if controls.has_changed().is_err() {
         return Err("Opening cancelled.");
     }
     let downloaded = tokio::select! {
         biased;
-        _ = cancel.changed() => Err("Opening cancelled."),
+        _ = async { while controls.changed().await.is_ok() {} } => Err("Opening cancelled."),
         result = download_file(client_id, file_id, limit, |progress| {
             let DownloadProgress { downloaded, total } = progress;
             let _ = events.try_send(BackendEvent::MediaViewProgress {
@@ -2116,55 +2119,70 @@ async fn open_media(
         .await;
     }
     let path = downloaded?;
-    if cancel.has_changed().is_err() {
+    if controls.has_changed().is_err() {
         return Err("Opening cancelled.");
     }
-    let Some(player) = player else {
-        return tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(path).ok()?;
-            if file.metadata().ok()?.len() > VIEW_PHOTO_MAX_BYTES {
-                return None;
-            }
-            decode_raster(
-                BufReader::new(file),
-                image::ImageFormat::Jpeg,
-                VIEW_PHOTO_MAX_EDGE,
-                32 * 1024 * 1024,
-            )
-            .map(|image| media_pixels(image.into_rgba8()))
-        })
+    if let Some(executable) = voice_player {
+        return play_voice(
+            executable, path, controls, client_id, request_id, address, events,
+        )
         .await
-        .ok()
-        .flatten()
-        .map(Some)
-        .ok_or("Could not display this photo.");
-    };
-    let playing = BackendEvent::MediaViewProgress {
-        request_id,
-        progress: MediaViewProgress::Playing,
-    };
-    let updates = events.clone();
+        .map(|()| None);
+    }
+    if matches!(source, MediaViewSource::Video { .. }) {
+        let frames = frames.ok_or("The video viewer is unavailable.")?;
+        return tokio::task::spawn_blocking(move || player::play_video(&path, controls, frames))
+            .await
+            .map_err(|_| "Could not play this video.")?
+            .map_err(|error| error.message())
+            .map(|()| None);
+    }
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).ok()?;
+        if file.metadata().ok()?.len() > VIEW_PHOTO_MAX_BYTES {
+            return None;
+        }
+        decode_raster(
+            BufReader::new(file),
+            image::ImageFormat::Jpeg,
+            VIEW_PHOTO_MAX_EDGE,
+            32 * 1024 * 1024,
+        )
+        .map(|image| media_pixels(image.into_rgba8()))
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(Some)
+    .ok_or("Could not display this photo.")
+}
+
+async fn play_voice(
+    executable: PathBuf,
+    path: PathBuf,
+    cancel: watch::Receiver<VideoControls>,
+    client_id: i32,
+    request_id: u64,
+    address: MessageAddress,
+    events: &mpsc::Sender<BackendEvent>,
+) -> Result<(), &'static str> {
     let (output_sender, output) = oneshot::channel();
     let player_cancel = cancel.clone();
     let playback = tokio::task::spawn_blocking(move || {
         if player_cancel.has_changed().is_err() {
-            return Ok(None);
+            return Ok(());
         }
-        let mut child = start_media_player(&player, &path, is_voice)?;
-        if is_voice {
-            let _ = output_sender.send(child.stdout.take());
-        } else {
-            let _ = updates.try_send(playing);
-        }
+        let mut child = start_voice_player(&executable, &path)?;
+        let _ = output_sender.send(child.stdout.take());
         loop {
             if player_cancel.has_changed().is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(None);
+                return Ok(());
             }
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(None),
-                Ok(Some(_)) => return Err("mpv could not play this media."),
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => return Err("mpv could not play this voice message."),
                 Ok(None) => thread::sleep(Duration::from_millis(60)),
                 Err(_) => {
                     let _ = child.kill();
@@ -2174,8 +2192,7 @@ async fn open_media(
             }
         }
     });
-    if is_voice
-        && let Ok(Some(output)) = output.await
+    if let Ok(Some(output)) = output.await
         && tokio::task::spawn_blocking(move || voice_playback_started(output))
             .await
             .unwrap_or_default()
@@ -2207,46 +2224,31 @@ fn voice_playback_started(output: impl Read) -> bool {
         .any(|line| line.trim() == VOICE_PLAYBACK_STARTED)
 }
 
-fn start_media_player(
-    executable: &Path,
-    path: &Path,
-    is_voice: bool,
-) -> Result<std::process::Child, &'static str> {
+fn start_voice_player(executable: &Path, path: &Path) -> Result<std::process::Child, &'static str> {
     if !path.is_absolute() {
         return Err("The media file is unavailable.");
     }
-    let mut command = Command::new(executable);
-    command.args([
-        "--no-config",
-        "--load-scripts=no",
-        "--access-references=no",
-        "--force-window=yes",
-        "--keep-open=no",
-    ]);
-    if is_voice {
-        // An audio-only control window does not need a GPU-backed video output.
-        #[cfg(target_os = "linux")]
-        command.arg("--vo=wlshm,x11");
-        command
-            .args([
-                "--no-video",
-                "--no-input-terminal",
-                "--title=Telegram voice message",
-                "--msg-level=all=no,term-msg=info",
-            ])
-            .arg(format!(
-                "--term-playing-msg=${{?audio-out-params:{VOICE_PLAYBACK_STARTED}}}"
-            ))
-            .stdout(Stdio::piped());
-    } else {
-        command
-            .args(["--no-terminal", "--title=Telegram video"])
-            .stdout(Stdio::null());
-    }
-    command
+    Command::new(executable)
+        .args([
+            "--no-config",
+            "--load-scripts=no",
+            "--ytdl=no",
+            "--access-references=no",
+            "--force-window=no",
+            "--keep-open=no",
+            "--no-video",
+            "--vo=null",
+            "--no-input-terminal",
+            "--audio-file-auto=no",
+            "--msg-level=all=no,term-msg=info",
+        ])
+        .arg(format!(
+            "--term-playing-msg=${{?audio-out-params:{VOICE_PLAYBACK_STARTED}}}"
+        ))
         .arg("--")
         .arg(path)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Could not start mpv.")

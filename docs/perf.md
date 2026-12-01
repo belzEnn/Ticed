@@ -1,11 +1,34 @@
 # Performance measurements
 
-## Voice messages
+## In-app audio and video playback
 
-The app starts one mpv process on demand and plays from TDLib's local file.
-It retains only the active playback state and does not keep audio buffers
-in the app process. On Linux, the player window uses a software video
-output even though only the audio track is played.
+On Linux, the app loads libmpv when video playback starts and releases the
+player when the viewer closes. The software renderer caps output at 640
+pixels on the longest edge. The playback channel holds one decoded frame,
+which the renderer replaces as playback advances. Voice notes use an mpv
+process with no video output.
+
+Three local runs used generated media and mpv's null audio output. The
+video measurement used an 800 × 450 clip at 24 FPS with an AAC track. The
+test process reached two decoded frames after a median of 561 ms, with
+RSS rising from 5,460 KiB to 91,376 KiB. For a two-second Ogg/Opus voice
+note, the headless mpv process reached its audio-start marker after a
+median of 106 ms at 71,600 KiB RSS.
+
+According to the synthetic sign-in screen test, median startup RSS was
+10,292 KiB before the feature, 56,748 KiB with libmpv linked directly,
+and 10,840 KiB after switching to on-demand loading. The corresponding
+before and on-demand startup times were 50.9 ms and 49.6 ms. Each variant
+was measured three times. The video test measures decoding and rendering
+into a memory buffer and excludes drawing the frame in the iced viewer.
+
+Authenticated Test DC measurements after login, after opening a chat, and
+after one hour remain pending.
+
+## Voice messages with the external player (historical)
+
+The previous implementation opened an mpv control window for voice notes.
+On Linux, it used a software graphics output for that window.
 
 Three runs on the Linux desktop used mpv 0.42.0 and a two-second synthetic
 Ogg/Opus recording. Timing runs used mpv's null audio output. Latency is the
@@ -17,9 +40,6 @@ process RSS at that marker.
 | Automatic video output | 1,002 ms | 345,300 KiB |
 | Software video output (Wayland) | 170 ms | 81,732 KiB |
 | Software video output (X11) | 143 ms | 84,616 KiB |
-
-End-to-end download-to-audio latency and app RSS after login, after opening
-a chat, and after one hour still require an authenticated Test DC session.
 
 ## Network recovery (Phase 5.1)
 

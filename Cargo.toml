@@ -13,6 +13,7 @@ dirs = "=7.0.0"
 dotenvy = "=0.15.7"
 iced = { version = "=0.14.0", default-features = false, features = ["advanced", "image-without-codecs", "tiny-skia", "thread-pool", "x11", "wayland"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "webp"] }
+libmpv2-sys = "=4.0.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 thiserror = "=2.0.17"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }

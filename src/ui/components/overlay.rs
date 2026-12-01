@@ -7,7 +7,7 @@ use iced::{
     Color, ContentFit, Element, Fill, Point, Size,
     widget::{
         button, center, column, container, image, opaque, pin, progress_bar, responsive, row,
-        space, text,
+        slider, space, text,
     },
 };
 
@@ -119,7 +119,43 @@ pub(in crate::ui) fn media_viewer<'a>(
             }
             Some("Downloading…")
         }
-        MediaViewerStatus::Transferring(MediaViewProgress::Playing) => Some("Playing in mpv"),
+        MediaViewerStatus::Transferring(MediaViewProgress::Playing) => {
+            let timeline = viewer.video;
+            let action = if timeline.ended {
+                "Replay"
+            } else if timeline.paused {
+                "Play"
+            } else {
+                "Pause"
+            };
+            let duration = |millis: u64| {
+                super::message::media_duration(u32::try_from(millis / 1000).unwrap_or(u32::MAX))
+            };
+            let mut controls = row![button(action).on_press(app::Message::ToggleVideoPause)]
+                .align_y(iced::Alignment::Center)
+                .spacing(m::GAP_INLINE);
+            if timeline.duration_ms > 0 {
+                let end = timeline.duration_ms as f64;
+                let position = timeline.position_ms.min(timeline.duration_ms) as f64;
+                controls = controls
+                    .push(
+                        slider(0.0..=end, position, |position| {
+                            app::Message::SeekVideo(position as u64)
+                        })
+                        .step(100.0),
+                    )
+                    .push(
+                        text(format!(
+                            "{} / {}",
+                            duration(timeline.position_ms),
+                            duration(timeline.duration_ms),
+                        ))
+                        .color(Color::WHITE),
+                    );
+            }
+            content = content.push(controls);
+            None
+        }
         MediaViewerStatus::Failed(error) => Some(error),
     };
     if let Some(status) = status {
