@@ -14,10 +14,10 @@ use crate::{
     domain::{
         AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor,
         ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, DownloadProgress, HistoryEdge,
-        MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview,
-        MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageActions,
-        MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_FPS,
-        VideoPreviewSource,
+        HistoryLocation, HistoryWindow, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat,
+        MediaPixels, MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
+        MessageActions, MessageAddress, MessagePreview, MessageReply, SearchPage, SearchRequest,
+        SearchScope, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -46,6 +46,8 @@ pub(crate) struct State {
     logout_pending: bool,
     chats: Vec<ChatSummary>,
     chat_pages: ChatPages,
+    search: Option<Search>,
+    history_location: Option<HistoryLocation>,
     open_chat_id: Option<i64>,
     open_chat_can_send_text: bool,
     open_chat_summary: Option<ChatSummary>,
@@ -117,6 +119,21 @@ pub(crate) struct MessageMenu {
     pub position: Point,
     pub actions: MessageActions,
     pub request_id: Option<u64>,
+}
+
+/// Current query, visible results, and cancellation for sidebar search.
+pub(crate) struct Search {
+    pub scope: SearchScope,
+    pub query: String,
+    pub page: Option<SearchPage>,
+    pub error: Option<&'static str>,
+    pending: Option<(u64, watch::Sender<()>)>,
+}
+
+impl Search {
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -321,7 +338,24 @@ pub(crate) enum Message {
         request_id: u64,
         result: Result<(), AdapterCommandError>,
     },
-    ChatOpenCommandSent(Result<(), AdapterCommandError>),
+    ChatOpenCommandSent {
+        chat_id: i64,
+        location: Option<HistoryLocation>,
+        result: Result<(), AdapterCommandError>,
+    },
+    OpenSearch(SearchScope),
+    SearchChanged(String),
+    SubmitSearch,
+    NextSearchPage,
+    CloseSearch,
+    SearchQueued {
+        request_id: u64,
+        result: Result<(), AdapterCommandError>,
+    },
+    OpenSearchHit {
+        chat_id: i64,
+        message_id: Option<i64>,
+    },
     HistoryScrolled(HistoryViewport),
     VisibleChatAvatarsChanged(Vec<i32>),
     VisibleMediaChanged {
@@ -409,6 +443,8 @@ pub(crate) fn boot(
         logout_pending: false,
         chats: Vec::new(),
         chat_pages: ChatPages::default(),
+        search: None,
+        history_location: None,
         open_chat_id: None,
         open_chat_can_send_text: false,
         open_chat_summary: None,
@@ -544,6 +580,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.chats.clear();
                 state.avatars.reset();
                 state.chat_pages = ChatPages::default();
+                state.search = None;
+                state.history_location = None;
                 state.open_chat_id = None;
                 state.open_chat_summary = None;
                 state.history_read = HistoryRead::default();
@@ -843,12 +881,50 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
+        Message::BackendEvent(BackendEvent::OpenChatSummary(summary)) => {
+            if state.open_chat_id == Some(summary.id) {
+                if let Some(existing) = &mut state.open_chat_summary {
+                    update_chat_summary(existing, summary);
+                } else {
+                    state.open_chat_summary = Some(summary);
+                }
+            }
+        }
+        Message::BackendEvent(BackendEvent::LocatedHistory { request, result }) => {
+            if state.history_location == Some(request) {
+                state.history_location = None;
+                state.history_loading = false;
+                match result {
+                    Ok(HistoryWindow {
+                        messages,
+                        has_older,
+                        has_newer,
+                    }) => {
+                        replace_history_window(state, messages);
+                        state.has_older_messages = has_older;
+                        state.has_newer_messages = has_newer;
+                        state.history_viewport = None;
+                        state.history_end_revision = state.history_end_revision.wrapping_add(1);
+                        return refresh_reply_previews(state);
+                    }
+                    Err(error) => state.history_error = Some(error.into()),
+                }
+            }
+        }
+        Message::BackendEvent(BackendEvent::SearchFinished { request_id, result }) => {
+            if finish_search(state, request_id, result) {
+                return iced::widget::operation::snap_to(
+                    "search-results",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+        }
         Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
             chat_id,
             messages,
             has_older_messages,
         }) => {
-            if state.open_chat_id == Some(chat_id) {
+            if state.open_chat_id == Some(chat_id) && state.history_location.is_none() {
                 state.message_menu = None;
                 merge_history_page(&mut state.messages, messages);
                 state.history_loading = false;
@@ -903,7 +979,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             return fail_history_page(state, request_id, message);
         }
         Message::BackendEvent(BackendEvent::ChatHistoryError { chat_id, message }) => {
-            if state.open_chat_id == Some(chat_id) {
+            if state.open_chat_id == Some(chat_id) && state.history_location.is_none() {
                 state.history_loading = false;
                 state.history_error = Some(message);
                 if std::mem::take(&mut state.retry_history_on_failure) {
@@ -1168,50 +1244,58 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::OpenChat(chat_id) => {
-            state.message_menu = None;
-            if state.open_chat_id != Some(chat_id)
-                || (state.history_error.is_some() && state.messages.is_empty())
-            {
-                tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
-                state.open_chat_summary = state.chat(chat_id).cloned();
-                state.open_chat_id = Some(chat_id);
-                state.retry_history_on_failure = false;
-                state.open_chat_can_send_text = false;
-                state.history_read = HistoryRead::default();
-                state.edit = None;
-                state.delete_confirmation = None;
-                state.message_action_error = None;
-                state.reply_to = None;
-                state.forward_selection = None;
-                state.forward_chat_summary = None;
-                state.forward_status = None;
-                state.messages.clear();
-                state.document_result = None;
-                state.media.reset();
-                state.video.select(None);
-                close_media_view(state);
-                state.history_pins.clear();
-                state.pending_sends.clear();
-                state.has_older_messages = false;
-                state.has_newer_messages = false;
-                state.history_request = None;
-                state.history_failed = None;
-                state.history_viewport = None;
-                state.composer = text_editor::Content::new();
-                state.send_error = None;
-                state.history_loading = true;
-                state.history_error = None;
-                return queue_open_history(state, chat_id);
+            state.search = None;
+            return open_conversation(state, chat_id, None);
+        }
+        Message::OpenSearch(scope) => {
+            state.search = Some(Search {
+                scope,
+                query: String::new(),
+                page: None,
+                error: None,
+                pending: None,
+            });
+            state.avatars.reset();
+            return iced::widget::operation::focus("sidebar-search");
+        }
+        Message::SearchChanged(query) => {
+            if let Some(search) = &mut state.search {
+                search.query = query.chars().take(256).collect();
+                search.pending = None;
+                search.page = None;
+                search.error = None;
             }
         }
-        Message::ChatOpenCommandSent(Err(error)) => {
+        Message::SubmitSearch => return request_search(state, false),
+        Message::NextSearchPage => return request_search(state, true),
+        Message::CloseSearch => state.search = None,
+        Message::SearchQueued {
+            request_id,
+            result: Err(_),
+        } => {
+            finish_search(state, request_id, Err("Telegram is unavailable."));
+        }
+        Message::SearchQueued { result: Ok(()), .. } => {}
+        Message::OpenSearchHit {
+            chat_id,
+            message_id,
+        } => {
+            state.search = None;
+            return open_conversation(state, chat_id, message_id);
+        }
+        Message::ChatOpenCommandSent {
+            chat_id,
+            location,
+            result: Err(error),
+        } if state.open_chat_id == Some(chat_id) && state.history_location == location => {
+            state.history_location = None;
             state.history_loading = false;
             state.history_error = Some(error.to_string());
             if std::mem::take(&mut state.retry_history_on_failure) {
                 return retry_open_history(state);
             }
         }
-        Message::ChatOpenCommandSent(Ok(())) => {}
+        Message::ChatOpenCommandSent { .. } => {}
         Message::WindowFocusChanged(focused) => {
             state.window_focused = focused;
             if focused {
@@ -1494,6 +1578,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::Escape => {
             if state.media_viewer.is_some() {
                 close_media_view(state);
+            } else if state.message_menu.is_none()
+                && state.delete_confirmation.is_none()
+                && state.search.take().is_some()
+            {
+                return Task::none();
             } else if state.message_menu.take().is_none()
                 && (state.delete_confirmation.take().is_some() || !state.mutation_pending())
             {
@@ -2027,11 +2116,127 @@ fn fail_chat_page(state: &mut State, request_id: u64, message: String) -> Task<M
     Task::none()
 }
 
-fn queue_open_history(state: &State, chat_id: i64) -> Task<Message> {
+fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -> Task<Message> {
+    state.message_menu = None;
+    let switched = state.open_chat_id != Some(chat_id);
+    if switched {
+        tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
+        state.open_chat_summary = state.chat(chat_id).cloned();
+        state.open_chat_id = Some(chat_id);
+        state.retry_history_on_failure = false;
+        state.open_chat_can_send_text = false;
+        state.history_read = HistoryRead::default();
+        state.edit = None;
+        state.delete_confirmation = None;
+        state.message_action_error = None;
+        state.reply_to = None;
+        state.forward_selection = None;
+        state.forward_chat_summary = None;
+        state.forward_status = None;
+        state.messages.clear();
+        state.document_result = None;
+        state.media.reset();
+        state.video.select(None);
+        close_media_view(state);
+        state.history_pins.clear();
+        state.pending_sends.clear();
+        state.has_older_messages = false;
+        state.has_newer_messages = false;
+        state.history_request = None;
+        state.history_failed = None;
+        state.history_viewport = None;
+        state.composer = text_editor::Content::new();
+        state.send_error = None;
+    }
+    if !switched
+        && message_id.is_none()
+        && (state.history_error.is_none() || !state.messages.is_empty())
+        && state.history_location.is_none()
+        && !state.has_newer_messages
+    {
+        return Task::none();
+    }
+    state.history_request = None;
+    state.history_failed = None;
+    state.history_location = message_id.map(|message_id| HistoryLocation {
+        address: MessageAddress {
+            chat_id,
+            message_id,
+        },
+        request_id: state.action_request_id(),
+    });
+    state.history_loading = true;
+    state.history_error = None;
+    if message_id.is_some() {
+        close_media_view(state);
+    } else if !switched && state.has_newer_messages {
+        replace_history_window(state, Vec::new());
+        state.history_viewport = None;
+        state.history_end_revision = state.history_end_revision.wrapping_add(1);
+    }
+    queue_open_history(state, chat_id)
+}
+
+fn request_search(state: &mut State, more: bool) -> Task<Message> {
+    let request_id = state.action_request_id();
+    let Some(search) = &mut state.search else {
+        return Task::none();
+    };
+    if search.loading() || search.query.trim().is_empty() {
+        return Task::none();
+    }
+    let cursor = search.page.as_ref().and_then(|page| page.next.clone());
+    if more && cursor.is_none() {
+        return Task::none();
+    }
+    let request = SearchRequest {
+        id: request_id,
+        scope: search.scope,
+        query: search.query.trim().into(),
+        cursor: if more { cursor } else { None },
+    };
+    let (cancel, cancellation) = watch::channel(());
+    search.pending = Some((request_id, cancel));
+    search.error = None;
     let backend = state.backend.clone();
     Task::perform(
-        async move { backend.open_chat(chat_id).await },
-        Message::ChatOpenCommandSent,
+        async move { backend.search(request, cancellation).await },
+        move |result| Message::SearchQueued { request_id, result },
+    )
+}
+
+fn finish_search(
+    state: &mut State,
+    request_id: u64,
+    result: Result<SearchPage, &'static str>,
+) -> bool {
+    if let Some(search) = &mut state.search
+        && search
+            .pending
+            .take_if(|(active, _)| *active == request_id)
+            .is_some()
+    {
+        match result {
+            Ok(page) => {
+                search.page = Some(page);
+                return true;
+            }
+            Err(error) => search.error = Some(error),
+        }
+    }
+    false
+}
+
+fn queue_open_history(state: &State, chat_id: i64) -> Task<Message> {
+    let backend = state.backend.clone();
+    let location = state.history_location;
+    Task::perform(
+        async move { backend.open_chat(chat_id, location).await },
+        move |result| Message::ChatOpenCommandSent {
+            chat_id,
+            location,
+            result,
+        },
     )
 }
 
@@ -2702,6 +2907,23 @@ fn merge_history_page(existing: &mut Vec<ChatMessage>, older: Vec<ChatMessage>) 
     *existing = combined;
 }
 
+fn replace_history_window(state: &mut State, messages: Vec<ChatMessage>) {
+    let pins = history_pin_ids(state);
+    for message in state
+        .messages
+        .drain(..)
+        .filter(|message| pins.contains(&message.id))
+    {
+        if !state.history_pins.iter().any(|pin| pin.id == message.id) {
+            state.history_pins.push(message);
+        }
+    }
+    state
+        .history_pins
+        .retain(|pin| pins.contains(&pin.id) && !messages.iter().any(|row| row.id == pin.id));
+    state.messages = messages;
+}
+
 fn history_pin_ids(state: &State) -> Vec<i64> {
     [
         state.reply_to,
@@ -2802,6 +3024,10 @@ impl State {
     pub(crate) fn logout_pending(&self) -> bool {
         self.logout_pending
     }
+    pub(crate) fn search(&self) -> Option<&Search> {
+        self.search.as_ref()
+    }
+
     pub(crate) fn chats(&self) -> &[ChatSummary] {
         &self.chats
     }
@@ -4070,6 +4296,64 @@ mod tests {
         );
         assert_eq!(state.chats[0].unread_count, 0);
         assert_eq!(state.chats[0].last_read_inbox_message_id, 5);
+    }
+
+    #[test]
+    fn search_discards_old_results_and_opens_the_selected_history_window() {
+        let mut state =
+            visual_fixture(Default::default(), vec![unread_chat(10)], vec![message(99)]);
+        drop(update(
+            &mut state,
+            Message::OpenSearch(SearchScope::Chat(10)),
+        ));
+        drop(update(&mut state, Message::SearchChanged("older".into())));
+        drop(update(&mut state, Message::SubmitSearch));
+        let request_id = state.search.as_ref().unwrap().pending.as_ref().unwrap().0;
+        drop(update(
+            &mut state,
+            Message::SearchChanged("new query".into()),
+        ));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::SearchFinished {
+                request_id,
+                result: Err("stale failure"),
+            }),
+        ));
+        assert!(state.search.as_ref().unwrap().error.is_none());
+
+        drop(update(
+            &mut state,
+            Message::OpenSearchHit {
+                chat_id: 10,
+                message_id: Some(12),
+            },
+        ));
+        let request = state.history_location.unwrap();
+        let revision = state.history_end_revision;
+        assert_eq!(request.address.message_id, 12);
+        assert!(state.search.is_none());
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::LocatedHistory {
+                request,
+                result: Ok(HistoryWindow {
+                    messages: vec![message(11), message(12)],
+                    has_older: true,
+                    has_newer: true,
+                }),
+            }),
+        ));
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+        assert!(state.has_newer_messages);
+        assert_eq!(state.history_end_revision, revision + 1);
     }
 
     #[test]

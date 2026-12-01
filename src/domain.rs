@@ -99,6 +99,18 @@ pub enum BackendEvent {
         messages: Vec<ChatMessage>,
         has_older_messages: bool,
     },
+    /// Metadata for the opened chat, including chats outside the current sidebar.
+    OpenChatSummary(ChatSummary),
+    /// A bounded history window ending at a message selected for navigation.
+    LocatedHistory {
+        request: HistoryLocation,
+        result: Result<HistoryWindow, &'static str>,
+    },
+    /// A page of search results for a particular query.
+    SearchFinished {
+        request_id: u64,
+        result: Result<SearchPage, &'static str>,
+    },
     /// A history page was loaded for the active chat.
     HistoryPageLoaded {
         request_id: u64,
@@ -205,6 +217,62 @@ pub enum BackendEvent {
         chat_id: i64,
         message: String,
     },
+}
+
+/// The target and identity of a history navigation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryLocation {
+    pub address: MessageAddress,
+    pub request_id: u64,
+}
+
+/// Messages and pagination edges around a navigation target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryWindow {
+    pub messages: Vec<ChatMessage>,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
+/// The message search scope selected in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchScope {
+    Global,
+    Chat(i64),
+}
+
+/// Opaque continuation returned by the backend for a message search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchCursor {
+    Global(String),
+    Chat(i64),
+}
+
+/// An active query for a single bounded page.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchRequest {
+    pub id: u64,
+    pub scope: SearchScope,
+    pub query: String,
+    pub cursor: Option<SearchCursor>,
+}
+
+/// A chat or message that can be selected from search results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub chat_id: i64,
+    pub message_id: Option<i64>,
+    pub chat_title: Box<str>,
+    pub snippet: Option<Box<str>>,
+}
+
+/// The visible page of search matches and its continuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub next: Option<SearchCursor>,
+    pub chats_unavailable: bool,
+    pub messages_unavailable: bool,
 }
 
 /// Describes a ranked range of main-list chats requested by the app.

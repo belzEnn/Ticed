@@ -5,7 +5,7 @@ use super::{chat_avatar, delivery_mark, time_label};
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use crate::{
     app,
-    domain::{AVATAR_VISIBLE_LIMIT, ChatSummary, ConnectionState},
+    domain::{AVATAR_VISIBLE_LIMIT, ChatSummary, ConnectionState, SearchScope},
 };
 use iced::{
     Element, Event, Fill, Length, Rectangle, Renderer, Size, Theme, Vector,
@@ -14,12 +14,19 @@ use iced::{
         widget::{Id, Operation, Tree, operation, tree},
     },
     mouse,
-    widget::{button, column, container, row, scrollable, text},
+    widget::{button, column, container, row, scrollable, text, text_input},
     window,
 };
 
 pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Message> {
     let forwarding = state.forward_selection().is_some();
+    if let Some(search) = state.search() {
+        return container(search_view(search))
+            .style(appearance::surface)
+            .width(width)
+            .height(Fill)
+            .into();
+    }
     let mut chats = column![].padding(m::SIDEBAR_INSET);
     for chat in state.chats() {
         chats = chats.push(chat_row(state, chat, forwarding));
@@ -62,7 +69,20 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
         Some(ConnectionState::Updating) => Some("Updating messages…"),
         Some(ConnectionState::Online) | None => None,
     };
-    let mut content = column![viewport].height(Fill);
+    let mut content = column![].height(Fill);
+    if !forwarding {
+        let controls =
+            row![button("Search all").on_press(app::Message::OpenSearch(SearchScope::Global))]
+                .spacing(m::GAP_TINY)
+                .padding(m::SIDEBAR_INSET)
+                .extend(state.open_chat_id().map(|chat_id| {
+                    button("In this chat")
+                        .on_press(app::Message::OpenSearch(SearchScope::Chat(chat_id)))
+                        .into()
+                }));
+        content = content.push(controls);
+    }
+    content = content.push(viewport);
     if let Some(notice) = notice {
         content = content.push(
             container(text(notice))
@@ -73,6 +93,74 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
     container(content)
         .style(appearance::surface)
         .width(width)
+        .height(Fill)
+        .into()
+}
+
+fn search_view(search: &app::Search) -> Element<'_, app::Message> {
+    let placeholder = match search.scope {
+        SearchScope::Global => "Search chats and messages",
+        SearchScope::Chat(_) => "Search this chat",
+    };
+    let search_action = (!search.loading() && !search.query.trim().is_empty())
+        .then_some(app::Message::SubmitSearch);
+    let input = row![
+        text_input(placeholder, &search.query)
+            .id("sidebar-search")
+            .on_input(app::Message::SearchChanged)
+            .on_submit_maybe(
+                (!search.loading() && !search.query.trim().is_empty())
+                    .then_some(app::Message::SubmitSearch)
+            ),
+        button("Search").on_press_maybe(search_action),
+        button("Close").on_press(app::Message::CloseSearch),
+    ]
+    .spacing(m::GAP_TINY);
+    let mut results = column![].spacing(m::GAP_TINY);
+    if let Some(page) = &search.page {
+        if page.chats_unavailable {
+            results = results
+                .push(text("Some chats could not be searched.").style(appearance::muted_text));
+        }
+        if page.messages_unavailable {
+            results =
+                results.push(text("Messages could not be searched.").style(appearance::muted_text));
+        }
+        if page.hits.is_empty() {
+            results = results.push(text("No matches on this page.").style(appearance::muted_text));
+        }
+        for hit in &page.hits {
+            let mut label = column![text(hit.chat_title.as_ref())].width(Fill);
+            if let Some(snippet) = &hit.snippet {
+                label = label.push(
+                    text(snippet.as_ref())
+                        .size(ty::CAPTION)
+                        .style(appearance::muted_text),
+                );
+            }
+            results = results.push(button(label).width(Fill).on_press(
+                app::Message::OpenSearchHit {
+                    chat_id: hit.chat_id,
+                    message_id: hit.message_id,
+                },
+            ));
+        }
+        if page.next.is_some() {
+            results = results.push(
+                button("Next results")
+                    .on_press_maybe((!search.loading()).then_some(app::Message::NextSearchPage)),
+            );
+        }
+    }
+    if search.loading() {
+        results = results.push(text("Searching…").style(appearance::muted_text));
+    }
+    if let Some(error) = search.error {
+        results = results.push(text(error).style(appearance::error_text));
+    }
+    column![input, scrollable(results).id("search-results").height(Fill)]
+        .padding(m::SIDEBAR_INSET)
+        .spacing(m::GAP_TINY)
         .height(Fill)
         .into()
 }

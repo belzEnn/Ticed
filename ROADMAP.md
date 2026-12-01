@@ -162,7 +162,7 @@ measurements.
 - **9.1 Notifications.** ✅ Pure notify/don't-notify decision (incoming,
   unmuted, newer than last read, app in background or chat not open); Linux
   first.
-- **9.2 Search.** ☐ In-chat search and global search of chats and messages.
+- **9.2 Search.** ✅ In-chat search and global search of chats and messages.
 - **9.3 Chat folders.** ☐ Folder tabs filtering the chat list.
 - **9.4 Links.** ☐ Open links and `tg://` links.
 

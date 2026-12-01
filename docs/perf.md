@@ -457,3 +457,12 @@ It bounds concurrent lookups to 12 and system notification deliveries to
 four, with no idle polling or retained message bodies. Authenticated Test DC
 notification latency and RSS after login, opening a chat, and one hour remain
 unmeasured.
+
+## Chat and message search (Phase 9.2)
+
+Search keeps one page in the UI, with up to 30 chat matches on the first
+global page and up to 30 message matches per page. Editing or closing a
+query cancels its worker. Navigating to a result loads at most 50 history
+rows around its older edge and reuses the existing history paging paths.
+Authenticated Test DC response times and RSS after login, opening a chat,
+and one hour remain unmeasured.

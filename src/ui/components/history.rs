@@ -25,9 +25,14 @@ pub(in crate::ui) fn view<'a>(
     open_chat: Option<&'a ChatSummary>,
 ) -> Element<'a, app::Message> {
     let Some(chat) = open_chat else {
-        return center(text("Select a chat to view its messages.").style(appearance::muted_text))
-            .style(appearance::conversation)
-            .into();
+        let status = if let Some(error) = state.history_error() {
+            text(error).style(appearance::error_text)
+        } else if state.history_loading() {
+            text("Loading chat…").style(appearance::muted_text)
+        } else {
+            text("Select a chat to view its messages.").style(appearance::muted_text)
+        };
+        return center(status).style(appearance::conversation).into();
     };
 
     container(Element::new(History {

@@ -25,10 +25,11 @@ use tracing::{error, info, warn};
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, DeleteScope,
-    Document, DownloadProgress, HistoryEdge, MAX_PENDING_SENDS, MEDIA_MAX_EDGE,
-    MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels, MediaSource, MediaViewProgress,
-    MediaViewSource, MessageAction, MessageAddress, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES,
-    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
+    Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, MAX_PENDING_SENDS,
+    MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels, MediaSource, MediaViewProgress,
+    MediaViewSource, MessageAction, MessageAddress, SearchCursor, SearchPage, SearchRequest,
+    SearchScope, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES,
+    VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
 };
 
 use super::mapping;
@@ -86,7 +87,11 @@ enum BackendCommand {
     SubmitPhone(String),
     SubmitCode(String),
     SubmitPassword(String),
-    OpenChat(i64),
+    OpenChat(i64, Option<HistoryLocation>),
+    Search {
+        request: SearchRequest,
+        cancel: watch::Receiver<()>,
+    },
     LoadChatPage(ChatPageQuery),
     LoadMediaPreview {
         chat_id: Option<i64>,
@@ -333,11 +338,23 @@ impl Adapter {
     }
 
     /// Opens a chat in TDLib and requests its latest messages.
-    pub(crate) async fn open_chat(&self, chat_id: i64) -> Result<(), AdapterCommandError> {
-        self.commands
-            .send(BackendCommand::OpenChat(chat_id))
+    pub(crate) async fn open_chat(
+        &self,
+        chat_id: i64,
+        location: Option<HistoryLocation>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::OpenChat(chat_id, location))
             .await
-            .map_err(|_| AdapterCommandError::WorkerStopped)
+    }
+
+    /// Queues a bounded search page, discardable when the query changes.
+    pub(crate) async fn search(
+        &self,
+        request: SearchRequest,
+        cancel: watch::Receiver<()>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::Search { request, cancel })
+            .await
     }
 
     /// Reports the most recent incoming message viewed in the open chat.
@@ -622,6 +639,9 @@ async fn run_supervisor(
                         BackendEvent::ChatHistoryLoaded { chat_id, messages, .. } => {
                             use_local_message_ids(*chat_id, messages, &pending_message_ids);
                         }
+                        BackendEvent::LocatedHistory { request, result: Ok(window) } => {
+                            use_local_message_ids(request.address.chat_id, &mut window.messages, &pending_message_ids);
+                        }
                         BackendEvent::HistoryPageLoaded { messages, .. } => {
                             if let Some(chat_id) = open_chat_id {
                                 use_local_message_ids(chat_id, messages, &pending_message_ids);
@@ -721,7 +741,21 @@ async fn run_supervisor(
                         load_chat_page(query, client_id, account_user_id),
                     ));
                 }
-                Some(BackendCommand::OpenChat(chat_id)) => {
+                Some(BackendCommand::Search { request, mut cancel }) => {
+                    if cancel.has_changed().is_ok() {
+                        background_requests.spawn(async move {
+                            let request_id = request.id;
+                            let result = tokio::select! {
+                                biased;
+                                _ = cancel.changed() => Err("Search cancelled."),
+                                result = tokio::time::timeout(HISTORY_TIMEOUT, search_page(request, client_id)) =>
+                                    result.unwrap_or(Err("Search timed out.")),
+                            };
+                            BackendEvent::SearchFinished { request_id, result }
+                        });
+                    }
+                }
+                Some(BackendCommand::OpenChat(chat_id, location)) => {
                     let started = std::time::Instant::now();
                     tracing::debug!(target: "tg_desktop_rs::perf", event = "backend_open_start");
                     if let Some((_, job)) = history_page_job.take() {
@@ -751,19 +785,30 @@ async fn run_supervisor(
                                 target: "tg_desktop_rs::perf", event = "backend_open_finish",
                                 elapsed_us = started.elapsed().as_micros() as u64, ok = false,
                             );
-                            let _ = events.send(BackendEvent::ChatHistoryError { chat_id, message }).await;
+                            let event = location.map_or(
+                                BackendEvent::ChatHistoryError { chat_id, message },
+                                |request| BackendEvent::LocatedHistory { request, result: Err("Could not open the chat.") },
+                            );
+                            let _ = events.send(event).await;
                             continue;
                         }
                         open_chat_id = Some(chat_id);
                     }
-                    let (peer, allowed) = refresh_text_permission(chat_id, client_id).await;
+                    let (peer, allowed, summary) = refresh_text_permission(chat_id, client_id, account_user_id).await;
                     open_chat_type = peer;
+                    if let Some(summary) = summary
+                        && events.send(BackendEvent::OpenChatSummary(summary)).await.is_err()
+                    {
+                        break;
+                    }
                     if events.send(BackendEvent::ChatTextPermission { chat_id, allowed }).await.is_err() {
                         break;
                     }
-                    open_history_job = Some(background_requests.spawn(
-                        load_open_history(chat_id, client_id, started),
-                    ));
+                    open_history_job = Some(if let Some(location) = location {
+                        background_requests.spawn(load_located_history(location, client_id))
+                    } else {
+                        background_requests.spawn(load_open_history(chat_id, client_id, started))
+                    });
                 }
                 Some(BackendCommand::LoadMediaPreview { chat_id, request_id, source }) => {
                     if !client_closed && (chat_id.is_none() || open_chat_id == chat_id) {
@@ -978,7 +1023,7 @@ async fn run_supervisor(
                     if let (Some(chat_id), Some(peer)) = (open_chat_id, &open_chat_type)
                         && mapping::text_permission_changed(&update, chat_id, peer)
                     {
-                        let (peer, allowed) = refresh_text_permission(chat_id, client_id).await;
+                        let (peer, allowed, _) = refresh_text_permission(chat_id, client_id, account_user_id).await;
                         if peer.is_some() {
                             open_chat_type = peer;
                         }
@@ -1194,6 +1239,150 @@ async fn notification_candidate(address: MessageAddress, client_id: i32) -> Opti
         chat,
         default_mute_for,
     ))
+}
+
+async fn search_page(request: SearchRequest, client_id: i32) -> Result<SearchPage, &'static str> {
+    use tdlib_rs::{enums, functions};
+
+    const PAGE_SIZE: i32 = 30;
+    let error = "Telegram could not search messages.";
+    let mut hits = Vec::new();
+    let mut chats_unavailable = false;
+    let mut messages_unavailable = false;
+    let (messages, next) = match request.scope {
+        SearchScope::Global => {
+            if request.cursor.is_none() {
+                let (server, local, public) = tokio::join!(
+                    functions::search_chats_on_server(request.query.clone(), PAGE_SIZE, client_id),
+                    functions::search_chats(request.query.clone(), PAGE_SIZE, client_id),
+                    functions::search_public_chats(request.query.clone(), client_id),
+                );
+                chats_unavailable = server.is_err() || public.is_err();
+                let mut ids = std::collections::HashSet::new();
+                for enums::Chats::Chats(page) in [local, server, public].into_iter().flatten() {
+                    for id in page.chat_ids {
+                        if hits.len() >= PAGE_SIZE as usize {
+                            break;
+                        }
+                        if ids.insert(id)
+                            && let Ok(enums::Chat::Chat(chat)) =
+                                functions::get_chat(id, client_id).await
+                        {
+                            hits.push(mapping::search_chat_hit(&chat));
+                        }
+                    }
+                }
+            }
+            let offset = match request.cursor {
+                Some(SearchCursor::Global(offset)) => offset,
+                _ => String::new(),
+            };
+            let result = functions::search_messages(
+                None,
+                request.query,
+                offset.clone(),
+                PAGE_SIZE,
+                None,
+                None,
+                0,
+                0,
+                client_id,
+            )
+            .await;
+            match result {
+                Ok(enums::FoundMessages::FoundMessages(page)) => {
+                    let next = (!page.next_offset.is_empty() && page.next_offset != offset)
+                        .then_some(SearchCursor::Global(page.next_offset));
+                    (page.messages, next)
+                }
+                Err(_) if !hits.is_empty() => {
+                    messages_unavailable = true;
+                    (Vec::new(), None)
+                }
+                Err(_) => return Err(error),
+            }
+        }
+        SearchScope::Chat(chat_id) => {
+            let from = match request.cursor {
+                Some(SearchCursor::Chat(from)) => from,
+                _ => 0,
+            };
+            let enums::FoundChatMessages::FoundChatMessages(page) =
+                functions::search_chat_messages(
+                    chat_id,
+                    None,
+                    request.query,
+                    None,
+                    from,
+                    0,
+                    PAGE_SIZE,
+                    None,
+                    client_id,
+                )
+                .await
+                .map_err(|_| error)?;
+            let next = (page.next_from_message_id != 0 && page.next_from_message_id != from)
+                .then_some(SearchCursor::Chat(page.next_from_message_id));
+            (page.messages, next)
+        }
+    };
+    let mut chats = HashMap::new();
+    for message in messages.into_iter().take(PAGE_SIZE as usize) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = chats.entry(message.chat_id) {
+            let chat = functions::get_chat(message.chat_id, client_id)
+                .await
+                .ok()
+                .map_or_else(
+                    || "Telegram chat".into(),
+                    |enums::Chat::Chat(chat)| mapping::search_chat_title(&chat),
+                );
+            entry.insert(chat);
+        }
+        if let Some(title) = chats.get(&message.chat_id) {
+            hits.push(mapping::search_message_hit(title.clone(), &message));
+        }
+    }
+    Ok(SearchPage {
+        hits,
+        next,
+        chats_unavailable,
+        messages_unavailable,
+    })
+}
+
+async fn load_located_history(request: HistoryLocation, client_id: i32) -> BackendEvent {
+    use tdlib_rs::{enums, functions};
+
+    let address = request.address;
+    let result = tokio::time::timeout(HISTORY_TIMEOUT, async {
+        let (enums::Message::Message(message), mut older, enums::Chat::Chat(chat)) =
+            tokio::try_join!(
+                functions::get_message(address.chat_id, address.message_id, client_id),
+                history_before(
+                    address.chat_id,
+                    address.message_id,
+                    CHAT_HISTORY_LIMIT - 1,
+                    client_id
+                ),
+                functions::get_chat(address.chat_id, client_id),
+            )
+            .map_err(|_| "Could not find this message in the chat.")?;
+        let has_older = !older.is_empty();
+        let has_newer = chat
+            .last_message
+            .is_none_or(|last| last.id > address.message_id);
+        older.push(message);
+        let mut messages = map_history_messages(older, client_id).await;
+        messages.sort_by_key(|message| (message.date, message.id));
+        Ok(HistoryWindow {
+            messages,
+            has_older,
+            has_newer,
+        })
+    })
+    .await
+    .unwrap_or(Err("Loading the message timed out."));
+    BackendEvent::LocatedHistory { request, result }
 }
 
 async fn history_before(
@@ -1605,13 +1794,20 @@ fn use_local_message_ids(
 async fn refresh_text_permission(
     chat_id: i64,
     client_id: i32,
-) -> (Option<tdlib_rs::enums::ChatType>, bool) {
+    account_user_id: Option<i64>,
+) -> (
+    Option<tdlib_rs::enums::ChatType>,
+    bool,
+    Option<crate::domain::ChatSummary>,
+) {
     use tdlib_rs::{enums, functions};
 
     tokio::time::timeout(INITIALIZATION_TIMEOUT, async {
         let Ok(enums::Chat::Chat(chat)) = functions::get_chat(chat_id, client_id).await else {
-            return (None, false);
+            return (None, false, None);
         };
+        let summary = mapping::chat(&chat, account_user_id)
+            .unwrap_or_else(|| mapping::chat_summary(&chat, account_user_id, 0));
         let member_can_send = chat.permissions.can_send_basic_messages;
         let allowed = match &chat.r#type {
             enums::ChatType::Private(peer) => {
@@ -1633,10 +1829,10 @@ async fn refresh_text_permission(
             ),
             enums::ChatType::Secret(_) => false,
         };
-        (Some(chat.r#type), allowed)
+        (Some(chat.r#type), allowed, Some(summary))
     })
     .await
-    .unwrap_or((None, false))
+    .unwrap_or((None, false, None))
 }
 
 fn chat_page_range(query: ChatPageQuery, ids: &[i64]) -> std::ops::Range<usize> {

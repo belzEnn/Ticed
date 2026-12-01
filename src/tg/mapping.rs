@@ -17,9 +17,9 @@ use crate::domain::{
     AuthorizationState, BackendEvent, ChatKind, ChatMessage, ChatSummary, ConnectionState,
     Document, DownloadProgress, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES,
     MediaFormat, MediaKind, MediaPreview, MediaSource, MediaViewSource, MessageActions,
-    MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
-    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
-    conceal_spoilers,
+    MessageAddress, MessagePreview, MessageReply, SearchHit, TextRun, TextStyle,
+    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
+    VIEW_PHOTO_MAX_EDGE, VideoPreviewSource, conceal_spoilers,
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -34,6 +34,14 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
         .positions
         .iter()
         .find(|position| position.list == TdChatList::Main)?;
+    Some(chat_summary(chat, account_user_id, position.order))
+}
+
+pub(super) fn chat_summary(
+    chat: &Chat,
+    account_user_id: Option<i64>,
+    position: i64,
+) -> ChatSummary {
     let last_read_outbox_message_id = match &chat.r#type {
         tdlib_rs::enums::ChatType::Private(peer)
             if account_user_id.is_some_and(|account| account != peer.user_id) =>
@@ -43,7 +51,7 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
         _ => None,
     };
     let last_message = chat.last_message.as_ref();
-    Some(ChatSummary {
+    ChatSummary {
         id: chat.id,
         kind: match &chat.r#type {
             ChatType::Private(_) | ChatType::Secret(_) => ChatKind::Private,
@@ -64,9 +72,34 @@ pub(super) fn chat(chat: &Chat, account_user_id: Option<i64>) -> Option<ChatSumm
         unread_count: chat.unread_count.max(0) as u32,
         last_read_inbox_message_id: chat.last_read_inbox_message_id,
         last_read_outbox_message_id,
-        position: position.order,
+        position,
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
-    })
+    }
+}
+
+pub(super) fn search_chat_hit(chat: &Chat) -> SearchHit {
+    SearchHit {
+        chat_id: chat.id,
+        message_id: None,
+        chat_title: search_chat_title(chat),
+        snippet: None,
+    }
+}
+
+pub(super) fn search_chat_title(chat: &Chat) -> Box<str> {
+    MessagePreview::snippet(&chat.title)
+}
+
+pub(super) fn search_message_hit(
+    chat_title: Box<str>,
+    message: &tdlib_rs::types::Message,
+) -> SearchHit {
+    SearchHit {
+        chat_id: message.chat_id,
+        message_id: Some(message.id),
+        chat_title,
+        snippet: Some(MessagePreview::snippet(&preview_text(&message.content))),
+    }
 }
 
 pub(super) fn notification_scope(chat: &Chat) -> NotificationSettingsScope {
