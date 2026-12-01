@@ -441,3 +441,11 @@ without changing the placeholder's layout bounds.
 
 Authenticated test-DC RSS after login, after opening a media chat, and after an
 hour remains to be measured.
+
+## Document downloads (Phase 8.3)
+
+Only explicit downloads are queued. One transfer can run at a time, with
+progress checks while it is active. Saving uses a 64 KiB buffer in a blocking
+worker and publishes the finished file without overwriting an existing name.
+This slice adds no periodic work when idle. Authenticated Test DC download
+latency and RSS after login, opening a chat, and one hour remain unmeasured.

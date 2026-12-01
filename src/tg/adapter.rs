@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    io::{BufRead, BufReader, Cursor, Read, Seek},
+    io::{self, BufRead, BufReader, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -25,10 +25,10 @@ use tracing::{error, info, warn};
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, DeleteScope,
-    HistoryEdge, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels,
-    MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
-    VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES,
-    VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
+    Document, DownloadProgress, HistoryEdge, MAX_PENDING_SENDS, MEDIA_MAX_EDGE,
+    MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels, MediaSource, MediaViewProgress,
+    MediaViewSource, MessageAction, MessageAddress, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES,
+    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
 };
 
 use super::mapping;
@@ -101,6 +101,11 @@ enum BackendCommand {
         chat_id: i64,
         request_id: u64,
         source: MediaViewSource,
+        cancel: watch::Receiver<()>,
+    },
+    DownloadDocument {
+        request_id: u64,
+        document: Document,
         cancel: watch::Receiver<()>,
     },
     MarkRead {
@@ -443,6 +448,21 @@ impl Adapter {
         .await
     }
 
+    /// Queues a document transfer initiated from a message row.
+    pub(crate) async fn download_document(
+        &self,
+        request_id: u64,
+        document: Document,
+        cancel: watch::Receiver<()>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::DownloadDocument {
+            request_id,
+            document,
+            cancel,
+        })
+        .await
+    }
+
     /// Resolves the original messages for a bounded batch of reply rows.
     pub(crate) async fn resolve_replies(
         &self,
@@ -780,6 +800,17 @@ async fn run_supervisor(
                             result: Err("The message is no longer in the active chat."),
                         }).await;
                     }
+                }
+                Some(BackendCommand::DownloadDocument { request_id, document, cancel }) => {
+                    let updates = events.clone();
+                    background_requests.spawn(async move {
+                        let result = if client_closed {
+                            Err("Telegram is unavailable.")
+                        } else {
+                            download_document(client_id, request_id, document, cancel, &updates).await
+                        };
+                        BackendEvent::DocumentFinished { request_id, result }
+                    });
                 }
                 Some(BackendCommand::MarkRead { address, request_id }) => {
                     if open_chat_id == Some(address.chat_id) && !client_closed {
@@ -1724,7 +1755,13 @@ async fn open_media(
     let downloaded = tokio::select! {
         biased;
         _ = cancel.changed() => Err("Opening cancelled."),
-        result = download_view_file(client_id, request_id, file_id, limit, events) => result,
+        result = download_file(client_id, file_id, limit, |progress| {
+            let DownloadProgress { downloaded, total } = progress;
+            let _ = events.try_send(BackendEvent::MediaViewProgress {
+                request_id,
+                progress: MediaViewProgress::Downloading { downloaded, total },
+            });
+        }) => result,
     };
     if downloaded.is_err() {
         let _ = tokio::time::timeout(
@@ -1810,12 +1847,11 @@ fn start_media_player(executable: &Path, path: &Path) -> Result<std::process::Ch
         .map_err(|_| "Could not start mpv.")
 }
 
-async fn download_view_file(
+async fn download_file(
     client_id: i32,
-    request_id: u64,
     file_id: i32,
     limit: u64,
-    events: &mpsc::Sender<BackendEvent>,
+    mut report_progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, &'static str> {
     use tdlib_rs::functions::{download_file, get_file};
 
@@ -1830,17 +1866,14 @@ async fn download_view_file(
     let mut last_progress = None;
     let mut last_change = Instant::now();
     loop {
-        let (progress, path) = mapping::media_view_file(file, limit)?;
+        let (progress, path) = mapping::download_file_status(file, limit)?;
         if let Some(path) = path {
             return Ok(path.into());
         }
         if last_progress != Some(progress) {
             last_progress = Some(progress);
             last_change = Instant::now();
-            let _ = events.try_send(BackendEvent::MediaViewProgress {
-                request_id,
-                progress,
-            });
+            report_progress(progress);
         } else if last_change.elapsed() >= Duration::from_secs(45) {
             return Err("The media download stalled.");
         }
@@ -1850,6 +1883,100 @@ async fn download_view_file(
             .map_err(|_| unavailable)?
             .map_err(|_| unavailable)?;
     }
+}
+
+async fn download_document(
+    client_id: i32,
+    request_id: u64,
+    document: Document,
+    mut cancel: watch::Receiver<()>,
+    events: &mpsc::Sender<BackendEvent>,
+) -> Result<(), &'static str> {
+    let file_id = document.file_id.ok_or("This document is unavailable.")?;
+    if cancel.has_changed().is_err() {
+        return Err("Download cancelled.");
+    }
+    let downloaded = tokio::select! {
+        biased;
+        _ = cancel.changed() => Err("Download cancelled."),
+        result = download_file(client_id, file_id, 0, |progress| {
+            let _ = events.try_send(BackendEvent::DocumentProgress { request_id, progress });
+        }) => result,
+    };
+    if downloaded.is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            tdlib_rs::functions::cancel_download_file(file_id, false, client_id),
+        )
+        .await;
+    }
+    let source = downloaded?;
+    tokio::task::spawn_blocking(move || save_document(&source, &document.name, &cancel))
+        .await
+        .map_err(|_| "Could not save the document.")?
+}
+
+fn save_document(
+    source: &Path,
+    name: &str,
+    cancel: &watch::Receiver<()>,
+) -> Result<(), &'static str> {
+    let directory = dirs::download_dir().ok_or("No downloads directory is available.")?;
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    let name = match name {
+        "." | ".." | "" => "Document",
+        name => name,
+    };
+    let name = Path::new(name);
+    let error = "Could not save the document in Downloads.";
+    let cancelled = "Download cancelled.";
+    let nonce = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!(".tg-download-{}-{nonce}", std::process::id()));
+    if cancel.has_changed().is_err() {
+        return Err(cancelled);
+    }
+    std::fs::create_dir_all(&directory).map_err(|_| error)?;
+    let mut source = std::fs::File::open(source).map_err(|_| error)?;
+    let mut output = std::fs::File::create_new(&temporary).map_err(|_| error)?;
+    let result = (|| {
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if cancel.has_changed().is_err() {
+                return Err(cancelled);
+            }
+            let count = source.read(&mut buffer).map_err(|_| error)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count]).map_err(|_| error)?;
+        }
+        drop(output);
+        let stem = name
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Document");
+        let extension = name.extension().and_then(|value| value.to_str());
+        for index in 0..1000 {
+            if cancel.has_changed().is_err() {
+                return Err(cancelled);
+            }
+            let target = if index == 0 {
+                directory.join(name)
+            } else if let Some(extension) = extension {
+                directory.join(format!("{stem} ({index}).{extension}"))
+            } else {
+                directory.join(format!("{stem} ({index})"))
+            };
+            match std::fs::hard_link(&temporary, target) {
+                Ok(()) => return Ok(()),
+                Err(cause) if cause.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error)
+    })();
+    let _ = std::fs::remove_file(temporary);
+    result
 }
 
 async fn load_video_preview(

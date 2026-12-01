@@ -15,9 +15,9 @@ use tdlib_rs::{
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatKind, ChatMessage, ChatSummary, ConnectionState,
-    MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind,
-    MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageActions, MessageAddress,
-    MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
+    Document, DownloadProgress, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES,
+    MediaFormat, MediaKind, MediaPreview, MediaSource, MediaViewSource, MessageActions,
+    MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
     VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
     conceal_spoilers,
 };
@@ -174,6 +174,9 @@ fn preview_text(content: &MessageContent) -> Cow<'_, str> {
         }
         MessageContent::MessageVideo(message) => caption_preview(&message.caption, "Video"),
         MessageContent::MessageSticker(_) => Cow::Borrowed(MediaKind::Sticker.label()),
+        MessageContent::MessageDocument(message) => {
+            caption_preview(&message.caption, MediaKind::Document.label())
+        }
         _ => Cow::Borrowed("Unsupported message"),
     }
 }
@@ -357,6 +360,22 @@ fn display_content(
             }
             (message.caption, Some(preview))
         }
+        MessageContent::MessageDocument(message) => {
+            let document = message.document;
+            let file = document.document;
+            let mut preview =
+                media_preview(MediaKind::Document, None, media_protected, false, None);
+            preview.document = Some(Box::new(Document {
+                file_id: (!media_protected && downloadable_file(&file)).then_some(file.id),
+                name: if document.file_name.trim().is_empty() {
+                    "Document".into()
+                } else {
+                    document.file_name.into_boxed_str()
+                },
+                size: known_file_size(&file),
+            }));
+            (message.caption, Some(preview))
+        }
         MessageContent::MessageSticker(message) => {
             let sticker = message.sticker;
             let source = (!media_protected)
@@ -396,6 +415,7 @@ fn media_preview(
         source,
         video: None,
         viewer: None,
+        document: None,
     }
 }
 
@@ -472,19 +492,21 @@ fn viewer_photo_file(photo: &Photo) -> Option<i32> {
         .map(|(_, id)| id)
 }
 
-pub(super) fn media_view_file(
+fn known_file_size(file: &File) -> Option<u64> {
+    u64::try_from(file_size(file)).ok().filter(|&size| size > 0)
+}
+
+pub(super) fn download_file_status(
     file: tdlib_rs::enums::File,
     limit: u64,
-) -> Result<(MediaViewProgress, Option<String>), &'static str> {
+) -> Result<(DownloadProgress, Option<String>), &'static str> {
     let tdlib_rs::enums::File::File(file) = file;
-    let total = u64::try_from(file_size(&file))
-        .ok()
-        .filter(|&size| size > 0);
+    let total = known_file_size(&file);
     if limit > 0 && total.is_some_and(|size| size > limit) {
         return Err("This photo exceeds the viewer size limit.");
     }
     let downloaded = u64::try_from(file.local.downloaded_size).unwrap_or_default();
-    let progress = MediaViewProgress::Downloading { downloaded, total };
+    let progress = DownloadProgress { downloaded, total };
     let complete = file.local.is_downloading_completed && !file.local.path.is_empty();
     Ok((progress, complete.then_some(file.local.path)))
 }

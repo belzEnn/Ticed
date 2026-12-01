@@ -66,6 +66,8 @@ pub(super) enum HistoryEvent {
     OpenMenu { chat_id: i64, message_id: i64 },
     RevealSpoilers(MessageAddress),
     OpenMedia(MessageAddress),
+    DownloadDocument(MessageAddress),
+    CancelDocument(MessageAddress),
 }
 
 // Scrollable translates cursor coordinates for its children. Keep row hit
@@ -228,8 +230,19 @@ impl<'a> History<'a> {
                     .video_frame(entry.id, media)
                     .or_else(|| source.state.media_image(media))
             });
-            let mut row = message::view(source.chat, entry, link, grouped, preview);
-            let signature = message::layout_signature(source.chat, entry, grouped);
+            let document_status = entry
+                .media
+                .as_ref()
+                .and_then(|media| media.document.as_ref())
+                .map(|_| {
+                    source.state.document_status(MessageAddress {
+                        chat_id: source.chat.id,
+                        message_id: entry.id,
+                    })
+                });
+            let mut row =
+                message::view(source.chat, entry, link, grouped, preview, document_status);
+            let signature = message::layout_signature(source.chat, entry, grouped, document_status);
             let measurement = state.heights.entry(entry.id);
             if let std::collections::hash_map::Entry::Occupied(cached) = &measurement
                 && cached.get().signature == signature
@@ -689,6 +702,8 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         shell.merge(history, |message| match message {
             HistoryEvent::RevealSpoilers(address) => app::Message::RevealSpoilers(address),
             HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
+            HistoryEvent::DownloadDocument(address) => app::Message::DownloadDocument(address),
+            HistoryEvent::CancelDocument(address) => app::Message::CancelDocument(address),
             HistoryEvent::OpenMenu {
                 chat_id,
                 message_id,
@@ -1227,6 +1242,7 @@ mod tests {
                     height: 90,
                 }),
                 viewer: Some(MediaViewSource::Video { file_id: id as i32 }),
+                document: None,
             }),
             media_protected: false,
             is_edited: false,
@@ -1237,7 +1253,7 @@ mod tests {
         let mut column: Element<'_, HistoryEvent> = Column::from_vec(
             messages
                 .iter()
-                .map(|entry| message::view(&chat, entry, Color::BLACK, false, None))
+                .map(|entry| message::view(&chat, entry, Color::BLACK, false, None, None))
                 .collect(),
         )
         .width(Fill)
@@ -1332,6 +1348,7 @@ mod tests {
                 source: Some(source(id as i32)),
                 video: None,
                 viewer: None,
+                document: None,
             }),
             media_protected: false,
             is_edited: false,

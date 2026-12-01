@@ -166,6 +166,16 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<Option<MediaPixels>, &'static str>,
     },
+    /// Progress of an explicitly requested document download.
+    DocumentProgress {
+        request_id: u64,
+        progress: DownloadProgress,
+    },
+    /// A document was saved, cancelled, or could not be saved.
+    DocumentFinished {
+        request_id: u64,
+        result: Result<(), &'static str>,
+    },
     /// Telegram marked a message as edited.
     MessageEdited(MessageAddress),
     /// Messages were deleted or became inaccessible.
@@ -307,6 +317,7 @@ pub enum MediaKind {
     Gif,
     Video { duration_seconds: u32 },
     Sticker,
+    Document,
 }
 
 impl MediaKind {
@@ -316,6 +327,7 @@ impl MediaKind {
             Self::Gif => "GIF",
             Self::Video { .. } => "Video",
             Self::Sticker => "Sticker",
+            Self::Document => "Document",
         }
     }
 }
@@ -363,6 +375,22 @@ pub struct MediaPreview {
     pub source: Option<MediaSource>,
     pub video: Option<VideoPreviewSource>,
     pub viewer: Option<MediaViewSource>,
+    pub document: Option<Box<Document>>,
+}
+
+/// Metadata for a document that can be saved on explicit request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Document {
+    pub file_id: Option<i32>,
+    pub name: Box<str>,
+    pub size: Option<u64>,
+}
+
+/// The byte count reported for a file transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
 }
 
 /// Bounded decoded RGBA data ready for the renderer.

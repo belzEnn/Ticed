@@ -1,7 +1,8 @@
 use super::{delivery_mark, history::HistoryEvent, time_label};
+use crate::app::DocumentStatus;
 use crate::domain::{
-    ChatMessage, ChatSummary, MediaKind, MediaPreview, MessageAddress, SendStatus, TextRun,
-    TextStyle, conceal_spoilers, spoiler_mask,
+    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MessageAddress, SendStatus,
+    TextRun, TextStyle, conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
@@ -9,14 +10,19 @@ use iced::{
     advanced::Layout,
     alignment::Horizontal,
     font, mouse,
-    widget::{column, container, image, mouse_area, rich_text, row, span, stack, text},
+    widget::{button, column, container, image, mouse_area, rich_text, row, span, stack, text},
 };
 use std::{
     borrow::Cow,
     hash::{DefaultHasher, Hash, Hasher},
 };
 
-pub(super) fn layout_signature(chat: &ChatSummary, message: &ChatMessage, grouped: bool) -> u64 {
+pub(super) fn layout_signature(
+    chat: &ChatSummary,
+    message: &ChatMessage,
+    grouped: bool,
+    document_status: Option<DocumentStatus>,
+) -> u64 {
     let mut hash = DefaultHasher::new();
     grouped.hash(&mut hash);
     chat.last_read_outbox_message_id.is_some().hash(&mut hash);
@@ -32,6 +38,17 @@ pub(super) fn layout_signature(chat: &ChatSummary, message: &ChatMessage, groupe
         .as_ref()
         .map(|media| (media.kind, media.width, media.height, media.caption_above))
         .hash(&mut hash);
+    if let Some(document) = message
+        .media
+        .as_ref()
+        .and_then(|media| media.document.as_ref())
+    {
+        document.hash(&mut hash);
+        document_status
+            .as_ref()
+            .map(std::mem::discriminant)
+            .hash(&mut hash);
+    }
     message.is_edited.hash(&mut hash);
     message.date.hash(&mut hash);
     message.forwarded_from.hash(&mut hash);
@@ -46,6 +63,7 @@ pub(super) fn view<'a>(
     link: Color,
     grouped: bool,
     preview: Option<&image::Handle>,
+    document_status: Option<DocumentStatus>,
 ) -> Element<'a, HistoryEvent> {
     let address = MessageAddress {
         chat_id: chat.id,
@@ -88,7 +106,16 @@ pub(super) fn view<'a>(
         if media.caption_above && !message.text.is_empty() {
             body = body.push(content.view(address, link));
         }
-        let thumbnail = media_preview(media, preview);
+        let thumbnail = if let Some(document) = &media.document {
+            document_row(
+                document,
+                address,
+                message.can_reference && !media.hidden && !message.media_protected,
+                document_status.unwrap_or(DocumentStatus::Ready),
+            )
+        } else {
+            media_preview(media, preview)
+        };
         body = if message.can_reference && !media.hidden && media.viewer.is_some() {
             body.push(
                 mouse_area(thumbnail)
@@ -173,6 +200,71 @@ fn content_with_metadata<'a>(
             .vertical_spacing(m::GAP_TINY)
             .into(),
         None => content,
+    }
+}
+
+fn document_row(
+    document: &Document,
+    address: MessageAddress,
+    allowed: bool,
+    status: DocumentStatus,
+) -> Element<'_, HistoryEvent> {
+    let download =
+        (allowed && document.file_id.is_some()).then_some(HistoryEvent::DownloadDocument(address));
+    let (label, action, detail) = match status {
+        DocumentStatus::Ready => ("Download", download, None),
+        DocumentStatus::Busy => ("Download", None, None),
+        DocumentStatus::Downloading(progress) => {
+            let detail = if let Some(total) = progress.total.filter(|&total| total > 0) {
+                format!(
+                    "{}%",
+                    (progress.downloaded.saturating_mul(100) / total).min(100)
+                )
+            } else {
+                download_size(progress.downloaded)
+            };
+            (
+                "Cancel",
+                Some(HistoryEvent::CancelDocument(address)),
+                Some(detail),
+            )
+        }
+        DocumentStatus::Cancelling => ("Cancelling…", None, None),
+        DocumentStatus::Saved => (
+            "Download again",
+            download,
+            Some("Saved to Downloads".into()),
+        ),
+        DocumentStatus::Failed(error) => ("Retry", download, Some(error.into())),
+    };
+    let info = detail.or_else(|| document.size.map(download_size));
+    let mut content = column![text(document.name.as_ref())].spacing(m::GAP_TINY);
+    if let Some(info) = info {
+        content = content.push(text(info).size(ty::CAPTION).style(appearance::muted_text));
+    }
+    if download_button_visible(allowed, document, status) {
+        content = content.push(button(label).on_press_maybe(action));
+    }
+    content.into()
+}
+
+fn download_button_visible(allowed: bool, document: &Document, status: DocumentStatus) -> bool {
+    (allowed && document.file_id.is_some())
+        || matches!(
+            status,
+            DocumentStatus::Downloading(_) | DocumentStatus::Cancelling
+        )
+}
+
+fn download_size(size: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * KIB;
+    const GIB: u64 = KIB * MIB;
+    match size {
+        GIB.. => format!("{:.1} GiB", size as f64 / GIB as f64),
+        MIB.. => format!("{:.1} MiB", size as f64 / MIB as f64),
+        KIB.. => format!("{:.1} KiB", size as f64 / KIB as f64),
+        _ => format!("{size} B"),
     }
 }
 
@@ -465,6 +557,7 @@ mod tests {
                 source: None,
                 video: None,
                 viewer: None,
+                document: None,
             };
             let handle = image::Handle::from_rgba(1, 1, vec![255, 0, 255, 255]);
             let mut renderer = Renderer::new(Font::default(), Pixels(16.0));

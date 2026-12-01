@@ -155,7 +155,7 @@ measurements.
 - **8.2 Static media previews.** ✅ Photos, GIFs and stickers show static
   thumbnails in chat rows. Only visible rows request bounded thumbnails.
   Opening media and playing animations are outside this slice.
-- **8.3 Files.** ☐ Document rows with explicit download; progress and cancel.
+- **8.3 Files.** ✅ Document rows with explicit download, progress and cancel.
 
 ## 9.  Desktop integration
 

@@ -13,10 +13,11 @@ use tokio::sync::watch;
 use crate::{
     domain::{
         AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor,
-        ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, HistoryEdge, MAX_PENDING_SENDS,
-        MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview, MediaSource,
-        MediaViewProgress, MediaViewSource, MessageAction, MessageActions, MessageAddress,
-        MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_FPS, VideoPreviewSource,
+        ChatPageQuery, ChatSummary, ConnectionState, DeleteScope, DownloadProgress, HistoryEdge,
+        MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview,
+        MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageActions,
+        MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_FPS,
+        VideoPreviewSource,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -58,6 +59,8 @@ pub(crate) struct State {
     video: VideoPlayback,
     media_viewer: Option<MediaViewer>,
     media_view_job: Option<PendingMediaView>,
+    document_job: Option<PendingDocument>,
+    document_result: Option<(MessageAddress, Result<(), &'static str>)>,
     history_pins: Vec<ChatMessage>,
     history_loading: bool,
     history_error: Option<String>,
@@ -204,6 +207,24 @@ pub(crate) enum MediaViewerStatus {
     Failed(&'static str),
 }
 
+/// The state shown next to a document in history.
+#[derive(Clone, Copy, Hash)]
+pub(crate) enum DocumentStatus {
+    Ready,
+    Busy,
+    Downloading(DownloadProgress),
+    Cancelling,
+    Saved,
+    Failed(&'static str),
+}
+
+struct PendingDocument {
+    address: MessageAddress,
+    request_id: u64,
+    progress: DownloadProgress,
+    cancel: Option<watch::Sender<()>>,
+}
+
 struct PendingMediaView {
     request_id: u64,
     cancel: Option<watch::Sender<()>>,
@@ -305,6 +326,12 @@ pub(crate) enum Message {
         sources: Vec<MediaSource>,
     },
     OpenMedia(MessageAddress),
+    DownloadDocument(MessageAddress),
+    CancelDocument(MessageAddress),
+    DocumentQueued {
+        request_id: u64,
+        result: Result<(), AdapterCommandError>,
+    },
     CloseMedia,
     MediaViewQueued {
         request_id: u64,
@@ -393,6 +420,8 @@ pub(crate) fn boot(
         video: VideoPlayback::default(),
         media_viewer: None,
         media_view_job: None,
+        document_job: None,
+        document_result: None,
         history_pins: Vec::new(),
         history_loading: false,
         history_error: None,
@@ -521,6 +550,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.pending_mutation = None;
                 state.message_action_error = None;
                 state.messages.clear();
+                state.document_result = None;
+                if let Some(job) = &mut state.document_job {
+                    job.cancel = None;
+                }
                 state.media.reset();
                 state.video.select(None);
                 close_media_view(state);
@@ -1116,6 +1149,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.forward_chat_summary = None;
                 state.forward_status = None;
                 state.messages.clear();
+                state.document_result = None;
                 state.media.reset();
                 state.video.select(None);
                 close_media_view(state);
@@ -1206,6 +1240,64 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             return finish_media_request(state, request_id, None);
         }
         Message::MediaPreviewQueued { result: Ok(()), .. } => {}
+        Message::DownloadDocument(address) => {
+            if state.document_job.is_none()
+                && let Some(document) = viewable_media(state, address)
+                    .and_then(|media| media.document.as_deref())
+                    .filter(|document| document.file_id.is_some())
+                    .cloned()
+            {
+                let request_id = state.action_request_id();
+                let (cancel, cancellation) = watch::channel(());
+                state.document_result = None;
+                state.document_job = Some(PendingDocument {
+                    address,
+                    request_id,
+                    progress: DownloadProgress {
+                        downloaded: 0,
+                        total: document.size,
+                    },
+                    cancel: Some(cancel),
+                });
+                let backend = state.backend.clone();
+                return Task::perform(
+                    async move {
+                        backend
+                            .download_document(request_id, document, cancellation)
+                            .await
+                    },
+                    move |result| Message::DocumentQueued { request_id, result },
+                );
+            }
+        }
+        Message::CancelDocument(address) => {
+            if let Some(job) = &mut state.document_job
+                && job.address == address
+            {
+                job.cancel = None;
+            }
+        }
+        Message::DocumentQueued {
+            request_id,
+            result: Err(_),
+        } => {
+            finish_document(state, request_id, Err("Telegram is unavailable."));
+        }
+        Message::DocumentQueued { result: Ok(()), .. } => {}
+        Message::BackendEvent(BackendEvent::DocumentProgress {
+            request_id,
+            progress,
+        }) => {
+            if let Some(job) = &mut state.document_job
+                && job.request_id == request_id
+                && job.cancel.is_some()
+            {
+                job.progress = progress;
+            }
+        }
+        Message::BackendEvent(BackendEvent::DocumentFinished { request_id, result }) => {
+            finish_document(state, request_id, result);
+        }
         Message::OpenMedia(address) => {
             if state.media_viewer.is_none()
                 && let Some(source) = viewable_media(state, address).and_then(|media| media.viewer)
@@ -2242,6 +2334,17 @@ fn finish_video_preview(
     Task::none()
 }
 
+fn finish_document(state: &mut State, request_id: u64, result: Result<(), &'static str>) {
+    if let Some(job) = state
+        .document_job
+        .take_if(|job| job.request_id == request_id)
+        && state.open_chat_id == Some(job.address.chat_id)
+        && (job.cancel.is_some() || result.is_ok())
+    {
+        state.document_result = Some((job.address, result));
+    }
+}
+
 fn viewable_media(state: &State, address: MessageAddress) -> Option<&MediaPreview> {
     if state.open_chat_id != Some(address.chat_id) {
         return None;
@@ -2687,6 +2790,23 @@ impl State {
     pub(crate) fn open_chat_id(&self) -> Option<i64> {
         self.open_chat_id
     }
+    pub(crate) fn document_status(&self, address: MessageAddress) -> DocumentStatus {
+        if let Some(job) = &self.document_job {
+            return if job.address != address {
+                DocumentStatus::Busy
+            } else if job.cancel.is_some() {
+                DocumentStatus::Downloading(job.progress)
+            } else {
+                DocumentStatus::Cancelling
+            };
+        }
+        match self.document_result {
+            Some((target, Ok(()))) if target == address => DocumentStatus::Saved,
+            Some((target, Err(error))) if target == address => DocumentStatus::Failed(error),
+            _ => DocumentStatus::Ready,
+        }
+    }
+
     pub(crate) fn media_viewer(&self) -> Option<&MediaViewer> {
         self.media_viewer.as_ref()
     }
@@ -2932,6 +3052,7 @@ mod tests {
             source: None,
             video: None,
             viewer: Some(MediaViewSource::Photo { file_id: Some(70) }),
+            document: None,
         });
         state.messages.push(photo);
         let inline = VideoPreviewSource {
