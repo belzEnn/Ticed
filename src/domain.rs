@@ -137,6 +137,16 @@ pub enum BackendEvent {
         request_id: u64,
         frames: Vec<MediaPixels>,
     },
+    /// The requested media is transferring or has opened in the player.
+    MediaViewProgress {
+        request_id: u64,
+        progress: MediaViewProgress,
+    },
+    /// A photo is ready, the video player closed, or opening failed.
+    MediaViewFinished {
+        request_id: u64,
+        result: Result<Option<MediaPixels>, &'static str>,
+    },
     /// Telegram marked a message as edited.
     MessageEdited(MessageAddress),
     /// Messages were deleted or became inaccessible.
@@ -250,6 +260,8 @@ pub(crate) const MEDIA_MAX_EDGE: u32 = 320;
 pub(crate) const MEDIA_MAX_FILE_BYTES: u64 = 128 * 1024;
 pub(crate) const MEDIA_MAX_INLINE_BYTES: usize = 4096;
 pub(crate) const MEDIA_VISIBLE_LIMIT: usize = 12;
+pub(crate) const VIEW_PHOTO_MAX_EDGE: u32 = 2048;
+pub(crate) const VIEW_PHOTO_MAX_BYTES: u64 = 12 * 1024 * 1024;
 pub(crate) const VIDEO_PREVIEW_FPS: u32 = 8;
 pub(crate) const VIDEO_PREVIEW_THUMBNAIL_BYTES: u64 = 512 * 1024;
 pub(crate) const VIDEO_PREVIEW_PREFIX_BYTES: u64 = 2 * 1024 * 1024;
@@ -297,6 +309,29 @@ pub struct VideoPreviewSource {
     pub height: u32,
 }
 
+/// A photo or video selected for opening from the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaViewSource {
+    Photo { file_id: Option<i32> },
+    Video { file_id: i32 },
+}
+
+impl MediaViewSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Photo { .. } => "Photo",
+            Self::Video { .. } => "Video",
+        }
+    }
+}
+
+/// Progress of loading an attachment selected by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaViewProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Playing,
+}
+
 /// The display geometry and optional image source of a chat attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaPreview {
@@ -307,6 +342,7 @@ pub struct MediaPreview {
     pub caption_above: bool,
     pub source: Option<MediaSource>,
     pub video: Option<VideoPreviewSource>,
+    pub viewer: Option<MediaViewSource>,
 }
 
 /// Bounded decoded RGBA data ready for the renderer.

@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    io::{Cursor, Read},
+    io::{BufRead, BufReader, Cursor, Read, Seek},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -26,8 +26,9 @@ use tracing::{error, info, warn};
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatPageAnchor, ChatPageQuery, DeleteScope,
     HistoryEdge, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels,
-    MediaSource, MessageAction, MessageAddress, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES,
-    VIDEO_PREVIEW_THUMBNAIL_BYTES, VideoPreviewSource,
+    MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
+    VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES,
+    VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
 };
 
 use super::mapping;
@@ -88,6 +89,12 @@ enum BackendCommand {
         chat_id: i64,
         request_id: u64,
         source: VideoPreviewSource,
+        cancel: watch::Receiver<()>,
+    },
+    OpenMedia {
+        chat_id: i64,
+        request_id: u64,
+        source: MediaViewSource,
         cancel: watch::Receiver<()>,
     },
     MarkRead {
@@ -357,6 +364,23 @@ impl Adapter {
         cancel: watch::Receiver<()>,
     ) -> Result<(), AdapterCommandError> {
         self.send_command(BackendCommand::LoadVideoPreview {
+            chat_id,
+            request_id,
+            source,
+            cancel,
+        })
+        .await
+    }
+
+    /// Queues the full-size media operation requested from an active chat.
+    pub(crate) async fn open_media(
+        &self,
+        chat_id: i64,
+        request_id: u64,
+        source: MediaViewSource,
+        cancel: watch::Receiver<()>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::OpenMedia {
             chat_id,
             request_id,
             source,
@@ -646,6 +670,22 @@ async fn run_supervisor(
                         let _ = events.send(BackendEvent::VideoPreviewLoaded {
                             request_id,
                             frames: Vec::new(),
+                        }).await;
+                    }
+                }
+                Some(BackendCommand::OpenMedia { chat_id, request_id, source, cancel }) => {
+                    if open_chat_id == Some(chat_id) && !client_closed {
+                        let updates = events.clone();
+                        background_requests.spawn(async move {
+                            BackendEvent::MediaViewFinished {
+                                request_id,
+                                result: open_media(client_id, request_id, source, cancel, &updates).await,
+                            }
+                        });
+                    } else {
+                        let _ = events.send(BackendEvent::MediaViewFinished {
+                            request_id,
+                            result: Err("The message is no longer in the active chat."),
                         }).await;
                     }
                 }
@@ -1389,11 +1429,20 @@ fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat) -> Option<MediaPixels> 
         MediaFormat::Jpeg => image::ImageFormat::Jpeg,
         MediaFormat::Webp => image::ImageFormat::WebP,
     };
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    decode_raster(Cursor::new(bytes), format, MEDIA_MAX_EDGE, 4 * 1024 * 1024)
+}
+
+fn decode_raster(
+    input: impl BufRead + Seek,
+    format: image::ImageFormat,
+    max_edge: u32,
+    max_bytes: u64,
+) -> Option<MediaPixels> {
+    let mut reader = image::ImageReader::with_format(input, format);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MEDIA_MAX_EDGE);
-    limits.max_image_height = Some(MEDIA_MAX_EDGE);
-    limits.max_alloc = Some(4 * 1024 * 1024);
+    limits.max_image_width = Some(max_edge);
+    limits.max_image_height = Some(max_edge);
+    limits.max_alloc = Some(max_bytes);
     reader.limits(limits);
     let rgba = reader.decode().ok()?.into_rgba8();
     Some(MediaPixels {
@@ -1401,6 +1450,162 @@ fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat) -> Option<MediaPixels> 
         height: rgba.height(),
         rgba: Arc::new(rgba.into_raw()),
     })
+}
+
+async fn open_media(
+    client_id: i32,
+    request_id: u64,
+    source: MediaViewSource,
+    mut cancel: watch::Receiver<()>,
+    events: &mpsc::Sender<BackendEvent>,
+) -> Result<Option<MediaPixels>, &'static str> {
+    let (file_id, limit, player) = match source {
+        MediaViewSource::Photo {
+            file_id: Some(file_id),
+        } => (file_id, VIEW_PHOTO_MAX_BYTES, None),
+        MediaViewSource::Photo { file_id: None } => {
+            return Err("A larger photo is unavailable.");
+        }
+        MediaViewSource::Video { file_id } => {
+            let player = tokio::task::spawn_blocking(|| executable_on_path("mpv"))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("Install mpv to open videos.")?;
+            (file_id, 0, Some(player))
+        }
+    };
+    if cancel.has_changed().is_err() {
+        return Err("Opening cancelled.");
+    }
+    let downloaded = tokio::select! {
+        biased;
+        _ = cancel.changed() => Err("Opening cancelled."),
+        result = download_view_file(client_id, request_id, file_id, limit, events) => result,
+    };
+    if downloaded.is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            tdlib_rs::functions::cancel_download_file(file_id, false, client_id),
+        )
+        .await;
+    }
+    let path = downloaded?;
+    if cancel.has_changed().is_err() {
+        return Err("Opening cancelled.");
+    }
+    let Some(player) = player else {
+        return tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(path).ok()?;
+            if file.metadata().ok()?.len() > VIEW_PHOTO_MAX_BYTES {
+                return None;
+            }
+            decode_raster(
+                BufReader::new(file),
+                image::ImageFormat::Jpeg,
+                VIEW_PHOTO_MAX_EDGE,
+                32 * 1024 * 1024,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+        .map(Some)
+        .ok_or("Could not display this photo.");
+    };
+    let mut child = tokio::task::spawn_blocking(move || start_media_player(&player, &path))
+        .await
+        .map_err(|_| "Could not start mpv.")??;
+    let _ = events.try_send(BackendEvent::MediaViewProgress {
+        request_id,
+        progress: MediaViewProgress::Playing,
+    });
+    tokio::task::spawn_blocking(move || {
+        loop {
+            if cancel.has_changed().is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(None),
+                Ok(Some(_)) => return Err("mpv could not play this video."),
+                Ok(None) => thread::sleep(Duration::from_millis(60)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Could not monitor mpv.");
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Could not monitor mpv.")?
+}
+
+fn start_media_player(executable: &Path, path: &Path) -> Result<std::process::Child, &'static str> {
+    if !path.is_absolute() {
+        return Err("The video file is unavailable.");
+    }
+    Command::new(executable)
+        .args([
+            "--no-config",
+            "--load-scripts=no",
+            "--access-references=no",
+            "--no-terminal",
+            "--force-window=yes",
+            "--keep-open=no",
+            "--title=Telegram video",
+            "--",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start mpv.")
+}
+
+async fn download_view_file(
+    client_id: i32,
+    request_id: u64,
+    file_id: i32,
+    limit: u64,
+    events: &mpsc::Sender<BackendEvent>,
+) -> Result<PathBuf, &'static str> {
+    use tdlib_rs::functions::{download_file, get_file};
+
+    let unavailable = "Could not download this media.";
+    let mut file = tokio::time::timeout(
+        MEDIA_DOWNLOAD_TIMEOUT,
+        download_file(file_id, 16, 0, limit as i64, false, client_id),
+    )
+    .await
+    .map_err(|_| unavailable)?
+    .map_err(|_| unavailable)?;
+    let mut last_progress = None;
+    let mut last_change = Instant::now();
+    loop {
+        let (progress, path) = mapping::media_view_file(file, limit)?;
+        if let Some(path) = path {
+            return Ok(path.into());
+        }
+        if last_progress != Some(progress) {
+            last_progress = Some(progress);
+            last_change = Instant::now();
+            let _ = events.try_send(BackendEvent::MediaViewProgress {
+                request_id,
+                progress,
+            });
+        } else if last_change.elapsed() >= Duration::from_secs(45) {
+            return Err("The media download stalled.");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        file = tokio::time::timeout(MEDIA_DOWNLOAD_TIMEOUT, get_file(file_id, client_id))
+            .await
+            .map_err(|_| unavailable)?
+            .map_err(|_| unavailable)?;
+    }
 }
 
 async fn load_video_preview(
@@ -1447,14 +1652,16 @@ async fn load_video_preview(
 fn ffmpeg_path() -> Option<&'static Path> {
     static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
     FFMPEG
-        .get_or_init(|| {
-            let path = std::env::var_os("PATH")?;
-            let executable = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
-            std::env::split_paths(&path)
-                .map(|directory| directory.join(&executable))
-                .find(|candidate| candidate.is_file())
-        })
+        .get_or_init(|| executable_on_path("ffmpeg"))
         .as_deref()
+}
+
+fn executable_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(&executable))
+        .find(|candidate| candidate.is_file())
 }
 
 async fn download_video_prefix(

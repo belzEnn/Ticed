@@ -13,8 +13,9 @@ use tdlib_rs::{
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatMessage, ChatSummary, MEDIA_MAX_EDGE,
     MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
-    MediaSource, MessageActions, MessageAddress, MessagePreview, MessageReply, TextRun, TextStyle,
-    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VideoPreviewSource,
+    MediaSource, MediaViewProgress, MediaViewSource, MessageActions, MessageAddress,
+    MessagePreview, MessageReply, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
+    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
     conceal_spoilers,
 };
 
@@ -205,21 +206,23 @@ fn display_content(
             let photo = message.photo;
             let dimensions = photo_dimensions(&photo);
             let hidden = media_protected || message.has_spoiler || message.is_secret;
+            let file_id = (!hidden).then(|| viewer_photo_file(&photo)).flatten();
             let source = if hidden {
                 None
             } else {
                 photo_thumbnail(&photo).or_else(|| inline_jpeg(photo.minithumbnail))
             };
-            (
-                message.caption,
-                Some(media_preview(
-                    MediaKind::Photo,
-                    dimensions,
-                    hidden,
-                    message.show_caption_above_media,
-                    source,
-                )),
-            )
+            let mut preview = media_preview(
+                MediaKind::Photo,
+                dimensions,
+                hidden,
+                message.show_caption_above_media,
+                source,
+            );
+            if !hidden && (file_id.is_some() || preview.source.is_some()) {
+                preview.viewer = Some(MediaViewSource::Photo { file_id });
+            }
+            (message.caption, Some(preview))
         }
         MessageContent::MessageAnimation(message) => {
             let animation = message.animation;
@@ -280,6 +283,11 @@ fn display_content(
                 source,
             );
             preview.video = playback;
+            if !hidden && downloadable_file(&video.video) {
+                preview.viewer = Some(MediaViewSource::Video {
+                    file_id: video.video.id,
+                });
+            }
             (message.caption, Some(preview))
         }
         MessageContent::MessageSticker(message) => {
@@ -320,32 +328,23 @@ fn media_preview(
         caption_above,
         source,
         video: None,
+        viewer: None,
     }
 }
 
 fn video_playback_source(video: &tdlib_rs::types::Video) -> Option<VideoPreviewSource> {
-    let valid_file = |file: &File| {
-        file.id > 0 && (file.local.can_be_downloaded || file.local.is_downloading_completed)
-    };
-    let size = |file: &File| {
-        if file.size > 0 {
-            file.size
-        } else {
-            file.expected_size
-        }
-    };
     let animated_thumbnail = video
         .thumbnail
         .as_ref()
         .filter(|thumbnail| {
             thumbnail.format == ThumbnailFormat::Mpeg4
-                && valid_file(&thumbnail.file)
-                && (0..=VIDEO_PREVIEW_THUMBNAIL_BYTES as i64).contains(&size(&thumbnail.file))
+                && downloadable_file(&thumbnail.file)
+                && (0..=VIDEO_PREVIEW_THUMBNAIL_BYTES as i64).contains(&file_size(&thumbnail.file))
         })
         .map(|thumbnail| thumbnail.file.id);
-    let video_file = (valid_file(&video.video)
+    let video_file = (downloadable_file(&video.video)
         && (video.supports_streaming
-            || (1..=VIDEO_PREVIEW_PREFIX_BYTES as i64).contains(&size(&video.video))))
+            || (1..=VIDEO_PREVIEW_PREFIX_BYTES as i64).contains(&file_size(&video.video))))
     .then_some(video.video.id);
     if animated_thumbnail.is_none() && video_file.is_none() {
         return None;
@@ -377,6 +376,50 @@ pub(super) fn video_prefix(file: tdlib_rs::enums::File, limit: u64) -> Option<(S
         (file.local.downloaded_prefix_size as u64).min(limit),
         false,
     ))
+}
+
+fn downloadable_file(file: &File) -> bool {
+    file.id > 0 && (file.local.can_be_downloaded || file.local.is_downloading_completed)
+}
+
+fn file_size(file: &File) -> i64 {
+    if file.size > 0 {
+        file.size
+    } else {
+        file.expected_size
+    }
+}
+
+fn viewer_photo_file(photo: &Photo) -> Option<i32> {
+    photo
+        .sizes
+        .iter()
+        .filter_map(|size| {
+            let (width, height) = dimensions(size.width, size.height)?;
+            (width.max(height) <= VIEW_PHOTO_MAX_EDGE
+                && (0..=VIEW_PHOTO_MAX_BYTES as i64).contains(&file_size(&size.photo))
+                && downloadable_file(&size.photo))
+            .then_some((width * height, size.photo.id))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, id)| id)
+}
+
+pub(super) fn media_view_file(
+    file: tdlib_rs::enums::File,
+    limit: u64,
+) -> Result<(MediaViewProgress, Option<String>), &'static str> {
+    let tdlib_rs::enums::File::File(file) = file;
+    let total = u64::try_from(file_size(&file))
+        .ok()
+        .filter(|&size| size > 0);
+    if limit > 0 && total.is_some_and(|size| size > limit) {
+        return Err("This photo exceeds the viewer size limit.");
+    }
+    let downloaded = u64::try_from(file.local.downloaded_size).unwrap_or_default();
+    let progress = MediaViewProgress::Downloading { downloaded, total };
+    let complete = file.local.is_downloading_completed && !file.local.path.is_empty();
+    Ok((progress, complete.then_some(file.local.path)))
 }
 
 fn photo_dimensions(photo: &Photo) -> Option<(u32, u32)> {
@@ -728,6 +771,8 @@ mod tests {
                     variant(2, 320, 64_000),
                     variant(3, 640, 80_000),
                     variant(4, 300, 160_000),
+                    variant(5, 2300, 80_000),
+                    variant(6, 1600, 16 * 1024 * 1024),
                 ],
                 ..Photo::default()
             },
@@ -753,11 +798,17 @@ mod tests {
             })
         );
 
+        assert_eq!(
+            media.viewer,
+            Some(MediaViewSource::Photo { file_id: Some(3) })
+        );
+
         photo.has_spoiler = true;
         let (_, _, _, media) = display_content(MessageContent::MessagePhoto(photo), false);
         let media = media.unwrap();
         assert!(media.hidden);
         assert!(media.source.is_none());
+        assert!(media.viewer.is_none());
     }
 
     #[test]
@@ -872,6 +923,7 @@ mod tests {
         );
         assert_eq!((media.width, media.height), (160, 120));
         assert_eq!(media.source, thumbnail(1));
+        assert_eq!(media.viewer, Some(MediaViewSource::Video { file_id: 3 }));
         assert_eq!(
             media.video,
             Some(VideoPreviewSource {
@@ -912,6 +964,7 @@ mod tests {
             assert!(media.hidden);
             assert!(media.source.is_none());
             assert!(media.video.is_none());
+            assert!(media.viewer.is_none());
         }
     }
 

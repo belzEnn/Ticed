@@ -8,7 +8,7 @@ use iced::{
     Border, Color, ContentFit, Element, Fill, Font, Rectangle,
     advanced::Layout,
     alignment::Horizontal,
-    font,
+    font, mouse,
     widget::{column, container, image, mouse_area, rich_text, row, span, stack, text},
 };
 use std::{
@@ -86,7 +86,16 @@ pub(super) fn view<'a>(
         if media.caption_above && !message.text.is_empty() {
             body = body.push(content.view(address, link));
         }
-        body = body.push(media_preview(media, preview));
+        let thumbnail = media_preview(media, preview);
+        body = if message.can_reference && !media.hidden && media.viewer.is_some() {
+            body.push(
+                mouse_area(thumbnail)
+                    .on_press(HistoryEvent::OpenMedia(address))
+                    .interaction(mouse::Interaction::Pointer),
+            )
+        } else {
+            body.push(thumbnail)
+        };
         if media.caption_above || message.text.is_empty() {
             body = body.extend(meta);
         } else {
@@ -415,7 +424,6 @@ mod tests {
     use iced::{
         Event, Point, Renderer, Size,
         advanced::{Shell, layout, widget::Tree},
-        mouse,
     };
 
     #[test]
@@ -439,6 +447,7 @@ mod tests {
                 caption_above: false,
                 source: None,
                 video: None,
+                viewer: None,
             };
             let handle = image::Handle::from_rgba(1, 1, vec![255, 0, 255, 255]);
             let mut renderer = Renderer::new(Font::default(), Pixels(16.0));

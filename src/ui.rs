@@ -66,7 +66,12 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
         .into()
     });
     let mut layers = stack![main].width(Fill).height(Fill);
-    if let Some(confirmation) = state.delete_confirmation() {
+    if let Some(viewer) = state.media_viewer() {
+        layers = layers.push(overlay::media_viewer(
+            viewer,
+            state.media_viewer_image(viewer),
+        ));
+    } else if let Some(confirmation) = state.delete_confirmation() {
         layers = layers
             .push(opaque(
                 mouse_area(space().width(Fill).height(Fill)).on_press(app::Message::CancelDelete),

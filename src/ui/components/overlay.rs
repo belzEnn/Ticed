@@ -1,11 +1,14 @@
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use crate::{
     app,
-    domain::{ChatMessage, DeleteScope, MessagePreview},
+    domain::{ChatMessage, DeleteScope, MediaViewProgress, MessagePreview},
 };
 use iced::{
-    Element, Fill, Point, Size,
-    widget::{button, center, column, container, opaque, pin, responsive, row, text},
+    Color, ContentFit, Element, Fill, Point, Size,
+    widget::{
+        button, center, column, container, image, opaque, pin, progress_bar, responsive, row,
+        space, text,
+    },
 };
 
 pub(in crate::ui) fn message_menu(
@@ -80,6 +83,54 @@ fn menu_position(cursor: Point, available: Size, height: f32) -> Point {
             .x
             .clamp(0.0, (available.width - m::MENU_WIDTH).max(0.0)),
         cursor.y.clamp(0.0, (available.height - height).max(0.0)),
+    )
+}
+
+pub(in crate::ui) fn media_viewer<'a>(
+    viewer: &app::MediaViewer,
+    preview: Option<&image::Handle>,
+) -> Element<'a, app::Message> {
+    use app::MediaViewerStatus;
+
+    let header = row![
+        text(viewer.source.label())
+            .size(ty::DIALOG_TITLE)
+            .color(Color::WHITE),
+        space().width(Fill),
+        button("Close").on_press(app::Message::CloseMedia),
+    ]
+    .align_y(iced::alignment::Vertical::Center);
+    let body: Element<'a, app::Message> = match preview {
+        Some(handle) => image(handle.clone())
+            .width(Fill)
+            .height(Fill)
+            .content_fit(ContentFit::Contain)
+            .into(),
+        None => center(text(viewer.source.label()).color(Color::WHITE)).into(),
+    };
+    let mut content = column![header, body].spacing(m::GAP_SECTION);
+    let status = match viewer.status {
+        MediaViewerStatus::Waiting => Some("Opening…"),
+        MediaViewerStatus::ShowingPhoto => None,
+        MediaViewerStatus::Transferring(MediaViewProgress::Downloading { downloaded, total }) => {
+            if let Some(total) = total {
+                let fraction = (downloaded as f32 / total as f32).min(1.0);
+                content = content.push(progress_bar(0.0..=1.0, fraction).girth(6));
+            }
+            Some("Downloading…")
+        }
+        MediaViewerStatus::Transferring(MediaViewProgress::Playing) => Some("Playing in mpv"),
+        MediaViewerStatus::Failed(error) => Some(error),
+    };
+    if let Some(status) = status {
+        content = content.push(text(status).color(Color::WHITE));
+    }
+    opaque(
+        container(content)
+            .width(Fill)
+            .height(Fill)
+            .padding(m::DIALOG_PADDING)
+            .style(|_| container::Style::default().background(Color::BLACK.scale_alpha(0.92))),
     )
 }
 

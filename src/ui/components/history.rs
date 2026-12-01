@@ -65,6 +65,7 @@ fn continues_group(previous: &ChatMessage, current: &ChatMessage, private_chat: 
 pub(super) enum HistoryEvent {
     OpenMenu { chat_id: i64, message_id: i64 },
     RevealSpoilers(MessageAddress),
+    OpenMedia(MessageAddress),
 }
 
 // Scrollable translates cursor coordinates for its children. Keep row hit
@@ -687,6 +688,7 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         );
         shell.merge(history, |message| match message {
             HistoryEvent::RevealSpoilers(address) => app::Message::RevealSpoilers(address),
+            HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
             HistoryEvent::OpenMenu {
                 chat_id,
                 message_id,
@@ -782,9 +784,13 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             && let Some(rows) = &self.visible
             && let Some(content) = layout.children().next()
         {
-            let target = layout.bounds().intersection(viewport).and_then(|visible| {
-                rows.visible_video(source.chat, content, visible, scroll.value.y)
-            });
+            let target = if source.state.media_viewer().is_none() {
+                layout.bounds().intersection(viewport).and_then(|visible| {
+                    rows.visible_video(source.chat, content, visible, scroll.value.y)
+                })
+            } else {
+                None
+            };
             let state = tree.state.downcast_mut::<HistoryViewport>();
             if state.reported_video != target {
                 state.reported_video = target;
@@ -1168,7 +1174,7 @@ mod tests {
 
     #[test]
     fn autoplay_uses_the_visible_preview_instead_of_the_caption() {
-        use crate::domain::{MediaKind, MediaPreview};
+        use crate::domain::{MediaKind, MediaPreview, MediaViewSource};
         use iced::{Color, Font, Pixels};
 
         let chat = ChatSummary {
@@ -1212,6 +1218,7 @@ mod tests {
                     width: 160,
                     height: 90,
                 }),
+                viewer: Some(MediaViewSource::Video { file_id: id as i32 }),
             }),
             media_protected: false,
             is_edited: false,
@@ -1262,6 +1269,24 @@ mod tests {
             history.visible_video(&chat, content, viewport, second.y + second.height),
             None
         );
+        let mut events = Vec::new();
+        column.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            content,
+            mouse::Cursor::Available(first.center()),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut events),
+            &content.bounds(),
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HistoryEvent::OpenMedia(MessageAddress {
+                chat_id: 17,
+                message_id: 1
+            })]
+        ));
     }
 
     #[test]
@@ -1297,6 +1322,7 @@ mod tests {
                 caption_above: false,
                 source: Some(source(id as i32)),
                 video: None,
+                viewer: None,
             }),
             media_protected: false,
             is_edited: false,
