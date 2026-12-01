@@ -65,8 +65,10 @@ measurements.
 - **2.1 Chat list display.** ✅ Main list sorted by position; title, last
   message preview (text or placeholder for unsupported content), unread
   counter; first-letter circle instead of avatars.
-- **2.2 Live updates.** ☐ New message moves the chat to the top; unread and
-  last-message changes apply without restart; connection-state banner.
+- **2.2 Live updates.**
+  - ✅ New messages update the main-list order, last-message previews, and
+    unread counts without a restart.
+  - ☐ Connection-state banner.
 - **2.3 Chat kinds.** ☐ Private, group and channel chats listed and labelled;
   composer hidden where posting is not possible.
 
@@ -148,7 +150,8 @@ measurements.
 
 ## 8. Media inside the budget
 
-- **8.1 Avatars.** ☐ Small avatars with a bounded LRU cache.
+- **8.1 Avatars.** ✅ Small chat avatars with a cache limited to 24 visible
+  avatars. Images are evicted when their rows leave the viewport.
 - **8.2 Static media previews.** ✅ Photos, GIFs and stickers show static
   thumbnails in chat rows. Only visible rows request bounded thumbnails.
   Opening media and playing animations are outside this slice.
