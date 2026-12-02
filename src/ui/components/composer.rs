@@ -97,8 +97,13 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
                     "Editing message"
                 })
                 .width(Fill),
-                button("Cancel")
-                    .on_press_maybe((!editing_pending).then_some(app::Message::CancelEdit)),
+                icon_button(
+                    Icon::Close,
+                    "Cancel edit (Esc)",
+                    36,
+                    (!editing_pending).then_some(app::Message::CancelEdit),
+                    appearance::toolbar_action
+                ),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(m::GAP),
@@ -108,7 +113,13 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
         conversation = conversation.push(
             row![
                 reply_preview(Some(&original.sender_name), snippet.into_string(), Fill),
-                button("Cancel reply").on_press(app::Message::CancelReply),
+                icon_button(
+                    Icon::Close,
+                    "Cancel reply (Esc)",
+                    36,
+                    Some(app::Message::CancelReply),
+                    appearance::toolbar_action
+                ),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(m::GAP),

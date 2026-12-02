@@ -2372,6 +2372,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     forwarded_from: None,
                 },
             );
+            state.history_highlight = None;
             state.history_end_revision = state.history_end_revision.wrapping_add(1);
             state.composer = text_editor::Content::new();
             state.composer_has_text = false;
@@ -4901,11 +4902,19 @@ mod tests {
             (1..=HISTORY_CACHE_LIMIT as i64).map(message).collect(),
         );
         state.has_newer_messages = true;
+        state.history_highlight = Some((
+            MessageAddress {
+                chat_id: 10,
+                message_id: 100,
+            },
+            Instant::now(),
+        ));
         state.composer = text_editor::Content::with_text("Sent from older history");
         state.reply_to = Some(100);
         let revision = state.history_end_revision;
         drop(update(&mut state, Message::Submit));
         assert_eq!(state.history_end_revision, revision + 1);
+        assert!(state.history_highlight.is_none());
         assert!(!state.has_newer_messages);
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, "Sent from older history");
