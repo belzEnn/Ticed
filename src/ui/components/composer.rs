@@ -14,6 +14,8 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
     let forward_selection = state.forward_selection();
     let editing = state.is_editing();
     let editing_pending = editing && state.mutation_pending();
+    let ime_preedit = state.ime_preedit();
+    let can_submit = state.composer_can_submit();
     let composer = text_editor(state.composer())
         .id(app::CHAT_COMPOSER_ID)
         .size(ty::MESSAGE_SIZE)
@@ -24,13 +26,20 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
         .min_height(m::COMPOSER_MIN_HEIGHT)
         .max_height(m::COMPOSER_MAX_HEIGHT)
         .on_action(app::Message::ComposerAction)
-        .key_binding(|press| {
-            if press.modified_key == Key::Named(Named::Enter) {
+        .key_binding(move |press| {
+            if !matches!(press.status, text_editor::Status::Focused { .. }) {
+                return None;
+            }
+            if press.modified_key == Key::Named(Named::Enter) && !ime_preedit {
                 if press.modifiers.shift() {
                     Some(text_editor::Binding::Enter)
-                } else {
+                } else if can_submit {
                     Some(text_editor::Binding::Custom(app::Message::Submit))
+                } else {
+                    None
                 }
+            } else if matches!(press.modified_key, Key::Named(Named::Escape | Named::Enter)) {
+                None
             } else {
                 text_editor::Binding::from_key_press(press)
             }
@@ -105,24 +114,37 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
             .spacing(m::GAP),
         );
     }
-    conversation = conversation.push(
-        row![
-            composer,
-            icon_button(
-                if editing { Icon::Save } else { Icon::Send },
-                if editing {
-                    "Save changes (Enter)"
-                } else {
-                    "Send (Enter)"
-                },
-                40,
-                (!editing_pending).then_some(app::Message::Submit),
-                appearance::primary_action
-            ),
-        ]
-        .spacing(m::GAP)
-        .align_y(iced::alignment::Vertical::Bottom),
-    );
+    if state.open_chat_can_send_text() || state.is_editing() {
+        conversation = conversation.push(
+            row![
+                icon_button(
+                    Icon::Emoji,
+                    "Emoji",
+                    40,
+                    state.emoji_available().then_some(app::Message::ToggleEmoji),
+                    if state.emoji_picker().is_some() {
+                        appearance::active_toolbar_action
+                    } else {
+                        appearance::toolbar_action
+                    }
+                ),
+                composer,
+                icon_button(
+                    if editing { Icon::Save } else { Icon::Send },
+                    if editing {
+                        "Save changes (Enter)"
+                    } else {
+                        "Send (Enter)"
+                    },
+                    40,
+                    can_submit.then_some(app::Message::Submit),
+                    appearance::primary_action
+                ),
+            ]
+            .spacing(m::GAP)
+            .align_y(iced::alignment::Vertical::Bottom),
+        );
+    }
     container(conversation.spacing(m::GAP))
         .style(|theme| appearance::surface_edge(theme, true))
         .padding(

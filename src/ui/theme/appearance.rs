@@ -65,6 +65,13 @@ pub(in crate::ui) fn border_color(theme: &Theme) -> Color {
     shade(theme, colors::LIGHT_BORDER, colors::DARK_BORDER)
 }
 
+pub(in crate::ui) fn divider(theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: border_color(theme),
+        ..rule::default(theme)
+    }
+}
+
 pub(in crate::ui) fn surface(theme: &Theme) -> container::Style {
     container::Style::default().background(shade(
         theme,
@@ -141,6 +148,29 @@ pub(in crate::ui) fn bubble(
     style.border(Border::default().rounded(radius))
 }
 
+pub(in crate::ui) fn media_badge(_: &Theme) -> container::Style {
+    container::Style::default()
+        .background(rgb(0x0D171C).scale_alpha(0.82))
+        .color(Color::WHITE)
+        .border(Border::default().rounded(19.0))
+}
+
+pub(in crate::ui) fn media_placeholder(theme: &Theme) -> container::Style {
+    container::Style::default()
+        .background(input_background(theme))
+        .color(shade(theme, colors::LIGHT_MUTED, colors::DARK_MUTED))
+        .border(Border::default().rounded(12))
+}
+
+pub(in crate::ui) fn media_action(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = toolbar_action(theme, status);
+    if style.background.is_none() {
+        style.background = Some(input_background(theme).into());
+    }
+    style.border.radius = 20.0.into();
+    style
+}
+
 pub(in crate::ui) fn bubble_metadata(theme: &Theme, outgoing: bool) -> text::Style {
     if outgoing {
         text::Style {
@@ -174,6 +204,30 @@ pub(in crate::ui) fn quote(theme: &Theme) -> container::Style {
     container::Style::default()
         .background(theme.palette().text.scale_alpha(colors::HOVER_ALPHA))
         .border(Border::default().rounded(metrics::CHAT_ROW_RADIUS))
+}
+
+pub(in crate::ui) fn destructive_action(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = toolbar_action(theme, status);
+    if status != button::Status::Disabled {
+        style.text_color = theme.palette().danger;
+    }
+    style
+}
+
+pub(in crate::ui) fn viewer_action(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = toolbar_action(theme, status);
+    style.text_color = Color::WHITE;
+    style.background = Some(match status {
+        button::Status::Hovered | button::Status::Pressed => rgb(0x303C46).into(),
+        _ => rgb(0x232C35).into(),
+    });
+    style
+}
+
+pub(in crate::ui) fn active_toolbar_action(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = chat_button(theme, status, true);
+    style.text_color = theme.palette().primary;
+    style
 }
 
 pub(in crate::ui) fn toolbar_action(theme: &Theme, status: button::Status) -> button::Style {

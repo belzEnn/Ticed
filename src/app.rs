@@ -43,6 +43,11 @@ pub(crate) struct State {
     sidebar_drag: Option<SidebarDrag>,
     account_menu: bool,
     reduce_motion: bool,
+    emoji_picker: Option<EmojiPicker>,
+    recent_emojis: Vec<&'static str>,
+    ime_preedit: bool,
+    composer_has_text: bool,
+    text_permission_known: bool,
     backend: Adapter,
     authorization_state: Option<AuthorizationState>,
     connection_state: Option<ConnectionState>,
@@ -106,6 +111,24 @@ pub(crate) struct State {
     forward_selection: Option<ForwardSelection>,
     forward_pending: bool,
     forward_status: Option<String>,
+}
+
+/// Unicode groups available in the local emoji picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmojiCategory {
+    Recent,
+    Smileys,
+    People,
+    Nature,
+    Food,
+    Symbols,
+}
+
+/// Search and grid state shared by both presentations of the emoji picker.
+pub(crate) struct EmojiPicker {
+    pub category: EmojiCategory,
+    pub query: String,
+    pub active: Option<usize>,
 }
 
 struct SidebarDrag {
@@ -340,6 +363,20 @@ pub(crate) enum Message {
     ToggleAccountMenu,
     CloseAccountMenu,
     ToggleReduceMotion,
+    ToggleEmoji,
+    CloseEmoji,
+    EmojiSearchChanged(String),
+    SelectEmojiCategory(EmojiCategory),
+    InsertEmoji(&'static str),
+    FocusEmoji {
+        index: usize,
+        row: usize,
+    },
+    FocusStep {
+        backwards: bool,
+    },
+    ImePreedit(bool),
+    ViewerSpace,
     StartSidebarDrag {
         origin: f32,
         width: f32,
@@ -494,6 +531,11 @@ pub(crate) fn boot(
         sidebar_drag: None,
         account_menu: false,
         reduce_motion: false,
+        emoji_picker: None,
+        recent_emojis: Vec::new(),
+        ime_preedit: false,
+        composer_has_text: false,
+        text_permission_known: false,
         logout_pending: false,
         chats: Vec::new(),
         chat_pages: ChatPages::default(),
@@ -591,10 +633,34 @@ fn window_focus_event(event: Event, _: event::Status, id: window::Id) -> Option<
 
 fn workspace_shortcut(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
     match event {
+        Event::InputMethod(iced::advanced::input_method::Event::Preedit(value, _)) => {
+            Some(Message::ImePreedit(!value.is_empty()))
+        }
+        Event::InputMethod(iced::advanced::input_method::Event::Closed) => {
+            Some(Message::ImePreedit(false))
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Tab),
+            modifiers,
+            ..
+        }) if status == event::Status::Ignored
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo() =>
+        {
+            Some(Message::FocusStep {
+                backwards: modifiers.shift(),
+            })
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Space),
+            repeat: false,
+            ..
+        }) if status == event::Status::Ignored => Some(Message::ViewerSpace),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(Named::Escape),
             ..
-        }) if status == event::Status::Ignored => Some(Message::Escape),
+        }) => Some(Message::Escape),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             modifiers,
@@ -671,6 +737,95 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::SearchInOpenChat => {
             if let Some(id) = state.open_chat_id {
                 return update(state, Message::OpenSearch(SearchScope::Chat(id)));
+            }
+        }
+        Message::FocusStep { backwards } => {
+            return if backwards {
+                iced::widget::operation::focus_previous()
+            } else {
+                iced::widget::operation::focus_next()
+            };
+        }
+        Message::ImePreedit(active) => state.ime_preedit = active,
+        Message::ViewerSpace => {
+            if state
+                .media_viewer
+                .as_ref()
+                .is_some_and(|viewer| matches!(viewer.source, MediaViewSource::Video { .. }))
+            {
+                return update(state, Message::ToggleVideoPause);
+            }
+        }
+        Message::ToggleEmoji => {
+            if state.emoji_picker.is_some() {
+                return update(state, Message::CloseEmoji);
+            }
+            if state.emoji_available() {
+                state.message_menu = None;
+                state.account_menu = false;
+                state.emoji_picker = Some(EmojiPicker {
+                    category: if state.recent_emojis.is_empty() {
+                        EmojiCategory::Smileys
+                    } else {
+                        EmojiCategory::Recent
+                    },
+                    query: String::new(),
+                    active: None,
+                });
+                return iced::widget::operation::focus("emoji-search");
+            }
+        }
+        Message::CloseEmoji => {
+            state.emoji_picker = None;
+            return focus_conversation(state);
+        }
+        Message::EmojiSearchChanged(query) => {
+            if let Some(picker) = &mut state.emoji_picker {
+                picker.query = query.chars().take(64).collect();
+                picker.active = None;
+                return iced::widget::operation::snap_to(
+                    "emoji-grid",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+        }
+        Message::SelectEmojiCategory(category) => {
+            if let Some(picker) = &mut state.emoji_picker {
+                picker.category = category;
+                picker.query.clear();
+                picker.active = None;
+                return iced::widget::operation::snap_to(
+                    "emoji-grid",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+        }
+        Message::InsertEmoji(glyph) => {
+            if state.emoji_picker.is_some() && state.emoji_available() {
+                state
+                    .composer
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        std::sync::Arc::new(glyph.to_owned()),
+                    )));
+                state.refresh_composer_has_text();
+                state.recent_emojis.retain(|recent| *recent != glyph);
+                state.recent_emojis.insert(0, glyph);
+                state.recent_emojis.truncate(24);
+                state.send_error = None;
+            }
+        }
+        Message::FocusEmoji { index, row } => {
+            if let Some(picker) = &mut state.emoji_picker {
+                picker.active = Some(index);
+                return iced::widget::operation::focus(format!("emoji-{index}")).chain(
+                    iced::widget::operation::scroll_to(
+                        "emoji-grid",
+                        iced::widget::operation::AbsoluteOffset {
+                            x: 0.0,
+                            y: row.saturating_sub(2) as f32 * 35.0,
+                        },
+                    ),
+                );
             }
         }
         Message::ToggleTheme => {
@@ -789,6 +944,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::ChatTextPermission { chat_id, allowed }) => {
             if state.open_chat_id == Some(chat_id) {
                 state.open_chat_can_send_text = allowed;
+                state.text_permission_known = true;
+                if !allowed && !state.is_editing() {
+                    state.emoji_picker = None;
+                }
             }
         }
         Message::BackendEvent(BackendEvent::ChatFoldersUpdated(folders)) => {
@@ -1377,6 +1536,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             state.account_menu = false;
             state.message_menu = None;
+            state.emoji_picker = None;
             if state
                 .search
                 .as_ref()
@@ -1453,6 +1613,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.message_menu = None;
                 state.account_menu = false;
                 state.sidebar_drag = None;
+                state.ime_preedit = false;
             }
         }
         Message::HistoryReadBoundary(address) => {
@@ -1623,6 +1784,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     None
                 };
                 state.video.select(video_target);
+                state.emoji_picker = None;
+                state.account_menu = false;
                 state.message_menu = None;
                 state.media_viewer = Some(MediaViewer {
                     address,
@@ -1648,7 +1811,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return request_video_preview(state);
             }
         }
-        Message::CloseMedia => close_media_view(state),
+        Message::CloseMedia => {
+            close_media_view(state);
+            return focus_conversation(state);
+        }
         Message::ToggleVideoPause => {
             if let Some((viewer, controls)) = video_view_controls(state) {
                 controls.send_modify(|desired| {
@@ -1797,6 +1963,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 let is_edit = matches!(&action, text_editor::Action::Edit(_));
                 state.composer.perform(action);
                 if is_edit {
+                    state.refresh_composer_has_text();
                     tracing::debug!(target: "tg_desktop_rs::perf", event = "typing_applied");
                 }
                 state.send_error = None;
@@ -1855,14 +2022,21 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::DismissMessageMenu => state.message_menu = None,
         Message::Escape => {
+            if state.ime_preedit {
+                return Task::none();
+            }
             if state.media_viewer.is_some() {
                 close_media_view(state);
+                return focus_conversation(state);
             } else if state.delete_confirmation.take().is_some() {
                 state.message_action_error = None;
+                return focus_conversation(state);
             } else if state.account_menu {
                 state.account_menu = false;
             } else if state.message_menu.take().is_some() {
                 // Only the topmost menu closes.
+            } else if state.emoji_picker.is_some() {
+                return update(state, Message::CloseEmoji);
             } else if let Some(drag) = state.sidebar_drag.take() {
                 state.sidebar_preferred = drag.preferred;
             } else if state.search.is_some() {
@@ -1887,6 +2061,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     message_id,
                     draft: std::mem::replace(&mut state.composer, edit_content),
                 });
+                state.refresh_composer_has_text();
                 state.message_action_error = None;
                 return iced::widget::operation::focus(CHAT_COMPOSER_ID);
             }
@@ -1907,6 +2082,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     .referenceable_message(message_id)
                     .is_some_and(|message| message.is_outgoing)
             {
+                state.emoji_picker = None;
                 state.delete_confirmation = Some(DeleteConfirmation {
                     message_id,
                     actions,
@@ -1930,6 +2106,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::CancelDelete => {
             state.delete_confirmation = None;
             state.message_action_error = None;
+            return focus_conversation(state);
         }
         Message::ActionQueued { request_id, result } => {
             if let Err(error) = result {
@@ -2026,7 +2203,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let text = state.composer.text();
-            if text.trim().is_empty() {
+            if state.ime_preedit || text.trim().is_empty() {
                 return Task::none();
             }
             if let Some(edit) = &state.edit {
@@ -2112,6 +2289,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             );
             state.history_end_revision = state.history_end_revision.wrapping_add(1);
             state.composer = text_editor::Content::new();
+            state.composer_has_text = false;
             state.send_error = None;
             let backend = state.backend.clone();
             return Task::perform(
@@ -2489,6 +2667,9 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         state.jump_to_latest = false;
         state.retry_history_on_failure = false;
         state.open_chat_can_send_text = false;
+        state.text_permission_known = false;
+        state.emoji_picker = None;
+        state.ime_preedit = false;
         state.history_read = HistoryRead::default();
         state.edit = None;
         state.delete_confirmation = None;
@@ -2510,6 +2691,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         state.history_failed = None;
         state.history_viewport = None;
         state.composer = text_editor::Content::new();
+        state.composer_has_text = false;
         state.send_error = None;
     }
     if !switched
@@ -2791,9 +2973,19 @@ fn finish_message_mutation(state: &mut State, request_id: u64, result: Result<()
     }
 }
 
+fn focus_conversation(state: &State) -> Task<Message> {
+    let target = if state.open_chat_can_send_text() || state.is_editing() {
+        CHAT_COMPOSER_ID
+    } else {
+        "sidebar-search"
+    };
+    iced::widget::operation::focus(target)
+}
+
 fn restore_composer(state: &mut State) {
     if let Some(edit) = state.edit.take() {
         state.composer = edit.draft;
+        state.refresh_composer_has_text();
     }
 }
 
@@ -3411,6 +3603,47 @@ impl State {
         self.open_chat_id.is_some() && self.open_chat_can_send_text
     }
 
+    fn refresh_composer_has_text(&mut self) {
+        self.composer_has_text = self
+            .composer
+            .lines()
+            .any(|line| !line.text.trim().is_empty());
+    }
+
+    pub(crate) fn composer_can_submit(&self) -> bool {
+        self.composer_has_text
+            && !self.ime_preedit
+            && self.delete_confirmation.is_none()
+            && if self.is_editing() {
+                !self.mutation_pending()
+            } else {
+                self.open_chat_can_send_text() && self.pending_sends.len() < MAX_PENDING_SENDS
+            }
+    }
+
+    pub(crate) fn ime_preedit(&self) -> bool {
+        self.ime_preedit
+    }
+
+    pub(crate) fn text_permission_known(&self) -> bool {
+        self.text_permission_known
+    }
+
+    pub(crate) fn emoji_available(&self) -> bool {
+        (self.open_chat_can_send_text() || self.is_editing())
+            && self.media_viewer.is_none()
+            && self.delete_confirmation.is_none()
+            && !(self.is_editing() && self.mutation_pending())
+    }
+
+    pub(crate) fn emoji_picker(&self) -> Option<&EmojiPicker> {
+        self.emoji_picker.as_ref()
+    }
+
+    pub(crate) fn recent_emojis(&self) -> &[&'static str] {
+        &self.recent_emojis
+    }
+
     pub(crate) fn sidebar_preferred(&self) -> Option<f32> {
         self.sidebar_preferred
     }
@@ -3726,6 +3959,7 @@ pub(crate) fn visual_fixture(
     state.authorization_state = Some(AuthorizationState::Ready);
     state.open_chat_id = chats.first().map(|chat| chat.id);
     state.open_chat_can_send_text = true;
+    state.text_permission_known = true;
     state.reference_timestamp = messages
         .iter()
         .map(|message| message.date)
@@ -3745,6 +3979,27 @@ pub(crate) fn visual_fixture(
 mod tests {
     use super::*;
     use crate::domain::TextRun;
+
+    #[test]
+    fn emoji_replaces_selection_and_escape_closes_one_layer() {
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], Vec::new());
+        state.composer = text_editor::Content::with_text("replace me");
+        drop(update(
+            &mut state,
+            Message::ComposerAction(text_editor::Action::SelectAll),
+        ));
+        drop(update(&mut state, Message::OpenSearch(SearchScope::Global)));
+        drop(update(&mut state, Message::ToggleEmoji));
+        drop(update(&mut state, Message::InsertEmoji("👩‍💻")));
+        assert_eq!(state.composer.text().trim_end(), "👩‍💻");
+        assert_eq!(state.recent_emojis(), &["👩‍💻"]);
+        assert!(state.composer_can_submit());
+        drop(update(&mut state, Message::Escape));
+        assert!(state.emoji_picker().is_none());
+        assert!(state.search().is_some());
+        drop(update(&mut state, Message::Escape));
+        assert!(state.search().is_none());
+    }
 
     #[test]
     fn close_request_waits_for_the_backend_and_ignores_duplicate_requests() {

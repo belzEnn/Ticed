@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use super::{
     chat_avatar, chat_title,
-    controls::{Icon, icon_button},
+    controls::{Icon, focus_button, icon_button},
     dates, delivery_mark,
 };
 
@@ -192,11 +192,13 @@ fn search_view(search: &app::Search) -> Element<'_, app::Message> {
                         .style(appearance::muted_text),
                 );
             }
-            results = results.push(button(label).width(Fill).on_press(
-                app::Message::OpenSearchHit {
+            results = results.push(focus_button(
+                button(label).width(Fill).style(appearance::toolbar_action),
+                Some(app::Message::OpenSearchHit {
                     chat_id: hit.chat_id,
                     message_id: hit.message_id,
-                },
+                }),
+                Some(format!("hit-{}-{}", hit.chat_id, hit.message_id.unwrap_or(0)).into()),
             ));
         }
         if page.next.is_some() {
@@ -499,7 +501,7 @@ fn chat_row<'a>(
             .spacing(m::GAP_INLINE)
             .into()
     };
-    button(
+    let button = button(
         row![
             if selected {
                 Element::from(
@@ -521,9 +523,12 @@ fn chat_row<'a>(
     .height(m::CHAT_ROW_HEIGHT)
     .width(iced::Length::Fill)
     .clip(true)
-    .style(move |theme, status| appearance::chat_button(theme, status, selected))
-    .on_press_maybe(destination)
-    .into()
+    .style(move |theme, status| appearance::chat_button(theme, status, selected));
+    focus_button(
+        button,
+        destination,
+        Some(format!("chat-{}", chat.id).into()),
+    )
 }
 
 fn unread_badge(count: u32) -> Element<'static, app::Message> {

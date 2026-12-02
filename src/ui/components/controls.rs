@@ -4,8 +4,9 @@ use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Size, Theme,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, renderer,
-        widget::{Tree, tree},
+        widget::{Id, Operation, Tree, operation, tree},
     },
+    keyboard::{self, key::Named},
     mouse,
     widget::{button, container, text, tooltip},
 };
@@ -15,13 +16,18 @@ use crate::app;
 use super::super::theme::appearance;
 
 #[derive(Clone, Copy)]
-pub(super) enum Icon {
+pub(in crate::ui) enum Icon {
     Menu,
     Search,
     Close,
     Send,
     Save,
     Down,
+    Emoji,
+    Download,
+    Play,
+    File,
+    Retry,
 }
 
 impl Icon {
@@ -44,11 +50,26 @@ impl Icon {
             Self::Down => [
                 0, 0x060, 0x060, 0x060, 0x060, 0x060, 0x264, 0x36c, 0x1f8, 0x0f0, 0x060, 0,
             ],
+            Self::Emoji => [
+                0x0f0, 0x108, 0x204, 0x402, 0x492, 0x492, 0x402, 0x50a, 0x294, 0x1e8, 0x108, 0x0f0,
+            ],
+            Self::Download => [
+                0, 0x060, 0x060, 0x060, 0x264, 0x36c, 0x1f8, 0x0f0, 0x060, 0, 0x7fe, 0x7fe,
+            ],
+            Self::Play => [
+                0, 0x200, 0x380, 0x3e0, 0x3f8, 0x3fe, 0x3f8, 0x3e0, 0x380, 0x200, 0, 0,
+            ],
+            Self::File => [
+                0x3c0, 0x260, 0x230, 0x218, 0x3f8, 0x208, 0x278, 0x208, 0x278, 0x208, 0x3f8, 0,
+            ],
+            Self::Retry => [
+                0x1f0, 0x30c, 0x406, 0x40e, 0x01e, 0x03e, 0, 0x402, 0x606, 0x30c, 0x1f8, 0,
+            ],
         }
     }
 }
 
-impl Widget<app::Message, Theme, Renderer> for Icon {
+impl<Message> Widget<Message, Theme, Renderer> for Icon {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fixed(18.0), Length::Fixed(18.0))
     }
@@ -96,20 +117,23 @@ impl Icon {
     }
 }
 
-pub(super) fn icon_button<'a>(
+pub(in crate::ui) fn icon_button<'a, Message: Clone + 'a>(
     icon: Icon,
     label: &'static str,
     size: u32,
-    action: Option<app::Message>,
+    action: Option<Message>,
     style: fn(&Theme, button::Status) -> button::Style,
-) -> Element<'a, app::Message> {
+) -> Element<'a, Message> {
     tooltip(
-        button(container(Element::new(icon)).center(size))
-            .width(size)
-            .height(size)
-            .padding(0)
-            .style(style)
-            .on_press_maybe(action),
+        focus_button(
+            button(container(Element::new(icon)).center(size))
+                .width(size)
+                .height(size)
+                .padding(0)
+                .style(style),
+            action,
+            None,
+        ),
         text(label).size(12),
         tooltip::Position::FollowCursor,
     )
@@ -241,5 +265,332 @@ impl Widget<app::Message, Theme, Renderer> for Divider {
         };
         shell.publish(action);
         shell.capture_event();
+    }
+}
+
+pub(in crate::ui) fn focus_button<'a, Message: Clone + 'a>(
+    button: button::Button<'a, Message>,
+    action: Option<Message>,
+    id: Option<Id>,
+) -> Element<'a, Message> {
+    Element::new(FocusButton {
+        content: button.on_press_maybe(action.clone()).into(),
+        action,
+        id,
+        navigation: None,
+    })
+}
+
+pub(super) fn grid_button<'a, Message: Clone + 'a>(
+    button: button::Button<'a, Message>,
+    action: Message,
+    id: Id,
+    navigation: [Option<Message>; 4],
+) -> Element<'a, Message> {
+    Element::new(FocusButton {
+        content: button.on_press(action.clone()).into(),
+        action: Some(action),
+        id: Some(id),
+        navigation: Some(navigation),
+    })
+}
+
+struct FocusButton<'a, Message> {
+    content: Element<'a, Message>,
+    action: Option<Message>,
+    id: Option<Id>,
+    navigation: Option<[Option<Message>; 4]>,
+}
+
+struct ButtonFocus {
+    focused: bool,
+    id: Option<Id>,
+}
+
+impl operation::Focusable for ButtonFocus {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+    fn focus(&mut self) {
+        self.focused = true;
+    }
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
+}
+
+impl<Message: Clone> Widget<Message, Theme, Renderer> for FocusButton<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ButtonFocus>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ButtonFocus {
+            focused: false,
+            id: self.id.clone(),
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let focus = tree.state.downcast_mut::<ButtonFocus>();
+        if focus.id != self.id || self.action.is_none() {
+            focus.focused = false;
+            focus.id.clone_from(&self.id);
+        }
+        tree.diff_children(&[&self.content]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if self.action.is_some() {
+            operation.focusable(
+                self.id.as_ref(),
+                layout.bounds(),
+                tree.state.downcast_mut::<ButtonFocus>(),
+            );
+        }
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        if tree.state.downcast_ref::<ButtonFocus>().focused
+            && let Some(clip) = viewport.intersection(&layout.bounds())
+        {
+            renderer.with_layer(clip, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: layout.bounds(),
+                        border: iced::Border::default()
+                            .width(2)
+                            .color(appearance::focus_color(theme))
+                            .rounded(8),
+                        ..renderer::Quad::default()
+                    },
+                    Color::TRANSPARENT,
+                )
+            });
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let focus = tree.state.downcast_mut::<ButtonFocus>();
+        if focus.focused
+            && let Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modifiers,
+                repeat,
+                ..
+            }) = event
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+        {
+            let action = match key {
+                Named::Enter | Named::Space if !repeat => self.action.as_ref(),
+                key => {
+                    let index = match key {
+                        Named::ArrowLeft => Some(0),
+                        Named::ArrowRight => Some(1),
+                        Named::ArrowUp => Some(2),
+                        Named::ArrowDown => Some(3),
+                        _ => None,
+                    };
+                    index.and_then(|index| self.navigation.as_ref()?.get(index)?.as_ref())
+                }
+            };
+            if let Some(action) = action {
+                shell.publish(action.clone());
+                shell.capture_event();
+                return;
+            }
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'a, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+pub(in crate::ui) fn disable_interaction(
+    element: Element<'_, app::Message>,
+    disabled: bool,
+) -> Element<'_, app::Message> {
+    if disabled {
+        Element::new(InteractionGate(element))
+    } else {
+        element
+    }
+}
+
+struct InteractionGate<'a>(Element<'a, app::Message>);
+
+impl Widget<app::Message, Theme, Renderer> for InteractionGate<'_> {
+    fn size(&self) -> Size<Length> {
+        self.0.as_widget().size()
+    }
+    fn tag(&self) -> tree::Tag {
+        self.0.as_widget().tag()
+    }
+    fn state(&self) -> tree::State {
+        self.0.as_widget().state()
+    }
+    fn children(&self) -> Vec<Tree> {
+        self.0.as_widget().children()
+    }
+    fn diff(&self, tree: &mut Tree) {
+        self.0.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.0.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.0.as_widget().draw(
+            tree,
+            renderer,
+            theme,
+            style,
+            layout,
+            mouse::Cursor::Unavailable,
+            viewport,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, app::Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            Event::Window(iced::window::Event::RedrawRequested(_))
+        ) {
+            self.0.as_widget_mut().update(
+                tree,
+                event,
+                layout,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
     }
 }

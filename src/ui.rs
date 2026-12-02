@@ -8,12 +8,16 @@ mod visual;
 pub(crate) use visual::run_perf_fixture;
 
 use crate::{app, config::ColorScheme, domain::AuthorizationState, tg::Adapter};
-use components::{composer, controls::Divider, history, overlay, sidebar};
+use components::{
+    composer,
+    controls::{Divider, disable_interaction, focus_button},
+    emoji, history, overlay, sidebar,
+};
 use iced::{
     Element, Fill,
     widget::{
-        button, column, container, mouse_area, opaque, responsive, row, scrollable, space, stack,
-        text, text_input,
+        button, column, container, mouse_area, opaque, pin, responsive, row, scrollable, space,
+        stack, text, text_input,
     },
     window,
 };
@@ -49,9 +53,16 @@ fn run_window(
 
 fn workspace(state: &app::State) -> Element<'_, app::Message> {
     let open_chat = state.open_chat_id().and_then(|id| state.chat(id));
+    let modal = state.media_viewer().is_some()
+        || state.delete_confirmation().is_some()
+        || state.message_menu().is_some()
+        || state.account_menu();
     let main = responsive(move |available| {
-        let sidebar_width = m::preferred_sidebar_width(available.width, state.sidebar_preferred());
-        let chat_width = available.width - sidebar_width - m::PANE_DIVIDER as f32;
+        let (sidebar_width, dock) = workspace_columns(state, available.width);
+        let chat_width = available.width
+            - sidebar_width
+            - m::PANE_DIVIDER as f32
+            - if dock { 301.0 } else { 0.0 };
         let inset = m::lane_inset(chat_width);
         let mut conversation = column![
             components::chat_header(state, open_chat, inset),
@@ -67,10 +78,30 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 .padding(m::ACTION_PADDING),
             );
         }
-        if state.open_chat_can_send_text() || state.is_editing() {
+        if state.open_chat_can_send_text()
+            || state.is_editing()
+            || state.forward_selection().is_some()
+        {
             conversation = conversation.push(composer::view(state, inset));
+        } else if state.open_chat_id().is_some() {
+            conversation = conversation.push(
+                container(
+                    text(if state.text_permission_known() {
+                        "Read-only"
+                    } else {
+                        "Checking message permissions…"
+                    })
+                    .size(13)
+                    .style(theme::appearance::muted_text),
+                )
+                .width(Fill)
+                .height(56)
+                .align_y(iced::Alignment::Center)
+                .padding(iced::Padding::ZERO.horizontal(inset))
+                .style(|theme| theme::appearance::surface_edge(theme, true)),
+            );
         }
-        row![
+        let mut panes = row![
             sidebar::view(state, sidebar_width),
             Element::new(Divider {
                 dragging: state.sidebar_dragging(),
@@ -79,8 +110,16 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
             conversation.width(Fill).height(Fill),
         ]
         .width(Fill)
-        .height(Fill)
-        .into()
+        .height(Fill);
+        if dock {
+            panes = panes
+                .push(iced::widget::rule::vertical(1).style(theme::appearance::divider))
+                .push(emoji::view(state, 300.0, available.height));
+        }
+        disable_interaction(
+            panes.into(),
+            modal || (state.emoji_picker().is_some() && !dock),
+        )
     });
     let mut layers = stack![main].width(Fill).height(Fill);
     if let Some(viewer) = state.media_viewer() {
@@ -118,8 +157,37 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                     .on_press(app::Message::CloseAccountMenu),
             ))
             .push(account_menu(state));
+    } else if state.emoji_picker().is_some() {
+        layers = layers.push(responsive(move |available| {
+            let (sidebar, dock) = workspace_columns(state, available.width);
+            if dock {
+                return space().into();
+            }
+            let width = 320.0_f32.min(available.width - 16.0);
+            let height = 380.0_f32.min(available.height - 66.0);
+            let chat_width = available.width - sidebar - 1.0;
+            let x = (sidebar + 1.0 + m::lane_inset(chat_width))
+                .clamp(8.0, available.width - width - 8.0);
+            let y = available.height - 54.0 - height;
+            stack![
+                opaque(
+                    mouse_area(space().width(Fill).height(Fill)).on_press(app::Message::CloseEmoji)
+                ),
+                pin(opaque(emoji::view(state, width, height))).position(iced::Point::new(x, y)),
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into()
+        }));
     }
     layers.into()
+}
+
+fn workspace_columns(state: &app::State, width: f32) -> (f32, bool) {
+    let sidebar = m::preferred_sidebar_width(width, state.sidebar_preferred());
+    let dock =
+        state.emoji_picker().is_some() && width >= 1280.0 && width - sidebar - 302.0 >= 600.0;
+    (sidebar, dock)
 }
 
 fn account_menu(state: &app::State) -> Element<'_, app::Message> {
@@ -130,17 +198,27 @@ fn account_menu(state: &app::State) -> Element<'_, app::Message> {
     };
     let pending = state.logout_pending();
     let menu = column![
-        theme_button(state.color_scheme()).width(Fill),
-        button(motion)
-            .width(Fill)
-            .padding(m::ACTION_PADDING)
-            .style(theme::appearance::toolbar_action)
-            .on_press(app::Message::ToggleReduceMotion),
-        button(if pending { "Logging out…" } else { "Log out" })
-            .width(Fill)
-            .padding(m::ACTION_PADDING)
-            .style(theme::appearance::toolbar_action)
-            .on_press_maybe((!pending).then_some(app::Message::LogOut)),
+        focus_button(
+            theme_button(state.color_scheme()).width(Fill),
+            Some(app::Message::ToggleTheme),
+            None
+        ),
+        focus_button(
+            button(motion)
+                .width(Fill)
+                .padding(m::ACTION_PADDING)
+                .style(theme::appearance::toolbar_action),
+            Some(app::Message::ToggleReduceMotion),
+            None
+        ),
+        focus_button(
+            button(if pending { "Logging out…" } else { "Log out" })
+                .width(Fill)
+                .padding(m::ACTION_PADDING)
+                .style(theme::appearance::toolbar_action),
+            (!pending).then_some(app::Message::LogOut),
+            None
+        ),
     ];
     container(opaque(
         container(menu)

@@ -1,6 +1,7 @@
 pub(super) mod composer;
 pub(super) mod controls;
 mod dates;
+pub(super) mod emoji;
 pub(super) mod history;
 pub(super) mod message;
 pub(super) mod overlay;
