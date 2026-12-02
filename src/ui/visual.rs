@@ -24,7 +24,10 @@ use iced::{
 use crate::{
     app,
     config::ColorScheme,
-    domain::{ChatMessage, ChatSummary, MessagePreview, MessageReply, TextRun, TextStyle},
+    domain::{
+        ChatMessage, ChatSummary, Document, MediaFormat, MediaKind, MediaPixels, MediaPreview,
+        MediaSource, MediaViewSource, MessagePreview, MessageReply, TextRun, TextStyle,
+    },
 };
 
 #[cfg(test)]
@@ -97,6 +100,39 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
             size.width,
             "composer={composer:?} history={history:?} header={header:?}"
         );
+    }
+}
+
+#[test]
+fn emoji_traps_background_click_and_docks_at_wide_size() {
+    let mut state = media_fixture(ColorScheme::Light, false);
+    drop(app::update(&mut state, app::Message::ToggleEmoji));
+    let renderer = renderer();
+    for (size, pane_count) in [(m::MIN_WINDOW_SIZE, 3), (WIDE_SIZE, 5)] {
+        let mut scene = view(&state);
+        let mut tree = Tree::new(&scene);
+        let node =
+            scene
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let layout = Layout::new(&node);
+        assert_eq!(layout.child(0).child(0).children().len(), pane_count);
+        if pane_count == 3 {
+            let mut events = Vec::new();
+            for button in [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased] {
+                scene.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(button(mouse::Button::Left)),
+                    layout,
+                    mouse::Cursor::Available(iced::Point::new(110.0, 151.0)),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut events),
+                    &Rectangle::with_size(size),
+                );
+            }
+            assert!(matches!(events.as_slice(), [app::Message::CloseEmoji]));
+        }
     }
 }
 
@@ -188,10 +224,54 @@ fn capture_visual_baseline() {
         for (variant, size) in [
             ("default", m::WINDOW_SIZE),
             ("minimum", m::MIN_WINDOW_SIZE),
+            ("1440", Size::new(1440.0, 900.0)),
             ("wide", WIDE_SIZE),
         ] {
             let path = directory.join(format!("{label}-{variant}.ppm"));
-            capture(&path, &state, size).unwrap();
+            capture(&path, &state, size, 1.0).unwrap();
+        }
+        let mut media = media_fixture(scheme, false);
+        for (variant, size, scale) in [
+            ("media-default", m::WINDOW_SIZE, 1.0),
+            ("media-wide", WIDE_SIZE, 1.0),
+            ("media-minimum-150", m::MIN_WINDOW_SIZE, 1.5),
+        ] {
+            capture(
+                &directory.join(format!("{label}-{variant}.ppm")),
+                &media,
+                size,
+                scale,
+            )
+            .unwrap();
+        }
+        let address = crate::domain::MessageAddress {
+            chat_id: 1,
+            message_id: media.messages().last().expect("document row").id,
+        };
+        for (variant, failed) in [("document-transfer", false), ("document-failure", true)] {
+            drop(app::visual_document_progress(&mut media, address, failed));
+            capture(
+                &directory.join(format!("{label}-{variant}.ppm")),
+                &media,
+                m::WINDOW_SIZE,
+                1.0,
+            )
+            .unwrap();
+        }
+        drop(app::update(&mut media, app::Message::ToggleReduceMotion));
+        drop(app::update(&mut media, app::Message::ToggleEmoji));
+        for (variant, size, scale) in [
+            ("emoji-popup", m::WINDOW_SIZE, 1.0),
+            ("emoji-dock", WIDE_SIZE, 1.0),
+            ("emoji-popup-150", m::MIN_WINDOW_SIZE, 1.5),
+        ] {
+            capture(
+                &directory.join(format!("{label}-{variant}.ppm")),
+                &media,
+                size,
+                scale,
+            )
+            .unwrap();
         }
     }
 }
@@ -205,7 +285,7 @@ fn renderer() -> Renderer {
 }
 
 #[cfg(test)]
-fn capture(path: &Path, state: &app::State, size: Size) -> std::io::Result<()> {
+fn capture(path: &Path, state: &app::State, size: Size, scale: f32) -> std::io::Result<()> {
     let theme = theme::iced_theme(state.color_scheme());
     let mut renderer = renderer();
     let mut element = view(state);
@@ -246,8 +326,11 @@ fn capture(path: &Path, state: &app::State, size: Size) -> std::io::Result<()> {
         mouse::Cursor::Unavailable,
         &viewport,
     );
-    let physical = Size::new(size.width as u32, size.height as u32);
-    let pixels = renderer.screenshot(physical, 1.0, theme.palette().background);
+    let physical = Size::new(
+        (size.width * scale).round() as u32,
+        (size.height * scale).round() as u32,
+    );
+    let pixels = renderer.screenshot(physical, scale, theme.palette().background);
     assert_eq!(
         pixels.len(),
         physical.width as usize * physical.height as usize * 4
@@ -265,6 +348,153 @@ fn capture(path: &Path, state: &app::State, size: Size) -> std::io::Result<()> {
 fn fixture(scheme: ColorScheme) -> app::State {
     let (chats, messages) = fixture_data();
     app::visual_fixture(scheme, chats, messages)
+}
+
+fn media_fixture(scheme: ColorScheme, long: bool) -> app::State {
+    use crate::domain::{ChatKind, SenderId};
+    let (mut chats, mut messages) = fixture_data();
+    chats[0].unread_count = 4;
+    chats[0].last_read_inbox_message_id = 7;
+    chats[1].is_saved_messages = true;
+    chats[2].kind = ChatKind::Group;
+    chats[2].last_read_outbox_message_id = None;
+    chats[3].title = "Мандрівки · العربية · 日本語".into();
+    chats[3].last_message_preview = "Зустрінемось біля входу. До зустрічі 👩‍💻".into();
+    if long {
+        messages = repeated_messages(&messages, 75, false);
+    }
+    let next = messages.len() as i64 + 1;
+    let today = 1_761_923_700;
+    let mut multilingual = message(
+        next,
+        "Marta",
+        "Привіт, Олено! العربية · 日本語 · Café · 👩‍💻",
+        false,
+    );
+    multilingual.date = today - 86_400;
+    multilingual.sender_id = Some(SenderId::User(17));
+    let mut spoiler = message(next + 1, "Marta", "Маршрут · hidden trail", false);
+    spoiler.date = today - 86_395;
+    spoiler.text_runs = Box::new([
+        TextRun {
+            end: "Маршрут · ".len(),
+            style: TextStyle::BOLD,
+        },
+        TextRun {
+            end: spoiler.text.len(),
+            style: TextStyle::SPOILER,
+        },
+    ]);
+    let photo = |id, file_id, caption: &str, outgoing| {
+        let mut entry = message(
+            id,
+            if outgoing { "You" } else { "Marta" },
+            caption,
+            outgoing,
+        );
+        entry.date = today + (id - next) as i32 * 40;
+        entry.media = Some(MediaPreview {
+            kind: MediaKind::Photo,
+            width: 192,
+            height: 256,
+            hidden: false,
+            caption_above: false,
+            source: Some(photo_source(file_id)),
+            video: None,
+            viewer: Some(MediaViewSource::Photo { file_id: None }),
+            document: None,
+        });
+        entry
+    };
+    let mut document = message(next + 5, "You", "", true);
+    document.date = today + 280;
+    document.media = Some(MediaPreview {
+        kind: MediaKind::Document,
+        width: 0,
+        height: 0,
+        hidden: false,
+        caption_above: false,
+        source: None,
+        video: None,
+        viewer: None,
+        document: Some(Box::new(Document {
+            file_id: Some(5501),
+            name: "North ridge route.pdf".into(),
+            size: Some(2_150_800),
+        })),
+    });
+    let mut reaction = message(next + 2, "You", "☕️  🌿", true);
+    reaction.date = today;
+    messages.extend([
+        multilingual,
+        spoiler,
+        reaction,
+        photo(next + 3, 5401, "", false),
+        photo(next + 4, 5402, "Near the footbridge", true),
+        document,
+    ]);
+    let mut state = app::visual_fixture(scheme, chats, messages);
+    seed_photos(&mut state);
+    state
+}
+
+fn photo_source(id: i32) -> MediaSource {
+    MediaSource::Thumbnail {
+        id,
+        format: MediaFormat::Jpeg,
+    }
+}
+
+fn seed_photos(state: &mut app::State) {
+    for (id, sunset) in [(5401, false), (5402, true)] {
+        app::visual_media_pixels(state, photo_source(id), mountain_photo(sunset));
+    }
+}
+
+fn mountain_photo(sunset: bool) -> MediaPixels {
+    let (width, height) = (192, 256);
+    let horizon = if sunset { 102_i32 } else { 118 };
+    let colors = if sunset {
+        [[231, 158, 103], [129, 112, 136], [55, 87, 91]]
+    } else {
+        [[163, 204, 216], [97, 134, 129], [42, 78, 66]]
+    };
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let x = x as i32;
+            let y = y as i32;
+            let peak = (x - 80).abs() * 2 / 3 + horizon - 54;
+            let next = (x - 170).abs() / 3 + horizon + 20;
+            let mut color = if y < peak {
+                colors[0]
+            } else if y < next {
+                colors[1]
+            } else {
+                colors[2]
+            };
+            if y >= next + 36 && (x - (105 + (y - 150) / 3)).abs() < 3 + (y - next) / 8 {
+                color = [147, 155, 135];
+            }
+            let grain = ((x * 17 + y * 13) % 11 - 5) as i16;
+            for channel in color {
+                rgba.push((channel as i16 + grain).clamp(0, 255) as u8);
+            }
+            let cx = x.min(191 - x);
+            let cy = y.min(255 - y);
+            let coverage = if cx < 10 && cy < 10 {
+                (10.5 - (9.5 - cx as f32).hypot(9.5 - cy as f32)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            rgba.push((coverage * 255.0).round() as u8);
+        }
+    }
+    MediaPixels {
+        width,
+        height,
+        rgba: std::sync::Arc::new(rgba),
+    }
 }
 
 fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
@@ -427,6 +657,44 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
         chat.last_message_id = Some(HISTORY_LENGTH);
     }
 
+    if std::env::var_os("TG_UI_NATIVE_DEMO").is_some() {
+        let scale = if std::env::var_os("TG_UI_DEMO_SCALE_150").is_some() {
+            1.5
+        } else {
+            1.0
+        };
+        return super::run_window(
+            || {
+                let state = media_fixture(ColorScheme::Dark, true);
+                tracing::debug!(target: "tg_desktop_rs::perf", event = "fixture_ready");
+                (state, Task::none())
+            },
+            |state, message| match message {
+                app::Message::OpenChat(chat_id) => {
+                    let (_, template) = fixture_data();
+                    let mut entries =
+                        repeated_messages(&template, if chat_id == 2 { 5 } else { 75 }, false);
+                    if chat_id == 3 {
+                        for entry in &mut entries {
+                            entry.sender_id = Some(crate::domain::SenderId::User(35));
+                        }
+                    }
+                    drop(app::update(state, app::Message::OpenChat(chat_id)));
+                    drop(app::update(
+                        state,
+                        app::Message::BackendEvent(BackendEvent::ChatTextPermission {
+                            chat_id,
+                            allowed: true,
+                        }),
+                    ));
+                    app::visual_open_history(state, chat_id, entries, false)
+                }
+                message => app::visual_demo_update(state, message),
+            },
+            "tg-desktop-rs visual fixture",
+            scale,
+        );
+    }
     super::run_window(
         move || {
             let state = app::visual_fixture(
@@ -445,16 +713,15 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
                 return Task::none();
             }
             drop(app::update(state, app::Message::OpenChat(chat_id)));
-            app::update(
+            app::visual_open_history(
                 state,
-                app::Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
-                    chat_id,
-                    messages: repeated_messages(&template_messages, HISTORY_LENGTH, latin_only),
-                    has_older_messages: false,
-                }),
+                chat_id,
+                repeated_messages(&template_messages, HISTORY_LENGTH, latin_only),
+                false,
             )
         },
         "tg-desktop-rs performance fixture",
+        1.0,
     )
 }
 
@@ -624,13 +891,11 @@ fn measure_interactive_ui() {
             "switch" => {
                 let chat_id = if step % 2 == 0 { 2 } else { 1 };
                 drop(app::update(&mut state, app::Message::OpenChat(chat_id)));
-                drop(app::update(
+                drop(app::visual_open_history(
                     &mut state,
-                    app::Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
-                        chat_id,
-                        messages: switch_pages.next().unwrap(),
-                        has_older_messages: false,
-                    }),
+                    chat_id,
+                    switch_pages.next().unwrap(),
+                    false,
                 ));
             }
             "resize" => {

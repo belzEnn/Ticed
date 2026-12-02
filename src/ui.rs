@@ -29,6 +29,7 @@ pub fn run(backend: Adapter, scheme: ColorScheme) -> iced::Result {
         move || app::boot(backend.clone(), scheme),
         app::update,
         "tg-desktop-rs",
+        1.0,
     )
 }
 
@@ -36,6 +37,7 @@ fn run_window(
     boot: impl Fn() -> (app::State, iced::Task<app::Message>) + 'static,
     update: impl Fn(&mut app::State, app::Message) -> iced::Task<app::Message> + 'static,
     title: &'static str,
+    scale: f32,
 ) -> iced::Result {
     iced::application(boot, update, view)
         .title(move |_: &app::State| title.to_owned())
@@ -48,6 +50,7 @@ fn run_window(
         .subscription(app::subscription)
         .theme(|state: &app::State| theme::iced_theme(state.color_scheme()))
         .default_font(theme::typography::BODY_FONT)
+        .scale_factor(move |_| scale)
         .run()
 }
 
@@ -98,14 +101,15 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 .height(56)
                 .align_y(iced::Alignment::Center)
                 .padding(iced::Padding::ZERO.horizontal(inset))
-                .style(|theme| theme::appearance::surface_edge(theme, true)),
+                .style(theme::appearance::surface),
             );
         }
         let mut panes = row![
             sidebar::view(state, sidebar_width),
             Element::new(Divider {
                 dragging: state.sidebar_dragging(),
-                sidebar_width
+                sidebar_width,
+                dock,
             }),
             conversation.width(Fill).height(Fill),
         ]
@@ -185,9 +189,15 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
 
 fn workspace_columns(state: &app::State, width: f32) -> (f32, bool) {
     let sidebar = m::preferred_sidebar_width(width, state.sidebar_preferred());
-    let dock =
-        state.emoji_picker().is_some() && width >= 1280.0 && width - sidebar - 302.0 >= 600.0;
-    (sidebar, dock)
+    if state.emoji_picker().is_none() || width < 1280.0 {
+        return (sidebar, false);
+    }
+    let dock_limit = width - 902.0;
+    match state.sidebar_drag_dock() {
+        Some(true) => (sidebar.min(dock_limit), true),
+        Some(false) => (sidebar, false),
+        None => (sidebar, sidebar <= dock_limit),
+    }
 }
 
 fn account_menu(state: &app::State) -> Element<'_, app::Message> {
@@ -245,82 +255,62 @@ fn view(state: &app::State) -> Element<'_, app::Message> {
     .padding(m::SIGN_IN_PADDING)
     .spacing(m::GAP_SECTION);
 
-    match state.authorization_state() {
-        Some(AuthorizationState::WaitPhoneNumber) => {
-            content = content
-                .push(text("Enter your phone number with country code"))
-                .push(
-                    text_input("+123456789", state.phone())
-                        .size(15)
-                        .padding([10, 12])
-                        .style(theme::appearance::search)
-                        .on_input(app::Message::PhoneChanged)
-                        .on_submit(app::Message::SubmitPhone),
-                )
-                .push(
-                    button("Continue")
-                        .height(40)
-                        .width(Fill)
-                        .style(theme::appearance::primary_action)
-                        .on_press(app::Message::SubmitPhone),
-                );
-        }
-        Some(AuthorizationState::WaitCode) => {
-            content = content
-                .push(text("Enter the login code sent by Telegram"))
-                .push(
-                    text_input("Login code", state.code())
-                        .size(15)
-                        .padding([10, 12])
-                        .style(theme::appearance::search)
-                        .on_input(app::Message::CodeChanged)
-                        .on_submit(app::Message::SubmitCode),
-                )
-                .push(
-                    button("Continue")
-                        .height(40)
-                        .width(Fill)
-                        .style(theme::appearance::primary_action)
-                        .on_press(app::Message::SubmitCode),
-                );
-        }
-        Some(AuthorizationState::WaitPassword) => {
-            content = content
-                .push(text("Enter your two-step verification password"))
-                .push(
-                    text_input("Password", state.password())
-                        .size(15)
-                        .padding([10, 12])
-                        .style(theme::appearance::search)
-                        .on_input(app::Message::PasswordChanged)
-                        .secure(true)
-                        .on_submit(app::Message::SubmitPassword),
-                )
-                .push(
-                    button("Continue")
-                        .height(40)
-                        .width(Fill)
-                        .style(theme::appearance::primary_action)
-                        .on_press(app::Message::SubmitPassword),
-                );
-        }
-        Some(AuthorizationState::WaitRegistration) => {
-            content = content.push(text("Account registration is not supported yet."));
-        }
-        Some(AuthorizationState::WaitTdlibParameters) => {
-            content = content.push(text(
-                "Initializing Telegram. The login form will appear when ready.",
-            ));
-        }
-        Some(AuthorizationState::Closed) => {
-            content = content.push(text("Telegram connection closed"));
-        }
-        Some(state) => {
-            content = content.push(text(format!("Connecting: {}", state.as_str())));
-        }
-        None => {
-            content = content.push(text("Connecting to Telegram…"));
-        }
+    let pending = state.authorization_pending();
+    let input = match state.authorization_state() {
+        Some(AuthorizationState::WaitPhoneNumber) => Some((
+            "Enter your phone number with country code",
+            "+123456789",
+            state.phone(),
+            app::Message::PhoneChanged as fn(String) -> app::Message,
+            app::Message::SubmitPhone,
+            false,
+        )),
+        Some(AuthorizationState::WaitCode) => Some((
+            "Enter the login code sent by Telegram",
+            "Login code",
+            state.code(),
+            app::Message::CodeChanged as fn(String) -> app::Message,
+            app::Message::SubmitCode,
+            false,
+        )),
+        Some(AuthorizationState::WaitPassword) => Some((
+            "Enter your two-step verification password",
+            "Password",
+            state.password(),
+            app::Message::PasswordChanged as fn(String) -> app::Message,
+            app::Message::SubmitPassword,
+            true,
+        )),
+        _ => None,
+    };
+    if let Some((label, placeholder, value, change, submit, secure)) = input {
+        let submit = (!pending && !value.trim().is_empty()).then_some(submit);
+        let mut field = text_input(placeholder, value)
+            .size(15)
+            .padding([10, 12])
+            .style(theme::appearance::search)
+            .secure(secure)
+            .on_input_maybe((!pending).then_some(change))
+            .on_submit_maybe(submit.clone());
+        field = field.id("authorization");
+        content = content.push(text(label)).push(field).push(focus_button(
+            button(if pending { "Checking…" } else { "Continue" })
+                .height(40)
+                .width(Fill)
+                .style(theme::appearance::primary_action),
+            submit,
+            None,
+        ));
+    } else {
+        content = content.push(match state.authorization_state() {
+            Some(AuthorizationState::WaitRegistration) => {
+                text("Account registration is not supported yet.")
+            }
+            Some(AuthorizationState::WaitTdlibParameters) => text("Initializing Telegram…"),
+            Some(AuthorizationState::Closed) => text("Telegram connection closed"),
+            Some(stage) => text(format!("Connecting to Telegram · {}", stage.as_str())),
+            None => text("Connecting to Telegram…"),
+        });
     }
 
     if let Some(error) = state.authorization_error() {

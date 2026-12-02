@@ -2,6 +2,7 @@ use super::{
     controls::{Icon, icon_button},
     dates, delivery_mark,
     history::HistoryEvent,
+    labels,
 };
 use crate::app::{DocumentStatus, MediaViewerStatus};
 use crate::domain::{
@@ -115,7 +116,7 @@ pub(super) fn view<'a>(
     let outgoing = message.is_outgoing;
     let link = style.link;
     let mut body = column![].spacing(m::GAP_TINY);
-    if show_sender(chat, message, style.group) {
+    if show_sender(chat.kind, message, style.group) {
         body = body.push(
             text(&message.sender_name)
                 .size(ty::CAPTION)
@@ -149,16 +150,20 @@ pub(super) fn view<'a>(
         }
     }
     let check = outgoing_check_mark(message, chat.last_read_outbox_message_id);
-    let status = message.is_outgoing.then_some(message.send_status);
+    let status = (message.is_outgoing
+        && (!chat.is_saved_messages || message.send_status != SendStatus::Sent))
+        .then_some(message.send_status);
     let mut meta = (message.date > 0 || message.is_edited || status.is_some())
         .then(|| metadata(message, check, status, false));
     let mut padding = iced::Padding::from(m::MESSAGE_PADDING);
     if let Some(media) = &message.media {
+        let footer_width;
         if media.caption_above && !message.text.is_empty() {
             body = body.push(content.view(address, link));
         }
         let can_open = message.can_reference && !media.hidden && media.viewer.is_some();
         if let MediaKind::Voice { duration_seconds } = media.kind {
+            footer_width = 200.0;
             body = body.push(voice_row(
                 address,
                 duration_seconds,
@@ -166,6 +171,7 @@ pub(super) fn view<'a>(
                 voice_status,
             ));
         } else if let Some(document) = &media.document {
+            footer_width = DOCUMENT_WIDTH;
             body = body.push(document_row(
                 document,
                 address,
@@ -177,7 +183,7 @@ pub(super) fn view<'a>(
             ));
         } else {
             let bare = message.text.is_empty()
-                && !show_sender(chat, message, style.group)
+                && !show_sender(chat.kind, message, style.group)
                 && message.reply.is_none()
                 && message.forwarded_from.is_none()
                 && matches!(
@@ -189,6 +195,7 @@ pub(super) fn view<'a>(
             }
             let max_width = style.max_width - padding.x();
             let size = preview_size(media, max_width);
+            footer_width = size.width.max(72.0);
             let metadata_overlay = if bare
                 && size.width >= 106.0
                 && !matches!(status, Some(SendStatus::Failed(_)))
@@ -215,7 +222,7 @@ pub(super) fn view<'a>(
             body = body.extend(meta.map(|meta| {
                 container(meta)
                     .align_x(Horizontal::Right)
-                    .width(Fill)
+                    .width(footer_width)
                     .into()
             }));
         } else {
@@ -280,20 +287,20 @@ fn bubble_radius(group: Grouping, outgoing: bool) -> iced::border::Radius {
     }
 }
 
-fn show_sender(chat: &ChatSummary, message: &ChatMessage, group: Grouping) -> bool {
+fn show_sender(kind: ChatKind, message: &ChatMessage, group: Grouping) -> bool {
     !message.is_outgoing
-        && chat.kind != ChatKind::Private
+        && kind != ChatKind::Private
         && !group.previous
         && !message.sender_name.is_empty()
 }
 
-pub(super) fn video_preview_bounds(
-    chat: &ChatSummary,
+pub(super) fn visual_media_bounds(
+    kind: ChatKind,
     message: &ChatMessage,
     row: Layout<'_>,
 ) -> Option<Rectangle> {
     let media = message.media.as_ref()?;
-    let preview_index = usize::from(show_sender(chat, message, Grouping::default()))
+    let preview_index = usize::from(show_sender(kind, message, Grouping::default()))
         + usize::from(message.forwarded_from.is_some())
         + usize::from(message.reply.is_some())
         + usize::from(media.caption_above && !message.text.is_empty());
@@ -330,6 +337,8 @@ fn content_with_metadata<'a>(
         None => content,
     }
 }
+
+const DOCUMENT_WIDTH: f32 = 280.0;
 
 fn document_row(
     document: &Document,
@@ -388,14 +397,7 @@ fn document_row(
             }
         });
     let name = tooltip(
-        container(
-            text(document.name.as_ref())
-                .size(14)
-                .font(ty::HEADING_FONT)
-                .wrapping(text::Wrapping::None),
-        )
-        .width(Fill)
-        .clip(true),
+        labels::line(document.name.as_ref(), ty::HEADING_FONT, 14, 18.0, false),
         text(document.name.as_ref()).size(ty::PREVIEW),
         tooltip::Position::FollowCursor,
     )
@@ -424,7 +426,7 @@ fn document_row(
         icon_button(icon, label, 40, action, appearance::media_action),
         column![name, detail, progress].width(Fill),
     ]
-    .width(280)
+    .width(DOCUMENT_WIDTH)
     .spacing(10)
     .align_y(iced::Alignment::Center)
     .into()
@@ -635,27 +637,43 @@ fn metadata<'a>(
     on_media: bool,
 ) -> Element<'a, HistoryEvent> {
     let prefix = if message.is_edited { "edited " } else { "" };
-    let suffix = match (status, check) {
-        (Some(SendStatus::Sending), _) => " ◷",
-        (Some(SendStatus::Failed(_)), _) => " !",
-        (Some(SendStatus::Sent), Some("✓✓")) => " ✓✓",
-        (Some(SendStatus::Sent), Some("✓")) => " ✓",
+    let mark = match (status, check) {
+        (Some(SendStatus::Sending), _) => "◷",
+        (Some(SendStatus::Failed(_)), _) => "!",
+        (Some(SendStatus::Sent), Some("✓✓")) => "✓✓",
+        (Some(SendStatus::Sent), _) => "✓",
         _ => "",
     };
     let clock = dates::clock(message.date);
     let outgoing = message.is_outgoing;
-    let timestamp = text(format!("{prefix}{clock}{suffix}").trim().to_owned())
-        .size(ty::MESSAGE_METADATA)
-        .line_height(text::LineHeight::Absolute(iced::Pixels(16.0)))
-        .style(move |theme| {
-            if on_media {
-                text::Style {
-                    color: Some(Color::WHITE),
-                }
-            } else {
-                appearance::bubble_metadata(theme, outgoing)
+    let metadata_color = move |theme: &iced::Theme| {
+        if on_media {
+            text::Style {
+                color: Some(Color::WHITE),
             }
-        });
+        } else {
+            appearance::bubble_metadata(theme, outgoing)
+        }
+    };
+    let line_height = text::LineHeight::Absolute(iced::Pixels(16.0));
+    let mut timestamp = row![
+        text(format!("{prefix}{clock}").trim_end().to_owned())
+            .size(ty::MESSAGE_METADATA)
+            .line_height(line_height)
+            .style(metadata_color),
+    ]
+    .spacing(4)
+    .align_y(iced::Alignment::Center);
+    if status.is_some() {
+        timestamp = timestamp.push(
+            text(mark)
+                .size(ty::MESSAGE_METADATA)
+                .line_height(line_height)
+                .width(19)
+                .align_x(Horizontal::Right)
+                .style(metadata_color),
+        );
+    }
     if let Some(SendStatus::Failed(reason)) = status {
         column![
             timestamp,

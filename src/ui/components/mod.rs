@@ -3,13 +3,14 @@ pub(super) mod controls;
 mod dates;
 pub(super) mod emoji;
 pub(super) mod history;
+mod labels;
 pub(super) mod message;
 pub(super) mod overlay;
 pub(super) mod sidebar;
 
 use iced::{
     Element, Fill,
-    widget::{container, image, row, text},
+    widget::{container, image, row, rule, stack, text},
 };
 
 use crate::{app, domain::ChatSummary};
@@ -24,16 +25,13 @@ pub(super) fn chat_header<'a>(
     let title = chat.map_or("", chat_title);
     let title = row![]
         .extend(chat.map(|chat| sized_avatar(state, chat, 32)))
-        .push(
-            container(
-                text(title)
-                    .size(ty::CHAT_TITLE)
-                    .font(ty::HEADING_FONT)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(Fill)
-            .clip(true),
-        )
+        .push(labels::line(
+            title,
+            ty::HEADING_FONT,
+            ty::CHAT_TITLE,
+            21.0,
+            false,
+        ))
         .align_y(iced::Alignment::Center)
         .spacing(m::GAP)
         .width(Fill);
@@ -46,12 +44,31 @@ pub(super) fn chat_header<'a>(
             appearance::toolbar_action,
         )
     });
-    container(row![title].extend(search).align_y(iced::Alignment::Center))
+    let header = container(row![title].extend(search).align_y(iced::Alignment::Center))
         .width(Fill)
         .center_y(m::HEADER_HEIGHT)
-        .style(|theme| appearance::surface_edge(theme, false))
+        .style(appearance::surface)
         .padding(iced::Padding::ZERO.left(inset).right(inset))
-        .into()
+        .into();
+    surface_edge(header, false)
+}
+
+pub(super) fn surface_edge(
+    content: Element<'_, app::Message>,
+    top: bool,
+) -> Element<'_, app::Message> {
+    stack![
+        content,
+        container(rule::horizontal(1).style(appearance::divider))
+            .width(Fill)
+            .height(Fill)
+            .align_y(if top {
+                iced::alignment::Vertical::Top
+            } else {
+                iced::alignment::Vertical::Bottom
+            }),
+    ]
+    .into()
 }
 
 fn chat_avatar<'a>(state: &app::State, chat: &ChatSummary) -> Element<'a, app::Message> {

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use super::{
     chat_avatar, chat_title,
     controls::{Icon, focus_button, icon_button},
-    dates, delivery_mark,
+    dates, delivery_mark, labels,
 };
 
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
@@ -43,6 +43,10 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
         chats = chats.push(text("Loading chats…").style(appearance::muted_text));
     }
     let list = scrollable(chats)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new().width(10).scroller_width(4),
+        ))
+        .style(appearance::scrollbar)
         .height(Length::Fill)
         .id(app::CHAT_LIST_SCROLL_ID)
         .on_scroll(|viewport| {
@@ -455,16 +459,13 @@ fn chat_row<'a>(
             .style(appearance::popup)
             .into()
         }))
-        .push(
-            container(
-                text(chat_title(chat))
-                    .size(ty::ROW_TITLE)
-                    .font(ty::HEADING_FONT)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(Fill)
-            .clip(true),
-        )
+        .push(labels::line(
+            chat_title(chat),
+            ty::HEADING_FONT,
+            ty::ROW_TITLE,
+            19.0,
+            false,
+        ))
         .align_y(iced::Alignment::Center)
         .spacing(m::GAP_INLINE);
     let mark = chat
@@ -485,16 +486,9 @@ fn chat_row<'a>(
         }
         heading = heading.push(time);
     }
-    let mut preview = text(preview)
-        .size(ty::PREVIEW)
-        .width(Fill)
-        .wrapping(text::Wrapping::None);
-    if enabled {
-        preview = preview.style(appearance::muted_text);
-    }
-    let preview = container(preview).width(Fill).clip(true);
+    let preview = labels::line(preview, ty::BODY_FONT, ty::PREVIEW, 17.0, enabled);
     let details: Element<'_, _> = if chat.unread_count == 0 {
-        preview.into()
+        preview
     } else {
         row![preview, unread_badge(chat.unread_count),]
             .align_y(iced::Alignment::Center)

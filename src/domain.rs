@@ -98,6 +98,7 @@ pub enum BackendEvent {
     /// The requested chat history was loaded.
     ChatHistoryLoaded {
         chat_id: i64,
+        request_id: u64,
         messages: Vec<ChatMessage>,
         has_older_messages: bool,
     },
@@ -219,6 +220,7 @@ pub enum BackendEvent {
     /// A chat history request failed with a safe-to-display message.
     ChatHistoryError {
         chat_id: i64,
+        request_id: u64,
         message: String,
     },
 }

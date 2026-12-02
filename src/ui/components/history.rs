@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{controls::Icon, dates, message};
+use super::{
+    controls::{Icon, focus_button},
+    dates, message,
+};
 use crate::ui::theme::{appearance, colors, metrics as m};
 use crate::{
     app::{self, HistoryScrollDirection},
@@ -16,7 +19,7 @@ use iced::{
         widget::{Id, Operation, Tree, operation, tree},
     },
     mouse,
-    widget::{Column, center, column, container, row, rule, scrollable, space, text},
+    widget::{Column, button, center, column, container, row, rule, scrollable, space, text},
     window,
 };
 
@@ -81,6 +84,7 @@ pub(super) enum HistoryEvent {
     OpenMedia(MessageAddress),
     StopVoice(MessageAddress),
     GoToReply(MessageAddress),
+    Retry,
     OpenLink(MessageAddress, usize),
     DownloadDocument(MessageAddress),
     CancelDocument(MessageAddress),
@@ -241,7 +245,19 @@ impl<'a> HistorySource<'a> {
             return None;
         }
         if let Some(error) = self.state.history_error() {
-            Some(text(error).style(appearance::error_text).into())
+            Some(
+                row![
+                    text(error).size(13).style(appearance::error_text),
+                    focus_button(
+                        button("Retry").style(appearance::toolbar_action),
+                        Some(HistoryEvent::Retry),
+                        None
+                    ),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            )
         } else if self.state.history_loading() {
             Some(
                 text("Loading messages…")
@@ -525,12 +541,17 @@ impl<'a> History<'a> {
             .width(iced::Fill)
             .padding(iced::Padding::new(padding).horizontal(lane_inset));
         self.content = scrollable(history)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(10).scroller_width(4),
+            ))
+            .style(appearance::scrollbar)
             .width(iced::Fill)
             .id(app::CHAT_HISTORY_SCROLL_ID)
             .height(iced::Shrink)
             .into();
         self.visible = Some(VisibleHistory {
             chat_id: source.chat.id,
+            kind: source.chat.kind,
             after: source.state.read_after(source.chat),
             first_message: 1 + usize::from(has_status),
             messages: &messages[start..end],
@@ -608,6 +629,7 @@ fn measure_height(
 
 struct VisibleHistory<'a> {
     chat_id: i64,
+    kind: ChatKind,
     after: Option<i64>,
     first_message: usize,
     messages: &'a [ChatMessage],
@@ -659,21 +681,23 @@ impl VisibleHistory<'_> {
         scroll_y: f32,
     ) -> Vec<MediaSource> {
         let mut sources = Vec::new();
-        for (message, row) in self
+        let translation = Vector::new(0.0, scroll_y);
+        for (entry, row) in self
             .messages
             .iter()
             .zip(content.children().skip(self.first_message))
         {
-            let bounds = message_bounds(row) - Vector::new(0.0, scroll_y);
-            if bounds.y >= viewport.y + viewport.height {
+            if row.bounds().y - scroll_y >= viewport.y + viewport.height {
                 break;
             }
-            if bounds.y + bounds.height > viewport.y
-                && let Some(source) = message
-                    .media
-                    .as_ref()
-                    .and_then(|media| media.source.as_ref())
+            if let Some(source) = entry
+                .media
+                .as_ref()
+                .filter(|media| !media.hidden)
+                .and_then(|media| media.source.as_ref())
                 && !sources.contains(source)
+                && message::visual_media_bounds(self.kind, entry, message_row(row))
+                    .is_some_and(|bounds| (bounds - translation).intersection(&viewport).is_some())
             {
                 sources.push(source.clone());
                 if sources.len() == MEDIA_VISIBLE_LIMIT {
@@ -686,7 +710,6 @@ impl VisibleHistory<'_> {
 
     fn visible_video(
         &self,
-        chat: &ChatSummary,
         content: Layout<'_>,
         viewport: Rectangle,
         scroll_y: f32,
@@ -699,7 +722,7 @@ impl VisibleHistory<'_> {
             .filter_map(|(entry, row)| {
                 let source = entry.media.as_ref()?.video?;
                 let bounds =
-                    message::video_preview_bounds(chat, entry, message_row(row))? - translation;
+                    message::visual_media_bounds(self.kind, entry, message_row(row))? - translation;
                 bounds.intersection(&viewport)?;
                 Some(((entry.id, source), (bounds.center_y() - center).abs()))
             })
@@ -1124,6 +1147,7 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
             HistoryEvent::StopVoice(address) => app::Message::StopVoice(address),
             HistoryEvent::GoToReply(address) => app::Message::GoToReply(address),
+            HistoryEvent::Retry => app::Message::RetryHistory,
             HistoryEvent::OpenLink(address, index) => app::Message::OpenLink(address, index),
             HistoryEvent::DownloadDocument(address) => app::Message::DownloadDocument(address),
             HistoryEvent::CancelDocument(address) => app::Message::CancelDocument(address),
@@ -1224,9 +1248,10 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             && let Some(content) = layout.children().next()
         {
             let target = if source.state.media_viewer().is_none() {
-                layout.bounds().intersection(viewport).and_then(|visible| {
-                    rows.visible_video(source.chat, content, visible, scroll.value.y)
-                })
+                layout
+                    .bounds()
+                    .intersection(viewport)
+                    .and_then(|visible| rows.visible_video(content, visible, scroll.value.y))
             } else {
                 None
             };
@@ -1745,29 +1770,32 @@ mod tests {
         let content = Layout::new(&layout);
         let history = VisibleHistory {
             chat_id: chat.id,
+            kind: chat.kind,
             after: None,
             first_message: 0,
             messages: &messages,
         };
         let viewport = Rectangle::with_size(Size::new(360.0, 60.0));
-        let first = message::video_preview_bounds(&chat, &messages[0], content.child(0)).unwrap();
-        let second = message::video_preview_bounds(&chat, &messages[1], content.child(1)).unwrap();
+        let first =
+            message::visual_media_bounds(chat.kind, &messages[0], content.child(0)).unwrap();
+        let second =
+            message::visual_media_bounds(chat.kind, &messages[1], content.child(1)).unwrap();
         assert!(first.y > viewport.height);
-        assert_eq!(history.visible_video(&chat, content, viewport, 0.0), None);
+        assert_eq!(history.visible_video(content, viewport, 0.0), None);
         assert_eq!(
             history
-                .visible_video(&chat, content, viewport, first.y)
+                .visible_video(content, viewport, first.y)
                 .map(|(id, _)| id),
             Some(1)
         );
         assert_eq!(
             history
-                .visible_video(&chat, content, viewport, second.y)
+                .visible_video(content, viewport, second.y)
                 .map(|(id, _)| id),
             Some(2)
         );
         assert_eq!(
-            history.visible_video(&chat, content, viewport, second.y + second.height),
+            history.visible_video(content, viewport, second.y + second.height),
             None
         );
         let mut events = Vec::new();
@@ -1836,12 +1864,18 @@ mod tests {
             reply: None,
             forwarded_from: None,
         });
+        let thumbnail = |height| {
+            container(container(iced::widget::column![
+                space().width(60).height(height)
+            ]))
+            .width(Fill)
+        };
         let body = iced::widget::column![
             space().height(20),
-            space().height(60),
-            space().height(60),
-            space().height(40),
-            space().height(100),
+            thumbnail(60),
+            thumbnail(60),
+            thumbnail(40),
+            thumbnail(100),
         ]
         .width(Fill);
         let mut history = History {
@@ -1851,6 +1885,7 @@ mod tests {
                 .into(),
             visible: Some(VisibleHistory {
                 chat_id: 17,
+                kind: ChatKind::Private,
                 after: Some(0),
                 first_message: 1,
                 messages: &messages,

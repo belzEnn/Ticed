@@ -1,6 +1,6 @@
 use iced::{
     Border, Color, Theme,
-    widget::{button, container, rule, text, text_editor, text_input},
+    widget::{button, container, rule, scrollable, text, text_editor, text_input},
 };
 
 use super::{colors, metrics};
@@ -65,6 +65,18 @@ pub(in crate::ui) fn border_color(theme: &Theme) -> Color {
     shade(theme, colors::LIGHT_BORDER, colors::DARK_BORDER)
 }
 
+pub(in crate::ui) fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let mut style = scrollable::default(theme, status);
+    let grip = shade(theme, rgb(0x788D91), rgb(0x657782));
+    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+        rail.background = None;
+        rail.border = Border::default();
+        rail.scroller.background = grip.into();
+        rail.scroller.border = Border::default().rounded(3.0);
+    }
+    style
+}
+
 pub(in crate::ui) fn divider(theme: &Theme) -> rule::Style {
     rule::Style {
         color: border_color(theme),
@@ -97,16 +109,6 @@ pub(in crate::ui) fn conversation(theme: &Theme) -> container::Style {
         colors::LIGHT_CONVERSATION,
         colors::DARK_CONVERSATION,
     ))
-}
-
-pub(in crate::ui) fn surface_edge(theme: &Theme, top: bool) -> container::Style {
-    surface(theme)
-        .border(Border::default())
-        .shadow(iced::Shadow {
-            color: border_color(theme),
-            offset: iced::Vector::new(0.0, if top { -1.0 } else { 1.0 }),
-            blur_radius: 0.0,
-        })
 }
 
 pub(in crate::ui) fn avatar(_: &Theme, chat_id: i64, size: u32) -> container::Style {

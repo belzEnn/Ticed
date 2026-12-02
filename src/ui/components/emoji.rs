@@ -7,7 +7,7 @@ use iced::{
 use crate::app::{self, EmojiCategory, Message};
 
 use super::super::theme::{appearance, typography as ty};
-use super::controls::{Icon, focus_button, grid_button, icon_button};
+use super::controls::{Icon, focus_button, grid_button, icon_button, popup_surface};
 
 struct Emoji {
     glyph: &'static str,
@@ -380,7 +380,7 @@ pub(in crate::ui) fn view(state: &app::State, width: f32, height: f32) -> Elemen
         Some(Message::CloseEmoji),
         appearance::toolbar_action,
     );
-    container(
+    let content = container(
         column![
             row![
                 text("Emoji").size(16).font(ty::HEADING_FONT).width(Fill),
@@ -405,6 +405,8 @@ pub(in crate::ui) fn view(state: &app::State, width: f32, height: f32) -> Elemen
     .width(width)
     .height(height)
     .padding(10)
-    .style(appearance::popup)
-    .into()
+    .into();
+    let animation =
+        (!state.reduce_motion()).then_some((picker.opened, std::time::Duration::from_millis(175)));
+    popup_surface(content, animation, 8.0)
 }

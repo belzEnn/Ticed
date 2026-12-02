@@ -145,13 +145,14 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
             .align_y(iced::alignment::Vertical::Bottom),
         );
     }
-    container(conversation.spacing(m::GAP))
-        .style(|theme| appearance::surface_edge(theme, true))
+    let content = container(conversation.spacing(m::GAP))
+        .style(appearance::surface)
         .padding(
             iced::Padding::new(f32::from(m::COMPOSER_PADDING))
                 .left(inset)
                 .right(inset),
         )
         .width(Fill)
-        .into()
+        .into();
+    super::surface_edge(content, true)
 }

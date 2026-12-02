@@ -145,6 +145,7 @@ pub(in crate::ui) fn icon_button<'a, Message: Clone + 'a>(
 pub(in crate::ui) struct Divider {
     pub dragging: bool,
     pub sidebar_width: f32,
+    pub dock: bool,
 }
 
 impl Divider {
@@ -243,6 +244,7 @@ impl Widget<app::Message, Theme, Renderer> for Divider {
                     app::Message::StartSidebarDrag {
                         origin: position.x,
                         width: self.sidebar_width,
+                        dock: self.dock,
                     }
                 }
             }
@@ -592,5 +594,163 @@ impl Widget<app::Message, Theme, Renderer> for InteractionGate<'_> {
                 viewport,
             );
         }
+    }
+}
+
+pub(super) fn popup_surface<'a>(
+    content: Element<'a, app::Message>,
+    animation: Option<(iced::time::Instant, Duration)>,
+    rise: f32,
+) -> Element<'a, app::Message> {
+    Element::new(PopupSurface {
+        content,
+        animation,
+        rise,
+    })
+}
+
+struct PopupSurface<'a> {
+    content: Element<'a, app::Message>,
+    animation: Option<(iced::time::Instant, Duration)>,
+    rise: f32,
+}
+
+impl Widget<app::Message, Theme, Renderer> for PopupSurface<'_> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        let Some(clip) = viewport.intersection(&layout.bounds()) else {
+            return;
+        };
+        let progress = self.animation.map_or(1.0, |(started, duration)| {
+            let normalized = (iced::time::Instant::now()
+                .saturating_duration_since(started)
+                .as_secs_f32()
+                / duration.as_secs_f32())
+            .clamp(0.0, 1.0);
+            1.0 - (1.0 - normalized).powi(3)
+        });
+        let bounds = layout.bounds();
+        let panel = appearance::popup(theme);
+        renderer.with_layer(clip, |renderer| {
+            if let Some(iced::Background::Color(color)) = panel.background {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: panel.border,
+                        ..renderer::Quad::default()
+                    },
+                    color,
+                );
+                if progress < 1.0 {
+                    let shift = iced::Vector::new(0.0, self.rise * (1.0 - progress));
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: bounds + shift,
+                            border: panel.border,
+                            ..renderer::Quad::default()
+                        },
+                        theme.palette().primary.scale_alpha(0.08 * (1.0 - progress)),
+                    );
+                }
+            }
+            self.content
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        });
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, app::Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            && self
+                .animation
+                .is_some_and(|(started, duration)| *now < started + duration)
+        {
+            shell.request_redraw();
+        }
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'a, app::Message, Theme, Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
     }
 }
