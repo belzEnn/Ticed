@@ -1,6 +1,6 @@
 use iced::{
     Border, Color, Theme,
-    widget::{button, container, text, text_editor, text_input},
+    widget::{button, container, rule, text, text_editor, text_input},
 };
 
 use super::{colors, metrics};
@@ -43,7 +43,7 @@ fn input_background(theme: &Theme) -> Color {
     shade(theme, rgb(0xEEF3F3), rgb(0x151D25))
 }
 
-fn focus_color(theme: &Theme) -> Color {
+pub(in crate::ui) fn focus_color(theme: &Theme) -> Color {
     shade(theme, theme.palette().primary, rgb(0x99EBD6))
 }
 
@@ -124,7 +124,11 @@ pub(in crate::ui) fn badge(theme: &Theme) -> container::Style {
         .border(Border::default().rounded(metrics::BADGE_RADIUS))
 }
 
-pub(in crate::ui) fn bubble(theme: &Theme, outgoing: bool) -> container::Style {
+pub(in crate::ui) fn bubble(
+    theme: &Theme,
+    outgoing: bool,
+    radius: iced::border::Radius,
+) -> container::Style {
     let style = if outgoing {
         container::Style::default().background(shade(
             theme,
@@ -134,7 +138,36 @@ pub(in crate::ui) fn bubble(theme: &Theme, outgoing: bool) -> container::Style {
     } else {
         container::Style::default().background(shade(theme, Color::WHITE, colors::DARK_INCOMING))
     };
-    style.border(Border::default().rounded(metrics::BUBBLE_RADIUS))
+    style.border(Border::default().rounded(radius))
+}
+
+pub(in crate::ui) fn bubble_metadata(theme: &Theme, outgoing: bool) -> text::Style {
+    if outgoing {
+        text::Style {
+            color: Some(shade(theme, rgb(0x41635B), rgb(0xB5CCC5))),
+        }
+    } else {
+        muted_text(theme)
+    }
+}
+
+pub(in crate::ui) fn accent_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme.palette().primary),
+    }
+}
+
+pub(in crate::ui) fn unread_rule(theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: theme.palette().primary.scale_alpha(0.4),
+        ..rule::default(theme)
+    }
+}
+
+pub(in crate::ui) fn date_chip(theme: &Theme) -> container::Style {
+    container::Style::default()
+        .background(shade(theme, rgb(0xDEE9E8), rgb(0x253039)))
+        .border(Border::default().rounded(12.0))
 }
 
 pub(in crate::ui) fn quote(theme: &Theme) -> container::Style {

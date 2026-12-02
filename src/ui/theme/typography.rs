@@ -11,7 +11,7 @@ pub(crate) const HEADING_FONT: Font = Font {
     ..BODY_FONT
 };
 pub(crate) const MESSAGE_SIZE: u32 = 15;
-pub(crate) const MESSAGE_METADATA: u32 = 13;
-pub(crate) const DIALOG_METADATA: u32 = 11;
+pub(crate) const MESSAGE_METADATA: u32 = 12;
+pub(crate) const DIALOG_METADATA: u32 = 12;
 pub(crate) const ROW_TITLE: u32 = 14;
-pub(crate) const MESSAGE_LINE_HEIGHT: LineHeight = LineHeight::Relative(1.24);
+pub(crate) const MESSAGE_LINE_HEIGHT: LineHeight = LineHeight::Absolute(iced::Pixels(20.0));

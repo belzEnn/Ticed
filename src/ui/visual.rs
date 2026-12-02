@@ -76,7 +76,7 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
         let first = state.messages().len() - rendered;
         let outgoing = messages.child(1 + outgoing_index - first).child(0).bounds();
         let short_bubble = messages.child(rendered).child(0).bounds();
-        assert!((34.0..=40.0).contains(&short_bubble.height));
+        assert!((31.0..=34.0).contains(&short_bubble.height));
         assert_eq!(
             outgoing.x + outgoing.width + m::lane_inset(history.width),
             history.x + history.width,
@@ -283,6 +283,7 @@ fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
     .enumerate()
     .map(|(index, (title, preview, unread_count))| ChatSummary {
         id: index as i64 + 1,
+        is_saved_messages: false,
         kind: crate::domain::ChatKind::Private,
         title: title.into(),
         avatar_file_id: None,
@@ -355,6 +356,7 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         id,
         date: 1_761_819_240 + id as i32 * 60,
         sender_name: sender.into(),
+        sender_id: None,
         text: content.into(),
         links: Box::default(),
         text_runs: Box::default(),

@@ -1,8 +1,8 @@
-use super::{delivery_mark, history::HistoryEvent, time_label};
+use super::{dates, delivery_mark, history::HistoryEvent};
 use crate::app::{DocumentStatus, MediaViewerStatus};
 use crate::domain::{
-    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MediaViewProgress, MessageAddress,
-    MessageLink, SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
+    ChatKind, ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MediaViewProgress,
+    MessageAddress, MessageLink, SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
@@ -17,15 +17,29 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
+#[derive(Clone, Copy, Default, Hash)]
+pub(super) struct Grouping {
+    pub previous: bool,
+    pub next: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RowStyle {
+    pub link: Color,
+    pub group: Grouping,
+    pub max_width: f32,
+}
+
 pub(super) fn layout_signature(
     chat: &ChatSummary,
     message: &ChatMessage,
-    grouped: bool,
+    group: Grouping,
     document_status: Option<DocumentStatus>,
     voice_status: Option<MediaViewerStatus>,
 ) -> u64 {
     let mut hash = DefaultHasher::new();
-    grouped.hash(&mut hash);
+    group.hash(&mut hash);
+    std::mem::discriminant(&chat.kind).hash(&mut hash);
     chat.last_read_outbox_message_id.is_some().hash(&mut hash);
     message.sender_name.hash(&mut hash);
     message.text.hash(&mut hash);
@@ -72,8 +86,7 @@ pub(super) fn layout_signature(
 pub(super) fn view<'a>(
     chat: &ChatSummary,
     message: &'a ChatMessage,
-    link: Color,
-    grouped: bool,
+    style: RowStyle,
     preview: Option<&image::Handle>,
     document_status: Option<DocumentStatus>,
     voice_status: Option<MediaViewerStatus>,
@@ -93,8 +106,9 @@ pub(super) fn view<'a>(
         Content::Placeholder(&message.text)
     };
     let outgoing = message.is_outgoing;
+    let link = style.link;
     let mut body = column![].spacing(m::GAP_TINY);
-    if show_sender(chat, message) {
+    if show_sender(chat, message, style.group) {
         body = body.push(
             text(&message.sender_name)
                 .size(ty::CAPTION)
@@ -102,15 +116,30 @@ pub(super) fn view<'a>(
         );
     }
     if let Some(origin) = &message.forwarded_from {
-        body = body.push(
-            text(format!("Forwarded from {origin}"))
+        body = body.push(column![
+            text("Forwarded from")
                 .size(ty::CAPTION)
                 .style(appearance::muted_text),
-        );
+            text(origin.as_ref())
+                .size(ty::PREVIEW)
+                .font(ty::HEADING_FONT),
+        ]);
     }
     if let Some(reply) = &message.reply {
         let (sender, snippet) = reply_text(reply);
-        body = body.push(reply_preview(sender, snippet, iced::Shrink));
+        let preview = reply_preview(sender, snippet, iced::Shrink);
+        if reply.chat_id == address.chat_id && reply.message_id > 0 && reply.preview.is_some() {
+            body = body.push(
+                mouse_area(preview)
+                    .on_press(HistoryEvent::GoToReply(MessageAddress {
+                        chat_id: reply.chat_id,
+                        message_id: reply.message_id,
+                    }))
+                    .interaction(mouse::Interaction::Pointer),
+            );
+        } else {
+            body = body.push(preview);
+        }
     }
     let check = outgoing_check_mark(message, chat.last_read_outbox_message_id);
     let status = message.is_outgoing.then_some(message.send_status);
@@ -158,10 +187,11 @@ pub(super) fn view<'a>(
     } else {
         body = body.push(content_with_metadata(content.view(address, link), meta));
     }
+    let radius = bubble_radius(style.group, outgoing);
     let bubble = container(body)
-        .style(move |theme| appearance::bubble(theme, outgoing))
+        .style(move |theme| appearance::bubble(theme, outgoing, radius))
         .padding(m::MESSAGE_PADDING)
-        .max_width(m::MESSAGE_MAX_WIDTH);
+        .max_width(style.max_width);
     let bubble = if message.can_reference {
         let area = mouse_area(bubble).on_right_press(HistoryEvent::OpenMenu {
             chat_id: address.chat_id,
@@ -186,7 +216,7 @@ pub(super) fn view<'a>(
         Horizontal::Left
     };
     // Each message owns one variable-height child in the history column.
-    let gap = if grouped {
+    let gap = if style.group.previous {
         m::MESSAGE_GROUP_GAP
     } else {
         m::MESSAGE_GAP
@@ -198,9 +228,25 @@ pub(super) fn view<'a>(
         .into()
 }
 
-fn show_sender(chat: &ChatSummary, message: &ChatMessage) -> bool {
+fn bubble_radius(group: Grouping, outgoing: bool) -> iced::border::Radius {
+    let large = m::BUBBLE_RADIUS;
+    let top = if group.previous { 5.0 } else { large };
+    let bottom = if group.next { 5.0 } else { large };
+    if outgoing {
+        iced::border::radius(large)
+            .top_right(top)
+            .bottom_right(bottom)
+    } else {
+        iced::border::radius(large)
+            .top_left(top)
+            .bottom_left(bottom)
+    }
+}
+
+fn show_sender(chat: &ChatSummary, message: &ChatMessage, group: Grouping) -> bool {
     !message.is_outgoing
-        && chat.last_read_outbox_message_id.is_none()
+        && chat.kind != ChatKind::Private
+        && !group.previous
         && !message.sender_name.is_empty()
 }
 
@@ -210,7 +256,7 @@ pub(super) fn video_preview_bounds(
     row: Layout<'_>,
 ) -> Option<Rectangle> {
     let media = message.media.as_ref()?;
-    let preview_index = usize::from(show_sender(chat, message))
+    let preview_index = usize::from(show_sender(chat, message, Grouping::default()))
         + usize::from(message.forwarded_from.is_some())
         + usize::from(message.reply.is_some())
         + usize::from(media.caption_above && !message.text.is_empty());
@@ -227,9 +273,10 @@ fn content_with_metadata<'a>(
 ) -> Element<'a, HistoryEvent> {
     match metadata {
         Some(metadata) => row![content, metadata]
-            .spacing(m::GAP_INLINE)
+            .spacing(m::GAP)
             .align_y(iced::alignment::Vertical::Bottom)
             .wrap()
+            .align_x(Horizontal::Right)
             .vertical_spacing(m::GAP_TINY)
             .into(),
         None => content,
@@ -416,15 +463,18 @@ fn metadata<'a>(
 ) -> Element<'a, HistoryEvent> {
     let prefix = if message.is_edited { "edited " } else { "" };
     let suffix = match (status, check) {
-        (Some(SendStatus::Sending), _) => " Sending…",
+        (Some(SendStatus::Sending), _) => " ◷",
+        (Some(SendStatus::Failed(_)), _) => " !",
         (Some(SendStatus::Sent), Some("✓✓")) => " ✓✓",
-        (Some(SendStatus::Sent), _) => " ✓",
+        (Some(SendStatus::Sent), Some("✓")) => " ✓",
         _ => "",
     };
-    let date = (message.date > 0).then_some(message.date);
-    let timestamp = text(time_label(date, prefix, suffix))
+    let clock = dates::clock(message.date);
+    let outgoing = message.is_outgoing;
+    let timestamp = text(format!("{prefix}{clock}{suffix}").trim().to_owned())
         .size(ty::MESSAGE_METADATA)
-        .style(appearance::muted_text);
+        .line_height(text::LineHeight::Absolute(iced::Pixels(16.0)))
+        .style(move |theme| appearance::bubble_metadata(theme, outgoing));
     if let Some(SendStatus::Failed(reason)) = status {
         column![
             timestamp,
@@ -645,6 +695,7 @@ mod tests {
 
         let chat = ChatSummary {
             id: 1,
+            is_saved_messages: false,
             kind: ChatKind::Private,
             title: "Chat".into(),
             avatar_file_id: None,
@@ -662,6 +713,7 @@ mod tests {
             id: 7,
             date: 0,
             sender_name: String::new(),
+            sender_id: None,
             text: "A caption outside the Stop button".into(),
             links: Box::default(),
             text_runs: Box::default(),
@@ -693,8 +745,11 @@ mod tests {
         let mut row = view(
             &chat,
             &message,
-            Color::BLACK,
-            false,
+            RowStyle {
+                link: Color::BLACK,
+                group: Grouping::default(),
+                max_width: 400.0,
+            },
             None,
             None,
             Some(status),
@@ -808,6 +863,7 @@ mod tests {
             id: 42,
             date: 0,
             sender_name: "You".into(),
+            sender_id: None,
             text: "Hello".into(),
             links: Box::default(),
             text_runs: Box::default(),

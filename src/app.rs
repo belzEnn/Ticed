@@ -60,6 +60,10 @@ pub(crate) struct State {
     web_link_pending: bool,
     link_error: Option<&'static str>,
     history_location: Option<HistoryLocation>,
+    history_highlight: Option<(MessageAddress, Instant)>,
+    unread_snapshot: Option<i64>,
+    jump_to_latest: bool,
+    reference_timestamp: i32,
     open_chat_id: Option<i64>,
     open_chat_can_send_text: bool,
     open_chat_summary: Option<ChatSummary>,
@@ -390,6 +394,8 @@ pub(crate) enum Message {
         message_id: Option<i64>,
     },
     HistoryScrolled(HistoryViewport),
+    JumpToLatest,
+    GoToReply(MessageAddress),
     VisibleChatAvatarsChanged(Vec<i32>),
     VisibleMediaChanged {
         chat_id: i64,
@@ -498,6 +504,10 @@ pub(crate) fn boot(
         web_link_pending: false,
         link_error: None,
         history_location: None,
+        history_highlight: None,
+        unread_snapshot: None,
+        jump_to_latest: false,
+        reference_timestamp: current_unix_timestamp(),
         open_chat_id: None,
         open_chat_can_send_text: false,
         open_chat_summary: None,
@@ -1025,6 +1035,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         replace_history_window(state, messages);
                         state.has_older_messages = has_older;
                         state.has_newer_messages = has_newer;
+                        state.history_highlight = Some((request.address, Instant::now()));
                         state.history_viewport = None;
                         state.history_end_revision = state.history_end_revision.wrapping_add(1);
                         return refresh_reply_previews(state);
@@ -1354,6 +1365,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::OpenChat(chat_id) => {
             state.search = None;
+            state.reference_timestamp = current_unix_timestamp();
             return open_conversation(state, chat_id, None);
         }
         Message::OpenSearch(scope) => {
@@ -1435,6 +1447,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.window_focused = focused;
             if focused {
                 state.history_read.failed_through = 0;
+                state.reference_timestamp = current_unix_timestamp();
             } else {
                 state.history_read.viewed_through = 0;
                 state.message_menu = None;
@@ -1731,9 +1744,35 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.video.next_frame = Some(now + VIDEO_FRAME_INTERVAL);
             }
         }
+        Message::JumpToLatest => {
+            if let Some(chat_id) = state.open_chat_id {
+                state.jump_to_latest = false;
+                state.history_highlight = None;
+                if state.has_newer_messages || state.history_location.is_some() {
+                    return open_conversation(state, chat_id, None);
+                }
+                state.history_end_revision = state.history_end_revision.wrapping_add(1);
+            }
+        }
+        Message::GoToReply(address) => {
+            if state.open_chat_id == Some(address.chat_id) && address.message_id > 0 {
+                if state
+                    .messages
+                    .iter()
+                    .any(|message| message.id == address.message_id)
+                {
+                    state.history_highlight = Some((address, Instant::now()));
+                    state.history_end_revision = state.history_end_revision.wrapping_add(1);
+                } else {
+                    return open_conversation(state, address.chat_id, Some(address.message_id));
+                }
+            }
+        }
         Message::HistoryScrolled(viewport) => {
             if state.open_chat_id == Some(viewport.chat_id) {
                 state.history_viewport = Some(viewport);
+                state.jump_to_latest =
+                    viewport.remaining_y > if state.jump_to_latest { 48.0 } else { 96.0 };
                 if viewport.direction.is_some() {
                     tracing::debug!(target: "tg_desktop_rs::perf", event = "scroll_applied");
                     state.message_menu = None;
@@ -2054,6 +2093,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     id: message_id,
                     date: current_unix_timestamp(),
                     sender_name: "You".into(),
+                    sender_id: None,
                     text: text.clone(),
                     links: Box::default(),
                     text_runs: Box::default(),
@@ -2440,6 +2480,13 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
         state.open_chat_summary = state.chat(chat_id).cloned();
         state.open_chat_id = Some(chat_id);
+        state.history_highlight = None;
+        state.unread_snapshot = state
+            .open_chat_summary
+            .as_ref()
+            .filter(|chat| chat.unread_count > 0 && chat.last_read_inbox_message_id > 0)
+            .map(|chat| chat.last_read_inbox_message_id);
+        state.jump_to_latest = false;
         state.retry_history_on_failure = false;
         state.open_chat_can_send_text = false;
         state.history_read = HistoryRead::default();
@@ -2475,6 +2522,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
     }
     state.history_request = None;
     state.history_failed = None;
+    state.history_highlight = None;
     state.history_location = message_id.map(|message_id| HistoryLocation {
         address: MessageAddress {
             chat_id,
@@ -3349,7 +3397,9 @@ fn insert_live_message(state: &mut State, message: ChatMessage) {
 fn current_unix_timestamp() -> i32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i32)
+        .map_or(0, |duration| {
+            i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
+        })
 }
 
 impl State {
@@ -3562,6 +3612,33 @@ impl State {
     pub(crate) fn history_error(&self) -> Option<&str> {
         self.history_error.as_deref()
     }
+    pub(crate) fn can_show_latest(&self) -> bool {
+        !self.messages.is_empty() && (self.jump_to_latest || self.has_newer_messages)
+    }
+
+    pub(crate) fn history_highlight(&self) -> Option<(MessageAddress, Instant)> {
+        self.history_highlight
+    }
+
+    pub(crate) fn unread_divider(&self) -> Option<i64> {
+        let boundary = self.unread_snapshot?;
+        if self.has_older_messages && self.messages.first()?.id > boundary {
+            return None;
+        }
+        self.messages
+            .iter()
+            .find(|message| message.id > boundary && message.can_reference && !message.is_outgoing)
+            .map(|message| message.id)
+    }
+
+    pub(crate) fn at_known_history_start(&self) -> bool {
+        !self.has_older_messages
+    }
+
+    pub(crate) fn reference_timestamp(&self) -> i32 {
+        self.reference_timestamp
+    }
+
     pub(crate) fn history_end_revision(&self) -> u64 {
         self.history_end_revision
     }
@@ -3649,6 +3726,16 @@ pub(crate) fn visual_fixture(
     state.authorization_state = Some(AuthorizationState::Ready);
     state.open_chat_id = chats.first().map(|chat| chat.id);
     state.open_chat_can_send_text = true;
+    state.reference_timestamp = messages
+        .iter()
+        .map(|message| message.date)
+        .chain(chats.iter().filter_map(|chat| chat.last_message_date))
+        .max()
+        .unwrap_or(1_761_819_600);
+    state.unread_snapshot = chats
+        .first()
+        .filter(|chat| chat.unread_count > 0 && chat.last_read_inbox_message_id > 0)
+        .map(|chat| chat.last_read_inbox_message_id);
     state.chats = chats;
     state.messages = messages;
     state
@@ -4138,6 +4225,7 @@ mod tests {
             id,
             date: 0,
             sender_name: "Anna".into(),
+            sender_id: None,
             text: "first line\nsecond line".into(),
             links: Box::default(),
             text_runs: Box::default(),
@@ -4757,6 +4845,7 @@ mod tests {
     fn unread_chat(id: i64) -> ChatSummary {
         ChatSummary {
             id,
+            is_saved_messages: false,
             kind: crate::domain::ChatKind::Private,
             title: "Chat".into(),
             avatar_file_id: None,

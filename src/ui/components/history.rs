@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use super::message;
+use super::{controls::Icon, dates, message};
 use crate::ui::theme::{appearance, colors, metrics as m};
 use crate::{
     app::{self, HistoryScrollDirection},
     domain::{
-        ChatMessage, ChatSummary, HistoryEdge, MEDIA_VISIBLE_LIMIT, MediaSource, MessageAddress,
-        VideoPreviewSource,
+        ChatKind, ChatMessage, ChatSummary, HistoryEdge, MEDIA_VISIBLE_LIMIT, MediaSource,
+        MessageAddress, VideoPreviewSource,
     },
 };
 use iced::{
@@ -16,7 +16,7 @@ use iced::{
         widget::{Id, Operation, Tree, operation, tree},
     },
     mouse,
-    widget::{Column, center, column, container, scrollable, space, text},
+    widget::{Column, center, column, container, row, rule, scrollable, space, text},
     window,
 };
 
@@ -52,16 +52,24 @@ pub(in crate::ui) fn view<'a>(
     .into()
 }
 
-fn continues_group(previous: &ChatMessage, current: &ChatMessage, private_chat: bool) -> bool {
+fn continues_group(previous: &ChatMessage, current: &ChatMessage, kind: ChatKind) -> bool {
     const GROUP_INTERVAL_SECONDS: i64 = 120;
-    private_chat
+    (kind == ChatKind::Private
+        || current.is_outgoing
+        || (current.sender_id.is_some() && current.sender_id == previous.sender_id))
         && previous.can_reference
         && current.can_reference
         && previous.is_text
         && current.is_text
+        && previous.media.is_none()
+        && current.media.is_none()
+        && previous.reply.is_none()
+        && current.reply.is_none()
+        && previous.forwarded_from.is_none()
+        && current.forwarded_from.is_none()
         && previous.is_outgoing == current.is_outgoing
-        && previous.date > 0
-        && previous.date / 86_400 == current.date / 86_400
+        && dates::day(previous.date).is_some()
+        && dates::day(previous.date) == dates::day(current.date)
         && (0..=GROUP_INTERVAL_SECONDS)
             .contains(&(i64::from(current.date) - i64::from(previous.date)))
 }
@@ -72,6 +80,7 @@ pub(super) enum HistoryEvent {
     RevealSpoilers(MessageAddress),
     OpenMedia(MessageAddress),
     StopVoice(MessageAddress),
+    GoToReply(MessageAddress),
     OpenLink(MessageAddress, usize),
     DownloadDocument(MessageAddress),
     CancelDocument(MessageAddress),
@@ -104,6 +113,8 @@ struct HistoryViewport {
     scroll_direction: Option<HistoryScrollDirection>,
     visible_ids: Vec<i64>,
     reported_media: Vec<MediaSource>,
+    latest_pressed: bool,
+    last_scroll: Option<iced::time::Instant>,
     reported_video: Option<(i64, VideoPreviewSource)>,
     has_status: bool,
 }
@@ -111,6 +122,7 @@ struct HistoryViewport {
 struct RowMeasurement {
     signature: u64,
     height: f32,
+    prefix: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +135,7 @@ struct RowAnchor {
 #[derive(Default)]
 struct Geometry {
     offsets: Vec<f32>,
+    prefixes: Vec<f32>,
     translation: f32,
     extent: f32,
 }
@@ -137,9 +150,89 @@ impl Geometry {
         Some(RowAnchor {
             id: messages.get(index)?.id,
             index,
-            inset: offset - self.offsets.get(index)?,
+            inset: offset
+                - self.offsets.get(index)?
+                - self.prefixes.get(index).copied().unwrap_or(0.0),
         })
     }
+}
+
+const DAY_DIVIDER_HEIGHT: f32 = 40.0;
+const UNREAD_DIVIDER_HEIGHT: f32 = 30.0;
+
+#[derive(Clone, Copy, Hash)]
+struct RowDividers {
+    day: Option<i32>,
+    unread: bool,
+}
+
+impl RowDividers {
+    fn height(self) -> f32 {
+        if self.day.is_some() && self.unread {
+            DAY_DIVIDER_HEIGHT + UNREAD_DIVIDER_HEIGHT
+        } else if self.day.is_some() {
+            DAY_DIVIDER_HEIGHT
+        } else if self.unread {
+            UNREAD_DIVIDER_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
+    fn wrap<'a>(self, message: Element<'a, HistoryEvent>, now: i32) -> Element<'a, HistoryEvent> {
+        if self.height() == 0.0 {
+            return message;
+        }
+        let mut row = column![].width(iced::Fill);
+        if let Some(day) = self.day {
+            row = row.push(
+                container(
+                    container(
+                        text(dates::history_date(day, now))
+                            .size(12)
+                            .style(appearance::muted_text),
+                    )
+                    .padding([0, 10])
+                    .center_y(24)
+                    .style(appearance::date_chip),
+                )
+                .center_x(iced::Fill)
+                .padding(iced::Padding::ZERO.top(10).bottom(6)),
+            );
+        }
+        if self.unread {
+            row = row.push(
+                container(
+                    row![
+                        rule::horizontal(1).style(appearance::unread_rule),
+                        text("Unread messages")
+                            .size(12)
+                            .style(appearance::accent_text),
+                        rule::horizontal(1).style(appearance::unread_rule),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                )
+                .center_y(UNREAD_DIVIDER_HEIGHT)
+                .width(iced::Fill),
+            );
+        }
+        row.push(message).into()
+    }
+}
+
+fn message_row(row: Layout<'_>) -> Layout<'_> {
+    // The decorated row contains its day/unread dividers before the message.
+    if row.children().len() > 1 {
+        row.children().last().unwrap_or(row)
+    } else {
+        row
+    }
+}
+
+fn message_bounds(row: Layout<'_>) -> Rectangle {
+    let row = message_row(row);
+    row.children().next().unwrap_or(row).bounds()
 }
 
 impl<'a> HistorySource<'a> {
@@ -188,22 +281,34 @@ impl<'a> History<'a> {
         let width = (limits.max().width - 2.0 * lane_inset).max(0.0);
         let height = limits.max().height;
         let history_end_revision = source.state.history_end_revision();
+        let messages = source.state.messages();
+        let jump_anchor = || {
+            let (target, _) = source.state.history_highlight()?;
+            let index = messages
+                .iter()
+                .position(|entry| entry.id == target.message_id)?;
+            Some(RowAnchor {
+                id: target.message_id,
+                index,
+                inset: -8.0,
+            })
+        };
         if state.chat_id != Some(source.chat.id) {
             row_trees.clear();
             *state = HistoryViewport {
                 chat_id: Some(source.chat.id),
                 history_end_revision,
+                anchor: jump_anchor(),
                 ..HistoryViewport::default()
             };
         } else if state.history_end_revision != history_end_revision {
             state.history_end_revision = history_end_revision;
-            state.anchor = None;
+            state.anchor = jump_anchor();
         }
         if state.width != width {
             state.width = width;
             state.heights.clear();
         }
-        let messages = source.state.messages();
         if messages.is_empty() {
             state.anchor = None;
         }
@@ -224,14 +329,39 @@ impl<'a> History<'a> {
         };
         let newer_status_height = newer_status.as_mut().map_or(0.0, measure_status);
         let status_height = status.as_mut().map_or(0.0, measure_status);
-        let private_chat = source.chat.last_read_outbox_message_id.is_some();
+        let unread = source.state.unread_divider();
+        let at_start = source.state.at_known_history_start();
+        let dividers_at = |index: usize| {
+            let current = &messages[index];
+            let previous_day = index
+                .checked_sub(1)
+                .and_then(|previous| dates::day(messages[previous].date));
+            RowDividers {
+                day: dates::day(current.date)
+                    .filter(|day| (index != 0 || at_start) && Some(*day) != previous_day),
+                unread: unread == Some(current.id),
+            }
+        };
+        let groups = |index: usize| {
+            let current = &messages[index];
+            message::Grouping {
+                previous: index.checked_sub(1).is_some_and(|previous| {
+                    unread != Some(current.id)
+                        && continues_group(&messages[previous], current, source.chat.kind)
+                }),
+                next: messages.get(index + 1).is_some_and(|next| {
+                    unread != Some(next.id) && continues_group(current, next, source.chat.kind)
+                }),
+            }
+        };
         let link = colors::link(source.state.color_scheme());
+        let max_width = m::bubble_width(width);
         let mut measured_trees = HashMap::new();
         let mut measure = |index: usize| {
             let entry = &messages[index];
-            let grouped = index
-                .checked_sub(1)
-                .is_some_and(|previous| continues_group(&messages[previous], entry, private_chat));
+            let group = groups(index);
+            let dividers = dividers_at(index);
+            let prefix_height = dividers.height();
             let preview = entry.media.as_ref().and_then(|media| {
                 source
                     .state
@@ -252,27 +382,29 @@ impl<'a> History<'a> {
                 chat_id: source.chat.id,
                 message_id: entry.id,
             });
-            let mut row = message::view(
-                source.chat,
-                entry,
-                link,
-                grouped,
-                preview,
-                document_status,
-                voice_status,
+            let mut row = dividers.wrap(
+                message::view(
+                    source.chat,
+                    entry,
+                    message::RowStyle {
+                        link,
+                        group,
+                        max_width,
+                    },
+                    preview,
+                    document_status,
+                    voice_status,
+                ),
+                source.state.reference_timestamp(),
             );
-            let signature = message::layout_signature(
-                source.chat,
-                entry,
-                grouped,
-                document_status,
-                voice_status,
-            );
+            let signature =
+                message::layout_signature(source.chat, entry, group, document_status, voice_status)
+                    ^ u64::from(prefix_height.to_bits());
             let measurement = state.heights.entry(entry.id);
             if let std::collections::hash_map::Entry::Occupied(cached) = &measurement
                 && cached.get().signature == signature
             {
-                return (entry.id, row, cached.get().height);
+                return (entry.id, row, cached.get().height, prefix_height);
             }
             // The temporary height pass can prepare the same paragraph that
             // the column will lay out and draw.
@@ -291,8 +423,12 @@ impl<'a> History<'a> {
                     .or_insert_with(|| Tree::new(&row))
             };
             let height = measure_height(&mut row, tree, renderer, width);
-            measurement.insert_entry(RowMeasurement { signature, height });
-            (entry.id, row, height)
+            measurement.insert_entry(RowMeasurement {
+                signature,
+                height,
+                prefix: prefix_height,
+            });
+            (entry.id, row, height, prefix_height)
         };
 
         // A scrolled history is anchored to a message and an intra-row offset.
@@ -313,12 +449,12 @@ impl<'a> History<'a> {
             if end == anchor_index {
                 // A width or content change can shorten the anchored row.
                 // Clamp before deciding how many following rows to build.
-                inset = inset.min((row.2 - 1.0).max(0.0));
+                inset = (inset + row.3).clamp(0.0, (row.2 - 1.0).max(0.0));
                 remaining += inset;
                 state.anchor = Some(RowAnchor {
                     id: row.0,
                     index: end,
-                    inset,
+                    inset: inset - row.3,
                 });
             }
             remaining -= row.2;
@@ -346,11 +482,16 @@ impl<'a> History<'a> {
         let offsets = &mut self.geometry.offsets;
         offsets.clear();
         offsets.push(row_origin);
-        for message in messages {
+        self.geometry.prefixes.clear();
+        for (index, message) in messages.iter().enumerate() {
+            let prefix = dividers_at(index).height();
             let height = state
                 .heights
                 .get(&message.id)
-                .map_or(ESTIMATED_ROW_HEIGHT, |row| row.height);
+                .map_or(ESTIMATED_ROW_HEIGHT + prefix, |row| {
+                    row.height - row.prefix + prefix
+                });
+            self.geometry.prefixes.push(prefix);
             offsets.push(offsets.last().copied().unwrap_or(row_origin) + height);
         }
         let has_status = status.is_some();
@@ -372,7 +513,7 @@ impl<'a> History<'a> {
                 .into_iter()
                 .rev()
                 .chain(rows)
-                .map(|(_, row, _)| row),
+                .map(|(_, row, _, _)| row),
         );
         children.push(
             space()
@@ -523,7 +664,7 @@ impl VisibleHistory<'_> {
             .iter()
             .zip(content.children().skip(self.first_message))
         {
-            let bounds = row.bounds() - Vector::new(0.0, scroll_y);
+            let bounds = message_bounds(row) - Vector::new(0.0, scroll_y);
             if bounds.y >= viewport.y + viewport.height {
                 break;
             }
@@ -557,7 +698,8 @@ impl VisibleHistory<'_> {
             .zip(content.children().skip(self.first_message))
             .filter_map(|(entry, row)| {
                 let source = entry.media.as_ref()?.video?;
-                let bounds = message::video_preview_bounds(chat, entry, row)? - translation;
+                let bounds =
+                    message::video_preview_bounds(chat, entry, message_row(row))? - translation;
                 bounds.intersection(&viewport)?;
                 Some(((entry.id, source), (bounds.center_y() - center).abs()))
             })
@@ -573,7 +715,7 @@ impl VisibleHistory<'_> {
     ) -> Option<MessageAddress> {
         let after = self.after?;
         let row_bottom = |index| {
-            let row = content.child(self.first_message + index).bounds();
+            let row = message_bounds(content.child(self.first_message + index));
             row.y + row.height - scroll_y
         };
         let bottom = viewport.y + viewport.height;
@@ -601,6 +743,196 @@ impl VisibleHistory<'_> {
             chat_id: self.chat_id,
             message_id,
         })
+    }
+}
+
+const HIGHLIGHT_TIME: std::time::Duration = std::time::Duration::from_millis(520);
+const DATE_HOLD: std::time::Duration = std::time::Duration::from_millis(850);
+const DATE_FADE: std::time::Duration = std::time::Duration::from_millis(130);
+
+fn latest_bounds(bounds: Rectangle) -> Rectangle {
+    Rectangle {
+        x: bounds.x + bounds.width - m::lane_inset(bounds.width) - 38.0,
+        y: bounds.y + bounds.height - 50.0,
+        width: 38.0,
+        height: 38.0,
+    }
+}
+
+impl History<'_> {
+    fn draw_overlays(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        state: &HistoryViewport,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        let Some(source) = self.source else { return };
+        let now = iced::time::Instant::now();
+        if let Some((address, started)) = source.state.history_highlight()
+            && let Some(rows) = &self.visible
+            && let Some(content) = layout.children().next()
+            && let Some(index) = rows
+                .messages
+                .iter()
+                .position(|entry| entry.id == address.message_id)
+            && let Some(clip) = layout.bounds().intersection(viewport)
+            && now < started + HIGHLIGHT_TIME
+        {
+            let progress = if source.state.reduce_motion() {
+                1.0
+            } else {
+                1.0 - (now - started).as_secs_f32() / HIGHLIGHT_TIME.as_secs_f32()
+            };
+            let bounds = message_bounds(content.child(rows.first_message + index))
+                - Vector::new(0.0, self.geometry.translation);
+            renderer.with_layer(clip, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: iced::Border::default()
+                            .width(2)
+                            .rounded(m::BUBBLE_RADIUS)
+                            .color(theme.palette().primary.scale_alpha(progress)),
+                        ..renderer::Quad::default()
+                    },
+                    iced::Color::TRANSPARENT,
+                )
+            });
+        }
+        if let Some(last) = state.last_scroll {
+            self.draw_sticky_date(
+                renderer,
+                theme,
+                layout.bounds(),
+                now.saturating_duration_since(last),
+                source,
+            );
+        }
+        if source.state.can_show_latest() {
+            let bounds = latest_bounds(layout.bounds());
+            let hovered = cursor.is_over(bounds);
+            let style = appearance::popup(theme);
+            let fill = if state.latest_pressed || hovered {
+                appearance::date_chip(theme).background
+            } else {
+                style.background
+            };
+            if let Some(fill) = fill {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: style.border.rounded(19),
+                        ..renderer::Quad::default()
+                    },
+                    fill,
+                );
+                Icon::Down.paint(
+                    renderer,
+                    bounds.center() - Vector::new(9.0, 9.0),
+                    theme.palette().primary,
+                );
+            }
+        }
+    }
+
+    fn draw_sticky_date(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        viewport: Rectangle,
+        elapsed: std::time::Duration,
+        source: HistorySource<'_>,
+    ) {
+        use iced::advanced::{
+            Renderer as _,
+            text::{Paragraph, Renderer as _},
+        };
+        let reduced = source.state.reduce_motion();
+        let hold = if reduced {
+            DATE_HOLD
+        } else {
+            DATE_HOLD + DATE_FADE
+        };
+        if elapsed >= hold {
+            return;
+        }
+        let messages = source.state.messages();
+        let Some(anchor) = self.geometry.anchor_at(messages, self.geometry.translation) else {
+            return;
+        };
+        let Some(day) = dates::day(messages[anchor.index].date) else {
+            return;
+        };
+        let translation = self.geometry.translation;
+        let row_top = self.geometry.offsets[anchor.index] - translation;
+        let own_day_chip = self.geometry.prefixes[anchor.index] >= DAY_DIVIDER_HEIGHT;
+        if own_day_chip && row_top + 10.0 >= 0.0 {
+            return;
+        }
+        let mut y = 8.0_f32;
+        for (index, next) in messages.iter().enumerate().skip(anchor.index + 1) {
+            let next_top = self.geometry.offsets[index] - translation;
+            if next_top + 10.0 > 8.0 + 24.0 {
+                break;
+            }
+            if dates::day(next.date).is_some_and(|next_day| next_day != day) {
+                y = y.min(next_top + 10.0 - 24.0);
+                break;
+            }
+        }
+        let alpha = if reduced || elapsed <= DATE_HOLD {
+            1.0
+        } else {
+            1.0 - (elapsed - DATE_HOLD).as_secs_f32() / DATE_FADE.as_secs_f32()
+        };
+        let label = dates::history_date(day, source.state.reference_timestamp());
+        let font = renderer.default_font();
+        let paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph::with_text(
+            iced::advanced::text::Text {
+                content: &label,
+                bounds: Size::new(150.0, 24.0),
+                size: iced::Pixels(12.0),
+                line_height: iced::advanced::text::LineHeight::Absolute(iced::Pixels(16.0)),
+                font,
+                align_x: iced::advanced::text::Alignment::Left,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: iced::advanced::text::Shaping::Basic,
+                wrapping: iced::advanced::text::Wrapping::None,
+            },
+        );
+        let width = paragraph.min_width() + 20.0;
+        let bounds = Rectangle {
+            x: viewport.center_x() - width / 2.0,
+            y: viewport.y + y,
+            width,
+            height: 24.0,
+        };
+        let style = appearance::date_chip(theme);
+        if let Some(iced::Background::Color(fill)) = style.background {
+            let color = appearance::muted_text(theme)
+                .color
+                .unwrap_or(theme.palette().text);
+            renderer.with_layer(viewport, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: style.border,
+                        ..renderer::Quad::default()
+                    },
+                    fill.scale_alpha(alpha),
+                );
+                renderer.fill_paragraph(
+                    &paragraph,
+                    bounds.position() + Vector::new(10.0, 4.0),
+                    color.scale_alpha(alpha),
+                    viewport,
+                );
+            });
+        }
     }
 }
 
@@ -682,6 +1014,14 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             cursor,
             viewport,
         );
+        self.draw_overlays(
+            renderer,
+            theme,
+            tree.state.downcast_ref(),
+            layout,
+            cursor,
+            viewport,
+        );
     }
 
     fn mouse_interaction(
@@ -692,6 +1032,13 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self
+            .source
+            .is_some_and(|source| source.state.can_show_latest())
+            && cursor.is_over(latest_bounds(layout.bounds()))
+        {
+            return mouse::Interaction::Pointer;
+        }
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
@@ -712,6 +1059,54 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         shell: &mut Shell<'_, app::Message>,
         viewport: &Rectangle,
     ) {
+        if let Some(source) = self.source {
+            let state = tree.state.downcast_mut::<HistoryViewport>();
+            let over_latest =
+                source.state.can_show_latest() && cursor.is_over(latest_bounds(layout.bounds()));
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over_latest => {
+                    state.latest_pressed = true;
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                    if state.latest_pressed =>
+                {
+                    state.latest_pressed = false;
+                    if over_latest {
+                        shell.publish(app::Message::JumpToLatest);
+                    }
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
+                Event::Window(window::Event::Unfocused) => state.latest_pressed = false,
+                Event::Window(window::Event::RedrawRequested(now)) => {
+                    if let Some(last) = state.last_scroll {
+                        let hold = last + DATE_HOLD;
+                        if *now < hold {
+                            shell.request_redraw_at(hold);
+                        } else if !source.state.reduce_motion() && *now < hold + DATE_FADE {
+                            shell.request_redraw();
+                        } else {
+                            state.last_scroll = None;
+                        }
+                    }
+                    if let Some((_, start)) = source.state.history_highlight() {
+                        let end = start + HIGHLIGHT_TIME;
+                        if *now < end {
+                            if source.state.reduce_motion() {
+                                shell.request_redraw_at(end);
+                            } else {
+                                shell.request_redraw();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut events = Vec::new();
         let mut history = Shell::new(&mut events);
         self.content.as_widget_mut().update(
@@ -728,6 +1123,7 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             HistoryEvent::RevealSpoilers(address) => app::Message::RevealSpoilers(address),
             HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
             HistoryEvent::StopVoice(address) => app::Message::StopVoice(address),
+            HistoryEvent::GoToReply(address) => app::Message::GoToReply(address),
             HistoryEvent::OpenLink(address, index) => app::Message::OpenLink(address, index),
             HistoryEvent::DownloadDocument(address) => app::Message::DownloadDocument(address),
             HistoryEvent::CancelDocument(address) => app::Message::CancelDocument(address),
@@ -748,6 +1144,7 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
         if let Some(source) = &self.source {
             let state = tree.state.downcast_mut::<HistoryViewport>();
             if scroll.value.y != self.geometry.translation {
+                state.last_scroll = Some(iced::time::Instant::now());
                 let max_offset = (scroll.extent - scroll.viewport_height).max(0.0).round();
                 state.anchor = if scroll.value.y < max_offset || source.state.has_newer_history() {
                     self.geometry
@@ -873,6 +1270,7 @@ mod tests {
             id,
             date: 0,
             sender_name: String::new(),
+            sender_id: None,
             text: String::new(),
             links: Box::default(),
             text_runs: Box::default(),
@@ -912,6 +1310,7 @@ mod tests {
 
         let chat = ChatSummary {
             id: 17,
+            is_saved_messages: false,
             kind: crate::domain::ChatKind::Private,
             title: "History".into(),
             avatar_file_id: None,
@@ -929,6 +1328,7 @@ mod tests {
             id,
             date: 0,
             sender_name: String::new(),
+            sender_id: None,
             text: if id == 550 {
                 "Tall message\n".repeat(250)
             } else if id % 2 == 0 {
@@ -1125,12 +1525,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tight_spacing_applies_only_to_consecutive_private_text_messages() {
-        let mut previous = ChatMessage {
-            id: 1,
+    fn text_row(id: i64) -> ChatMessage {
+        ChatMessage {
+            id,
             date: 86_400 + 60,
             sender_name: String::new(),
+            sender_id: None,
             text: "Hello".into(),
             links: Box::default(),
             text_runs: Box::default(),
@@ -1145,20 +1545,44 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
-        };
+        }
+    }
+
+    #[test]
+    fn tight_spacing_applies_only_to_consecutive_private_text_messages() {
+        let mut previous = text_row(1);
         let mut current = previous.clone();
         current.id = 2;
         current.date += 35;
-        assert!(continues_group(&previous, &current, true));
-        assert!(!continues_group(&previous, &current, false));
+        assert!(continues_group(&previous, &current, ChatKind::Private));
+        assert!(!continues_group(&previous, &current, ChatKind::Group));
         current.is_outgoing = true;
-        assert!(!continues_group(&previous, &current, true));
+        assert!(!continues_group(&previous, &current, ChatKind::Private));
         current.is_outgoing = false;
         current.date += 120;
-        assert!(!continues_group(&previous, &current, true));
+        assert!(!continues_group(&previous, &current, ChatKind::Private));
         previous.date = 2 * 86_400 - 30;
         current.date = previous.date + 35;
-        assert!(!continues_group(&previous, &current, true));
+        assert!(!continues_group(&previous, &current, ChatKind::Private));
+    }
+
+    #[test]
+    fn group_requires_stable_sender_and_breaks_at_reply() {
+        let mut previous = text_row(1);
+        let mut current = previous.clone();
+        current.id = 2;
+        previous.sender_id = Some(crate::domain::SenderId::User(17));
+        current.sender_id = Some(crate::domain::SenderId::Chat(17));
+        assert!(!continues_group(&previous, &current, ChatKind::Group));
+        current.sender_id = previous.sender_id;
+        assert!(continues_group(&previous, &current, ChatKind::Group));
+        current.reply = Some(Box::new(crate::domain::MessageReply {
+            chat_id: 3,
+            message_id: 1,
+            quote: None,
+            preview: None,
+        }));
+        assert!(!continues_group(&previous, &current, ChatKind::Group));
     }
 
     #[test]
@@ -1235,6 +1659,7 @@ mod tests {
 
         let chat = ChatSummary {
             id: 17,
+            is_saved_messages: false,
             kind: crate::domain::ChatKind::Private,
             title: String::new(),
             avatar_file_id: None,
@@ -1252,6 +1677,7 @@ mod tests {
             id,
             date: 0,
             sender_name: "Sender".into(),
+            sender_id: None,
             text: if id == 1 {
                 "Caption\n".repeat(10)
             } else {
@@ -1291,7 +1717,20 @@ mod tests {
         let mut column: Element<'_, HistoryEvent> = Column::from_vec(
             messages
                 .iter()
-                .map(|entry| message::view(&chat, entry, Color::BLACK, false, None, None, None))
+                .map(|entry| {
+                    message::view(
+                        &chat,
+                        entry,
+                        message::RowStyle {
+                            link: Color::BLACK,
+                            group: message::Grouping::default(),
+                            max_width: 400.0,
+                        },
+                        None,
+                        None,
+                        None,
+                    )
+                })
                 .collect(),
         )
         .width(Fill)
@@ -1371,6 +1810,7 @@ mod tests {
             id,
             date: 0,
             sender_name: String::new(),
+            sender_id: None,
             text: String::new(),
             links: Box::default(),
             text_runs: Box::default(),

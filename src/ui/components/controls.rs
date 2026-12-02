@@ -21,6 +21,7 @@ pub(super) enum Icon {
     Close,
     Send,
     Save,
+    Down,
 }
 
 impl Icon {
@@ -39,6 +40,9 @@ impl Icon {
             ],
             Self::Save => [
                 0, 0x002, 0x006, 0x00c, 0x018, 0x830, 0xc60, 0x6c0, 0x380, 0x100, 0, 0,
+            ],
+            Self::Down => [
+                0, 0x060, 0x060, 0x060, 0x060, 0x060, 0x264, 0x36c, 0x1f8, 0x0f0, 0x060, 0,
             ],
         }
     }
@@ -63,8 +67,13 @@ impl Widget<app::Message, Theme, Renderer> for Icon {
         _: mouse::Cursor,
         _: &Rectangle,
     ) {
+        self.paint(renderer, layout.position(), style.text_color);
+    }
+}
+
+impl Icon {
+    pub(super) fn paint(self, renderer: &mut Renderer, origin: iced::Point, color: Color) {
         use iced::advanced::Renderer as _;
-        let origin = layout.position();
         for (y, mut bits) in self.mask().into_iter().enumerate() {
             while bits != 0 {
                 let right = bits.trailing_zeros();
@@ -80,7 +89,7 @@ impl Widget<app::Message, Theme, Renderer> for Icon {
                         },
                         ..renderer::Quad::default()
                     },
-                    style.text_color,
+                    color,
                 );
             }
         }

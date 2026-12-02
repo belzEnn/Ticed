@@ -1,5 +1,6 @@
 pub(super) mod composer;
 pub(super) mod controls;
+mod dates;
 pub(super) mod history;
 pub(super) mod message;
 pub(super) mod overlay;
@@ -19,7 +20,7 @@ pub(super) fn chat_header<'a>(
     chat: Option<&'a ChatSummary>,
     inset: f32,
 ) -> Element<'a, app::Message> {
-    let title = chat.map_or("", |chat| chat.title.as_str());
+    let title = chat.map_or("", chat_title);
     let title = row![]
         .extend(chat.map(|chat| sized_avatar(state, chat, 32)))
         .push(
@@ -61,6 +62,12 @@ fn sized_avatar<'a>(
     chat: &ChatSummary,
     size: u32,
 ) -> Element<'a, app::Message> {
+    if chat.is_saved_messages {
+        return container(text("▣").font(ty::HEADING_FONT))
+            .center(size)
+            .style(appearance::badge)
+            .into();
+    }
     if let Some(handle) = state.chat_avatar(chat) {
         return image(handle.clone()).width(size).height(size).into();
     }
@@ -80,19 +87,11 @@ fn sized_avatar<'a>(
         .into()
 }
 
-fn time_label(unix_seconds: Option<i32>, prefix: &str, suffix: &str) -> String {
-    if let Some(seconds) = unix_seconds {
-        // TDLib supplies Unix seconds. Both surfaces use UTC.
-        let minutes = seconds / 60;
-        format!(
-            "{prefix}{:02}:{:02}{suffix}",
-            minutes / 60 % 24,
-            minutes % 60
-        )
+fn chat_title(chat: &ChatSummary) -> &str {
+    if chat.is_saved_messages {
+        "Saved Messages"
     } else {
-        format!("{} {}", prefix.trim_end(), suffix.trim_start())
-            .trim()
-            .to_owned()
+        &chat.title
     }
 }
 

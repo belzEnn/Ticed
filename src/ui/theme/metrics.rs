@@ -42,11 +42,11 @@ pub(crate) const SIDEBAR_INSET: u16 = 6;
 pub(crate) const BADGE_RADIUS: f32 = 10.0;
 
 pub(crate) const CONVERSATION_PADDING: u16 = 12;
-pub(crate) const MESSAGE_PADDING: [u16; 2] = [8, 11];
-pub(crate) const MESSAGE_GAP: u32 = 5;
+pub(crate) const MESSAGE_PADDING: [u16; 2] = [6, 10];
+pub(crate) const MESSAGE_GAP: u32 = 9;
 pub(crate) const MESSAGE_GROUP_GAP: u32 = 2;
-pub(crate) const MESSAGE_MAX_WIDTH: u32 = 430;
-pub(crate) const BUBBLE_RADIUS: f32 = 12.0;
+pub(crate) const MESSAGE_MAX_WIDTH: u32 = 480;
+pub(crate) const BUBBLE_RADIUS: f32 = 14.0;
 pub(crate) const EDITOR_RADIUS: f32 = 12.0;
 pub(crate) const QUOTE_PADDING: [u16; 2] = [4, 8];
 pub(crate) const COMPOSER_MIN_HEIGHT: u32 = 40;
@@ -60,3 +60,8 @@ pub(crate) const MENU_ITEM_HEIGHT: f32 = 30.0;
 pub(crate) const MENU_PADDING: f32 = 6.0;
 pub(crate) const MENU_SPACING: f32 = 4.0;
 pub(crate) const DIALOG_PADDING: u16 = 16;
+
+pub(crate) fn bubble_width(lane: f32) -> f32 {
+    let proportion = if lane < 500.0 { 0.86 } else { 0.78 };
+    (lane * proportion).floor().min(MESSAGE_MAX_WIDTH as f32)
+}

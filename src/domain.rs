@@ -692,12 +692,20 @@ pub struct MessageBody {
     pub media: Option<MediaPreview>,
 }
 
+/// Stable sender identity within a Telegram message history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderId {
+    User(i64),
+    Chat(i64),
+}
+
 /// A message row with backend-independent display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: i64,
     pub date: i32,
     pub sender_name: String,
+    pub sender_id: Option<SenderId>,
     pub text: String,
     /// Empty for plain text. Otherwise covers the full text in byte order.
     pub text_runs: Box<[TextRun]>,
@@ -861,6 +869,7 @@ impl ChatKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSummary {
     pub id: i64,
+    pub is_saved_messages: bool,
     pub kind: ChatKind,
     pub title: String,
     pub avatar_file_id: Option<i32>,

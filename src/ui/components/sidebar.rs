@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
 use super::{
-    chat_avatar,
+    chat_avatar, chat_title,
     controls::{Icon, icon_button},
-    delivery_mark, time_label,
+    dates, delivery_mark,
 };
 
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
@@ -455,7 +455,7 @@ fn chat_row<'a>(
         }))
         .push(
             container(
-                text(&chat.title)
+                text(chat_title(chat))
                     .size(ty::ROW_TITLE)
                     .font(ty::HEADING_FONT)
                     .wrapping(text::Wrapping::None),
@@ -476,8 +476,8 @@ fn chat_row<'a>(
             Some(_) => "✓ ",
             None => "",
         };
-        let mut time =
-            text(time_label(chat.last_message_date, prefix, "")).size(ty::DIALOG_METADATA);
+        let date = dates::dialog_date(chat.last_message_date, state.reference_timestamp());
+        let mut time = text(format!("{prefix}{date}")).size(ty::DIALOG_METADATA);
         if enabled {
             time = time.style(appearance::muted_text);
         }
@@ -590,6 +590,7 @@ mod tests {
         let chats = (1..=4)
             .map(|id| ChatSummary {
                 id,
+                is_saved_messages: false,
                 kind: crate::domain::ChatKind::Private,
                 title: String::new(),
                 avatar_file_id: Some(id as i32),
