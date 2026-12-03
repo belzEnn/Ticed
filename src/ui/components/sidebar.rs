@@ -451,7 +451,13 @@ fn chat_row<'a>(
     let mut heading = row![]
         .extend(kind.map(|marker| {
             tooltip(
-                text(marker).size(12).style(appearance::muted_text),
+                text(marker).size(12).style(move |theme| {
+                    if selected {
+                        text::Style::default()
+                    } else {
+                        appearance::muted_text(theme)
+                    }
+                }),
                 text(chat.kind.label()).size(12),
                 tooltip::Position::FollowCursor,
             )
@@ -472,7 +478,7 @@ fn chat_row<'a>(
         .last_message_id
         .filter(|_| chat.last_message_is_outgoing)
         .and_then(|id| delivery_mark(id, chat.last_read_outbox_message_id));
-    let enabled = destination.is_some() || selected;
+    let use_muted = destination.is_some() && !selected;
     if chat.last_message_date.is_some() || mark.is_some() {
         let prefix = match mark {
             Some("✓✓") => "✓✓ ",
@@ -481,12 +487,12 @@ fn chat_row<'a>(
         };
         let date = dates::dialog_date(chat.last_message_date, state.reference_timestamp());
         let mut time = text(format!("{prefix}{date}")).size(ty::DIALOG_METADATA);
-        if enabled {
+        if use_muted {
             time = time.style(appearance::muted_text);
         }
         heading = heading.push(time);
     }
-    let preview = labels::line(preview, ty::BODY_FONT, ty::PREVIEW, 17.0, enabled);
+    let preview = labels::line(preview, ty::BODY_FONT, ty::PREVIEW, 17.0, use_muted);
     let details: Element<'_, _> = if chat.unread_count == 0 {
         preview
     } else {

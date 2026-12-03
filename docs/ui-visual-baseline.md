@@ -63,12 +63,27 @@ phase used the following sources as references for those layout and style roles.
 - [Message layout and content](https://github.com/telegramdesktop/tdesktop/blob/dev/Telegram/SourceFiles/history/view/history_view_message.cpp)
 - [Embedded Day and Night themes](https://github.com/telegramdesktop/tdesktop/blob/dev/Telegram/SourceFiles/window/themes/window_themes_embedded.cpp)
 
-The polish pass uses a client-specific teal palette and independent caps on
-the conversation lane and bubbles. The comparison includes the original
+The UI uses the Telegram Desktop Classic and Tinted base colors with
+independent caps on the conversation lane and bubbles. The comparison includes the original
 fixture and a second matched pair with two portrait photos and a document.
 The native replay covers search, the message menu, a multiline reply,
 photo viewing, document progress and cancellation, and the popup and dock.
 Test DC remains necessary for live Telegram behavior.
+
+## Palette sources
+
+The base colors come from Telegram Desktop revision
+[`1b35e2f`](https://github.com/telegramdesktop/tdesktop/commit/1b35e2f82facfa8a0417921e186f63ea0452e13a).
+The light theme uses
+[Classic](https://github.com/desktop-app/lib_ui/blob/b635328ff739f38c495601b5fc5e03688210143d/ui/colors.palette).
+The dark theme uses
+[Tinted](https://github.com/telegramdesktop/tdesktop/blob/1b35e2f82facfa8a0417921e186f63ea0452e13a/Telegram/Resources/night.tdesktop-theme).
+The light history backdrop uses the first
+[Classic gradient stop](https://github.com/telegramdesktop/tdesktop/blob/1b35e2f82facfa8a0417921e186f63ea0452e13a/Telegram/SourceFiles/data/data_wall_paper.cpp#L695)
+as a flat fill. Tinted supplies a solid `#0E1621` wallpaper color.
+Secondary labels and focus outlines use colors chosen for their local surfaces.
+The original Classic white selected-row text on `#419FD9` has a 2.92:1
+contrast ratio. Tinted's white on `#2B5278` measures 8.14:1.
 
 ## Native visual fixture
 

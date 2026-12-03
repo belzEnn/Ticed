@@ -3,7 +3,10 @@ use iced::{
     widget::{button, container, rule, scrollable, text, text_editor, text_input},
 };
 
-use super::{colors, metrics};
+use super::{
+    colors::{self, rgb},
+    metrics,
+};
 
 pub(in crate::ui) fn chat_button(
     theme: &Theme,
@@ -11,18 +14,22 @@ pub(in crate::ui) fn chat_button(
     selected: bool,
 ) -> button::Style {
     let background = match (selected, status) {
-        (_, button::Status::Pressed) => Some(shade(theme, rgb(0xDDEAEA), rgb(0x303D46))),
-        (true, button::Status::Hovered) => Some(shade(theme, rgb(0xCEE8E3), rgb(0x2C4949))),
-        (true, _) => Some(shade(theme, rgb(0xD9EFEB), rgb(0x233D3E))),
-        (false, button::Status::Hovered) => Some(shade(theme, rgb(0xE9F1F1), rgb(0x28333D))),
+        (true, _) => Some(shade(theme, rgb(0x419FD9), rgb(0x2B5278))),
+        (false, button::Status::Pressed) => Some(shade(theme, rgb(0xE5E5E5), rgb(0x24303D))),
+        (false, button::Status::Hovered) => Some(shade(theme, rgb(0xF1F1F1), rgb(0x202B36))),
         (false, _) => None,
+    };
+    let text_color = if selected {
+        Color::WHITE
+    } else {
+        shade(theme, rgb(0x222222), rgb(0xF5F5F5))
     };
     button::Style {
         background: background.map(Into::into),
         text_color: if status == button::Status::Disabled && !selected {
-            theme.palette().text.scale_alpha(colors::DISABLED_ALPHA)
+            text_color.scale_alpha(colors::DISABLED_ALPHA)
         } else {
-            theme.palette().text
+            text_color
         },
         border: Border::default().rounded(metrics::CHAT_ROW_RADIUS),
         ..button::Style::default()
@@ -35,16 +42,12 @@ pub(in crate::ui) fn error_text(theme: &Theme) -> text::Style {
     }
 }
 
-const fn rgb(value: u32) -> Color {
-    Color::from_rgb8((value >> 16) as u8, (value >> 8) as u8, value as u8)
-}
-
 fn input_background(theme: &Theme) -> Color {
-    shade(theme, rgb(0xEEF3F3), rgb(0x151D25))
+    shade(theme, rgb(0xF1F1F1), rgb(0x232E3C))
 }
 
 pub(in crate::ui) fn focus_color(theme: &Theme) -> Color {
-    shade(theme, theme.palette().primary, rgb(0x99EBD6))
+    shade(theme, colors::LIGHT_LINK, colors::DARK_LINK)
 }
 
 fn shade(theme: &Theme, light: Color, dark: Color) -> Color {
@@ -67,7 +70,7 @@ pub(in crate::ui) fn border_color(theme: &Theme) -> Color {
 
 pub(in crate::ui) fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut style = scrollable::default(theme, status);
-    let grip = shade(theme, rgb(0x788D91), rgb(0x657782));
+    let grip = shade(theme, rgb(0x707070), rgb(0x708499));
     for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
         rail.background = None;
         rail.border = Border::default();
@@ -94,7 +97,7 @@ pub(in crate::ui) fn surface(theme: &Theme) -> container::Style {
 
 pub(in crate::ui) fn popup(theme: &Theme) -> container::Style {
     container::Style::default()
-        .background(shade(theme, Color::WHITE, rgb(0x232C35)))
+        .background(shade(theme, colors::LIGHT_SURFACE, colors::DARK_SURFACE))
         .border(
             Border::default()
                 .width(1)
@@ -128,8 +131,8 @@ pub(in crate::ui) fn avatar(_: &Theme, chat_id: i64, size: u32) -> container::St
 
 pub(in crate::ui) fn badge(theme: &Theme) -> container::Style {
     container::Style::default()
-        .background(theme.palette().primary)
-        .color(on_accent(theme))
+        .background(shade(theme, rgb(0x40A7E3), rgb(0x4082BC)))
+        .color(Color::WHITE)
         .border(Border::default().rounded(metrics::BADGE_RADIUS))
 }
 
@@ -147,7 +150,12 @@ pub(in crate::ui) fn bubble(
     } else {
         container::Style::default().background(shade(theme, Color::WHITE, colors::DARK_INCOMING))
     };
-    style.border(Border::default().rounded(radius))
+    let text = if outgoing {
+        shade(theme, colors::LIGHT.text, rgb(0xE4ECF2))
+    } else {
+        theme.palette().text
+    };
+    style.color(text).border(Border::default().rounded(radius))
 }
 
 pub(in crate::ui) fn media_badge(_: &Theme) -> container::Style {
@@ -176,7 +184,7 @@ pub(in crate::ui) fn media_action(theme: &Theme, status: button::Status) -> butt
 pub(in crate::ui) fn bubble_metadata(theme: &Theme, outgoing: bool) -> text::Style {
     if outgoing {
         text::Style {
-            color: Some(shade(theme, rgb(0x41635B), rgb(0xB5CCC5))),
+            color: Some(shade(theme, rgb(0x497641), rgb(0xA9C8E6))),
         }
     } else {
         muted_text(theme)
@@ -185,7 +193,7 @@ pub(in crate::ui) fn bubble_metadata(theme: &Theme, outgoing: bool) -> text::Sty
 
 pub(in crate::ui) fn accent_text(theme: &Theme) -> text::Style {
     text::Style {
-        color: Some(theme.palette().primary),
+        color: Some(shade(theme, colors::LIGHT_LINK, colors::DARK_LINK)),
     }
 }
 
@@ -198,7 +206,7 @@ pub(in crate::ui) fn unread_rule(theme: &Theme) -> rule::Style {
 
 pub(in crate::ui) fn date_chip(theme: &Theme) -> container::Style {
     container::Style::default()
-        .background(shade(theme, rgb(0xDEE9E8), rgb(0x253039)))
+        .background(shade(theme, rgb(0xF1F1F1), rgb(0x213040)))
         .border(Border::default().rounded(12.0))
 }
 
@@ -220,16 +228,14 @@ pub(in crate::ui) fn viewer_action(theme: &Theme, status: button::Status) -> but
     let mut style = toolbar_action(theme, status);
     style.text_color = Color::WHITE;
     style.background = Some(match status {
-        button::Status::Hovered | button::Status::Pressed => rgb(0x303C46).into(),
-        _ => rgb(0x232C35).into(),
+        button::Status::Hovered | button::Status::Pressed => rgb(0x232E3C).into(),
+        _ => colors::DARK_SURFACE.into(),
     });
     style
 }
 
 pub(in crate::ui) fn active_toolbar_action(theme: &Theme, status: button::Status) -> button::Style {
-    let mut style = chat_button(theme, status, true);
-    style.text_color = theme.palette().primary;
-    style
+    chat_button(theme, status, true)
 }
 
 pub(in crate::ui) fn toolbar_action(theme: &Theme, status: button::Status) -> button::Style {
@@ -242,21 +248,17 @@ pub(in crate::ui) fn toolbar_action(theme: &Theme, status: button::Status) -> bu
     style
 }
 
-fn on_accent(theme: &Theme) -> Color {
-    shade(theme, Color::WHITE, rgb(0x102A25))
-}
-
 pub(in crate::ui) fn primary_action(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = chat_button(theme, status, false);
     let color = match status {
-        button::Status::Active => theme.palette().primary,
-        button::Status::Hovered => shade(theme, rgb(0x085D51), rgb(0x99EBD6)),
-        button::Status::Pressed => shade(theme, rgb(0x094F46), rgb(0x60BFA8)),
+        button::Status::Active => shade(theme, rgb(0x40A7E3), rgb(0x2F6EA5)),
+        button::Status::Hovered => shade(theme, rgb(0x39A5DB), rgb(0x3476AB)),
+        button::Status::Pressed => shade(theme, rgb(0x2095D0), rgb(0x3B7CB1)),
         button::Status::Disabled => input_background(theme),
     };
     style.background = Some(color.into());
     if status != button::Status::Disabled {
-        style.text_color = on_accent(theme);
+        style.text_color = Color::WHITE;
     }
     style
 }
