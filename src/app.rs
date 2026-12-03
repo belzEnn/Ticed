@@ -2436,7 +2436,7 @@ async fn deliver_notification(title: String) {
     run_desktop_command(
         "notify-send",
         [
-            "--app-name=Telegram".into(),
+            "--app-name=Ticed".into(),
             "--".into(),
             title,
             "New message".into(),

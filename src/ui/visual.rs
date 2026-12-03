@@ -691,7 +691,7 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
                 }
                 message => app::visual_demo_update(state, message),
             },
-            "tg-desktop-rs visual fixture",
+            "Ticed visual fixture",
             scale,
         );
     }
@@ -720,7 +720,7 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
                 false,
             )
         },
-        "tg-desktop-rs performance fixture",
+        "Ticed performance fixture",
         1.0,
     )
 }

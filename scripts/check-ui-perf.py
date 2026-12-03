@@ -16,7 +16,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-TITLE = "tg-desktop-rs performance fixture"
+TITLE = "Ticed performance fixture"
 ACTIONS = {
     "scroll": "scroll_applied",
     "switch": "history_ready",

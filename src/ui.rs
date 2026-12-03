@@ -28,7 +28,7 @@ pub fn run(backend: Adapter, scheme: ColorScheme) -> iced::Result {
     run_window(
         move || app::boot(backend.clone(), scheme),
         app::update,
-        "tg-desktop-rs",
+        "Ticed",
         1.0,
     )
 }
