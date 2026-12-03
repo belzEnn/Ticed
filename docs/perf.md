@@ -544,3 +544,77 @@ and 50 frames. Values are the median of the three runs.
 The fixture measures scrolling through synthetic history. An authenticated
 Test DC session is still needed for after-login, open-chat, and one-hour RSS
 and for live feature response times.
+
+## Conversation UI polish
+
+Arch Linux x86-64, Linux 7.3.6, Rust stable 1.98, iced 0.14 and tiny-skia.
+The release builds used the same pinned dependencies and local TDLib 1.8.61.
+The reference was `28c416c`. Noto Sans and the installed Noto CJK families
+were available. The offscreen fixture used 1024 × 768 logical pixels at 1×
+for timing, with separate visual checks at 150%.
+
+### Headless
+
+Medians of three independent runs. Each interactive run contributed 50
+timed iterations. Startup contributed one sample per process. Layout and
+offscreen raster/readback times are p50 / p95 in milliseconds.
+
+| Scenario | Layout before → after | Raster before → after | End RSS before → after, KiB |
+| --- | ---: | ---: | ---: |
+| Startup | 0.291 / 0.291 → 0.476 / 0.476 | 5.938 / 5.938 → 7.977 / 7.977 | 9,728 → 10,144 |
+| Scroll, 250 messages | 0.390 / 0.832 → 0.430 / 0.737 | 9.799 / 11.497 → 9.115 / 9.752 | 15,516 → 15,748 |
+| Scroll, 10,000 messages | 0.699 / 1.262 → 0.855 / 1.524 | 9.868 / 10.704 → 9.189 / 10.522 | 19,812 → 20,680 |
+| Resize | 0.356 / 0.554 → 0.483 / 1.172 | 10.234 / 11.325 → 9.117 / 10.561 | 15,712 → 16,088 |
+| Typing | 0.184 / 0.244 → 0.206 / 0.309 | 9.186 / 9.658 → 8.528 / 9.320 | 25,952 → 24,244 |
+| Typing + older page | 0.191 / 0.284 → 0.206 / 0.327 | 9.315 / 9.989 → 8.523 / 10.186 | 25,112 → 26,356 |
+| Switch, mixed scripts | 0.826 / 1.030 → 0.886 / 1.158 | 9.565 / 10.161 → 8.596 / 9.223 | 22,400 → 22,996 |
+| Switch, Latin-only | 0.677 / 0.872 → 0.822 / 1.240 | 9.376 / 10.474 → 9.283 / 9.802 | 20,608 → 21,360 |
+
+The maximum measured history tree, including two spacers, changed from 14
+to 13 children at 250 messages and stayed at 14 for 10,000 messages. The
+first resize pass exceeded the layout target after adding width-based
+ellipsis. Reusing shaped text and replacing two full-width decorative
+shadows with rules brought the warm scenarios within the agreed tolerances.
+Startup rasterization increased by about 2 ms with the new sign-in card.
+
+### Native Linux
+
+The XWayland replay used the repository runner with an XTest driver. One paired
+run produced 24 wheel inputs, four chat switches, 22 typed keys, and five
+resizes per build. This table reports input dispatch to the app's trace marker.
+The run supplied no compositor presentation timestamps.
+
+| Input | Matched before / after | p50 / p95 before, ms | p50 / p95 after, ms |
+| --- | ---: | ---: | ---: |
+| Wheel | 23 / 22 | 5.117 / 25.086 | 11.214 / 22.216 |
+| Chat history ready | 4 / 4 | 6.414 / 6.778 | 6.464 / 6.733 |
+| Typing | 22 / 22 | 0.589 / 0.834 | 0.579 / 0.751 |
+| Resize | 5 / 5 | 16.938 / 19.821 | 14.630 / 15.974 |
+
+After synthetic startup, RSS was 35,596 → 37,716 KiB. After switching to
+the first loaded fixture chat it was 36,272 → 38,572 KiB. Peak RSS was
+37,576 → 39,864 KiB. Four-second idle windows recorded zero CPU ticks
+without editor focus in both builds. With editor focus the count changed
+from one to two ticks, or 0.25% → 0.50% of one CPU core during that sample.
+XDamage reported 1 notification in each unfocused window and 9 in each focused
+window. These counts include the initial XDamage notification. Neither
+process emitted replay warnings or dropped performance log records.
+
+The native Wayland fixture also reached its ready marker with three surface
+commits during startup in each build and zero commits during the four-second
+settled interval. The compositor advertised presentation feedback and the
+client recorded surface commits. Frame presentation timestamps were unavailable.
+
+The 150% XWayland visual pass covered the composer, popup, and a delayed
+search tooltip. Thirty-six XWayland cycles switched between popup and dock
+and opened and closed the photo viewer. RSS rose from 45,044 KiB to 50,784 KiB
+by the sixth cycle and ended at 50,800 KiB after a two-second settle. The last
+30 cycles added 16 KiB to the resident set. This run used the extended photo
+fixture. It reports process RSS and leaves heap object counts unmeasured.
+
+### Test DC
+
+Login, loading 50 real messages, and one-hour idle RSS require an authenticated
+isolated Test DC environment. The synthetic fixture covers state and layout.
+Test DC is still needed for server latency and live send, edit, delete,
+forwarding, and file-transfer acceptance.

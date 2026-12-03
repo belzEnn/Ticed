@@ -1,12 +1,16 @@
 pub(super) mod composer;
+pub(super) mod controls;
+mod dates;
+pub(super) mod emoji;
 pub(super) mod history;
+mod labels;
 pub(super) mod message;
 pub(super) mod overlay;
 pub(super) mod sidebar;
 
 use iced::{
     Element, Fill,
-    widget::{button, container, image, row, text},
+    widget::{container, image, row, rule, stack, text},
 };
 
 use crate::{app, domain::ChatSummary};
@@ -16,54 +20,74 @@ use super::theme::{appearance, metrics as m, typography as ty};
 pub(super) fn chat_header<'a>(
     state: &app::State,
     chat: Option<&'a ChatSummary>,
+    inset: f32,
 ) -> Element<'a, app::Message> {
-    let title = chat.map_or("", |chat| chat.title.as_str());
-    let logout_pending = state.logout_pending();
+    let title = chat.map_or("", chat_title);
     let title = row![]
-        .extend(chat.map(|chat| chat_avatar(state, chat)))
-        .push(
-            container(
-                text(title)
-                    .size(ty::CHAT_TITLE)
-                    .font(ty::HEADING_FONT)
-                    .wrapping(text::Wrapping::None),
-            )
-            .width(Fill)
-            .clip(true),
-        )
+        .extend(chat.map(|chat| sized_avatar(state, chat, 32)))
+        .push(labels::line(
+            title,
+            ty::HEADING_FONT,
+            ty::CHAT_TITLE,
+            21.0,
+            false,
+        ))
         .align_y(iced::Alignment::Center)
         .spacing(m::GAP)
         .width(Fill);
-    container(
-        row![
-            title,
-            super::theme_button(state.color_scheme()),
-            button(if logout_pending {
-                "Logging out…"
+    let search = chat.map(|_| {
+        controls::icon_button(
+            controls::Icon::Search,
+            "Search this chat (Ctrl+F)",
+            36,
+            Some(app::Message::SearchInOpenChat),
+            appearance::toolbar_action,
+        )
+    });
+    let header = container(row![title].extend(search).align_y(iced::Alignment::Center))
+        .width(Fill)
+        .center_y(m::HEADER_HEIGHT)
+        .style(appearance::surface)
+        .padding(iced::Padding::ZERO.left(inset).right(inset))
+        .into();
+    surface_edge(header, false)
+}
+
+pub(super) fn surface_edge(
+    content: Element<'_, app::Message>,
+    top: bool,
+) -> Element<'_, app::Message> {
+    stack![
+        content,
+        container(rule::horizontal(1).style(appearance::divider))
+            .width(Fill)
+            .height(Fill)
+            .align_y(if top {
+                iced::alignment::Vertical::Top
             } else {
-                "Log out"
-            })
-            .style(appearance::toolbar_action)
-            .padding(m::ACTION_PADDING)
-            .on_press_maybe((!logout_pending).then_some(app::Message::LogOut)),
-        ]
-        .align_y(iced::Alignment::Center)
-        .spacing(m::GAP),
-    )
-    .width(Fill)
-    .height(m::HEADER_HEIGHT)
-    .style(appearance::surface)
-    .align_y(iced::Alignment::Center)
-    .padding([0, m::CONVERSATION_PADDING])
+                iced::alignment::Vertical::Bottom
+            }),
+    ]
     .into()
 }
 
 fn chat_avatar<'a>(state: &app::State, chat: &ChatSummary) -> Element<'a, app::Message> {
-    if let Some(handle) = state.chat_avatar(chat) {
-        return image(handle.clone())
-            .width(m::AVATAR_SIZE)
-            .height(m::AVATAR_SIZE)
+    sized_avatar(state, chat, m::AVATAR_SIZE)
+}
+
+fn sized_avatar<'a>(
+    state: &app::State,
+    chat: &ChatSummary,
+    size: u32,
+) -> Element<'a, app::Message> {
+    if chat.is_saved_messages {
+        return container(text("▣").font(ty::HEADING_FONT))
+            .center(size)
+            .style(appearance::badge)
             .into();
+    }
+    if let Some(handle) = state.chat_avatar(chat) {
+        return image(handle.clone()).width(size).height(size).into();
     }
     let initial = chat
         .title
@@ -73,24 +97,19 @@ fn chat_avatar<'a>(state: &app::State, chat: &ChatSummary) -> Element<'a, app::M
         .to_uppercase()
         .to_string();
     container(text(initial).font(ty::HEADING_FONT))
-        .center(m::AVATAR_SIZE)
-        .style(appearance::avatar)
+        .center(size)
+        .style({
+            let id = chat.id;
+            move |theme| appearance::avatar(theme, id, size)
+        })
         .into()
 }
 
-fn time_label(unix_seconds: Option<i32>, prefix: &str, suffix: &str) -> String {
-    if let Some(seconds) = unix_seconds {
-        // TDLib supplies Unix seconds. Both surfaces use UTC.
-        let minutes = seconds / 60;
-        format!(
-            "{prefix}{:02}:{:02}{suffix}",
-            minutes / 60 % 24,
-            minutes % 60
-        )
+fn chat_title(chat: &ChatSummary) -> &str {
+    if chat.is_saved_messages {
+        "Saved Messages"
     } else {
-        format!("{} {}", prefix.trim_end(), suffix.trim_start())
-            .trim()
-            .to_owned()
+        &chat.title
     }
 }
 

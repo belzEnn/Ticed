@@ -88,7 +88,11 @@ enum BackendCommand {
     SubmitPhone(String),
     SubmitCode(String),
     SubmitPassword(String),
-    OpenChat(i64, Option<HistoryLocation>),
+    OpenChat {
+        chat_id: i64,
+        request_id: u64,
+        location: Option<HistoryLocation>,
+    },
     ResolveLink {
         request_id: u64,
         url: Box<str>,
@@ -352,10 +356,15 @@ impl Adapter {
     pub(crate) async fn open_chat(
         &self,
         chat_id: i64,
+        request_id: u64,
         location: Option<HistoryLocation>,
     ) -> Result<(), AdapterCommandError> {
-        self.send_command(BackendCommand::OpenChat(chat_id, location))
-            .await
+        self.send_command(BackendCommand::OpenChat {
+            chat_id,
+            request_id,
+            location,
+        })
+        .await
     }
 
     /// Resolves an in-app Telegram URL without invoking a browser.
@@ -826,7 +835,7 @@ async fn run_supervisor(
                         });
                     }
                 }
-                Some(BackendCommand::OpenChat(chat_id, location)) => {
+                Some(BackendCommand::OpenChat { chat_id, request_id, location }) => {
                     let started = std::time::Instant::now();
                     tracing::debug!(target: "tg_desktop_rs::perf", event = "backend_open_start");
                     if let Some((_, job)) = history_page_job.take() {
@@ -857,7 +866,7 @@ async fn run_supervisor(
                                 elapsed_us = started.elapsed().as_micros() as u64, ok = false,
                             );
                             let event = location.map_or(
-                                BackendEvent::ChatHistoryError { chat_id, message },
+                                BackendEvent::ChatHistoryError { chat_id, request_id, message },
                                 |request| BackendEvent::LocatedHistory { request, result: Err("Could not open the chat.") },
                             );
                             let _ = events.send(event).await;
@@ -878,7 +887,7 @@ async fn run_supervisor(
                     open_history_job = Some(if let Some(location) = location {
                         background_requests.spawn(load_located_history(location, client_id))
                     } else {
-                        background_requests.spawn(load_open_history(chat_id, client_id, started))
+                        background_requests.spawn(load_open_history(chat_id, request_id, client_id, started))
                     });
                 }
                 Some(BackendCommand::LoadMediaPreview { chat_id, request_id, source }) => {
@@ -1857,7 +1866,12 @@ async fn read_chat_page(
     })
 }
 
-async fn load_open_history(chat_id: i64, client_id: i32, started: Instant) -> BackendEvent {
+async fn load_open_history(
+    chat_id: i64,
+    request_id: u64,
+    client_id: i32,
+    started: Instant,
+) -> BackendEvent {
     let result =
         tokio::time::timeout(HISTORY_TIMEOUT, load_initial_history(chat_id, client_id)).await;
     tracing::debug!(
@@ -1868,15 +1882,18 @@ async fn load_open_history(chat_id: i64, client_id: i32, started: Instant) -> Ba
     match result {
         Ok(Ok((messages, has_older_messages))) => BackendEvent::ChatHistoryLoaded {
             chat_id,
+            request_id,
             messages,
             has_older_messages,
         },
         Ok(Err(error)) => BackendEvent::ChatHistoryError {
             chat_id,
+            request_id,
             message: format!("Could not load chat history (error {}).", error.code),
         },
         Err(_) => BackendEvent::ChatHistoryError {
             chat_id,
+            request_id,
             message: "Loading chat history timed out.".into(),
         },
     }
@@ -2027,8 +2044,30 @@ fn decode_thumbnail(bytes: Vec<u8>, format: MediaFormat, avatar: bool) -> Option
     Some(media_pixels(if avatar {
         circular_avatar(pixels)
     } else {
-        pixels.into_rgba8()
+        let mut rgba = pixels.into_rgba8();
+        round_thumbnail_corners(&mut rgba);
+        rgba
     }))
+}
+
+fn round_thumbnail_corners(image: &mut image::RgbaImage) {
+    let (width, height) = image.dimensions();
+    let radius = (width.max(height) as f32 * 0.04).min(width.min(height) as f32 / 2.0);
+    for y in 0..radius.ceil() as u32 {
+        for x in 0..radius.ceil() as u32 {
+            let distance = (radius - x as f32 - 0.5).hypot(radius - y as f32 - 0.5);
+            let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+            for (x, y) in [
+                (x, y),
+                (width - 1 - x, y),
+                (x, height - 1 - y),
+                (width - 1 - x, height - 1 - y),
+            ] {
+                let alpha = &mut image.get_pixel_mut(x, y).0[3];
+                *alpha = (f32::from(*alpha) * coverage).round() as u8;
+            }
+        }
+    }
 }
 
 fn circular_avatar(image: image::DynamicImage) -> image::RgbaImage {

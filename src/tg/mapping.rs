@@ -18,9 +18,9 @@ use crate::domain::{
     ChatSummary, ConnectionState, ConversationTarget, Document, DownloadProgress, MEDIA_MAX_EDGE,
     MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
     MediaSource, MediaViewSource, MessageActions, MessageAddress, MessageBody, MessageLink,
-    MessagePreview, MessageReply, SearchHit, TextRun, TextStyle, VIDEO_PREVIEW_PREFIX_BYTES,
-    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoPreviewSource,
-    conceal_spoilers,
+    MessagePreview, MessageReply, SearchHit, SenderId, TextRun, TextStyle,
+    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
+    VIEW_PHOTO_MAX_EDGE, VideoPreviewSource, conceal_spoilers,
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -91,6 +91,7 @@ pub(super) fn chat_summary(
     let last_message = chat.last_message.as_ref();
     ChatSummary {
         id: chat.id,
+        is_saved_messages: matches!(&chat.r#type, ChatType::Private(peer) if Some(peer.user_id) == account_user_id),
         kind: match &chat.r#type {
             ChatType::Private(_) | ChatType::Secret(_) => ChatKind::Private,
             ChatType::Supergroup(group) if group.is_channel => ChatKind::Channel,
@@ -317,6 +318,11 @@ pub(super) fn chat_message(
     sender_name: String,
     origin_name: Option<String>,
 ) -> ChatMessage {
+    let sender_id = match message_sender(&message) {
+        MessageSenderReference::User(id) if id > 0 => Some(SenderId::User(id)),
+        MessageSenderReference::Chat(id) if id != 0 => Some(SenderId::Chat(id)),
+        _ => None,
+    };
     let reply = message_reply(&mut message);
     let forwarded_from = message.forward_info.map(|forward| {
         let name = match &forward.origin {
@@ -337,6 +343,7 @@ pub(super) fn chat_message(
         id: message.id,
         date: message.date,
         sender_name,
+        sender_id,
         text,
         text_runs,
         links,

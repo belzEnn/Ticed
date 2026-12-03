@@ -8,12 +8,16 @@ mod visual;
 pub(crate) use visual::run_perf_fixture;
 
 use crate::{app, config::ColorScheme, domain::AuthorizationState, tg::Adapter};
-use components::{composer, history, overlay, sidebar};
+use components::{
+    composer,
+    controls::{Divider, disable_interaction, focus_button},
+    emoji, history, overlay, sidebar,
+};
 use iced::{
     Element, Fill,
     widget::{
-        button, column, mouse_area, opaque, responsive, row, rule, scrollable, space, stack, text,
-        text_input,
+        button, column, container, mouse_area, opaque, pin, responsive, row, scrollable, space,
+        stack, text, text_input,
     },
     window,
 };
@@ -25,6 +29,7 @@ pub fn run(backend: Adapter, scheme: ColorScheme) -> iced::Result {
         move || app::boot(backend.clone(), scheme),
         app::update,
         "tg-desktop-rs",
+        1.0,
     )
 }
 
@@ -32,6 +37,7 @@ fn run_window(
     boot: impl Fn() -> (app::State, iced::Task<app::Message>) + 'static,
     update: impl Fn(&mut app::State, app::Message) -> iced::Task<app::Message> + 'static,
     title: &'static str,
+    scale: f32,
 ) -> iced::Result {
     iced::application(boot, update, view)
         .title(move |_: &app::State| title.to_owned())
@@ -44,14 +50,25 @@ fn run_window(
         .subscription(app::subscription)
         .theme(|state: &app::State| theme::iced_theme(state.color_scheme()))
         .default_font(theme::typography::BODY_FONT)
+        .scale_factor(move |_| scale)
         .run()
 }
 
 fn workspace(state: &app::State) -> Element<'_, app::Message> {
     let open_chat = state.open_chat_id().and_then(|id| state.chat(id));
+    let modal = state.media_viewer().is_some()
+        || state.delete_confirmation().is_some()
+        || state.message_menu().is_some()
+        || state.account_menu();
     let main = responsive(move |available| {
+        let (sidebar_width, dock) = workspace_columns(state, available.width);
+        let chat_width = available.width
+            - sidebar_width
+            - m::PANE_DIVIDER as f32
+            - if dock { 301.0 } else { 0.0 };
+        let inset = m::lane_inset(chat_width);
         let mut conversation = column![
-            components::chat_header(state, open_chat),
+            components::chat_header(state, open_chat, inset),
             history::view(state, open_chat),
         ];
         if let Some(error) = state.link_error() {
@@ -64,17 +81,49 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 .padding(m::ACTION_PADDING),
             );
         }
-        if state.open_chat_can_send_text() || state.is_editing() {
-            conversation = conversation.push(composer::view(state));
+        if state.open_chat_can_send_text()
+            || state.is_editing()
+            || state.forward_selection().is_some()
+        {
+            conversation = conversation.push(composer::view(state, inset));
+        } else if state.open_chat_id().is_some() {
+            conversation = conversation.push(
+                container(
+                    text(if state.text_permission_known() {
+                        "Read-only"
+                    } else {
+                        "Checking message permissions…"
+                    })
+                    .size(13)
+                    .style(theme::appearance::muted_text),
+                )
+                .width(Fill)
+                .height(56)
+                .align_y(iced::Alignment::Center)
+                .padding(iced::Padding::ZERO.horizontal(inset))
+                .style(theme::appearance::surface),
+            );
         }
-        row![
-            sidebar::view(state, m::sidebar_width(available.width)),
-            rule::vertical(m::PANE_DIVIDER).style(theme::appearance::divider),
+        let mut panes = row![
+            sidebar::view(state, sidebar_width),
+            Element::new(Divider {
+                dragging: state.sidebar_dragging(),
+                sidebar_width,
+                dock,
+            }),
             conversation.width(Fill).height(Fill),
         ]
         .width(Fill)
-        .height(Fill)
-        .into()
+        .height(Fill);
+        if dock {
+            panes = panes
+                .push(iced::widget::rule::vertical(1).style(theme::appearance::divider))
+                .push(emoji::view(state, 300.0, available.height));
+        }
+        disable_interaction(
+            panes.into(),
+            modal || (state.emoji_picker().is_some() && !dock),
+        )
     });
     let mut layers = stack![main].width(Fill).height(Fill);
     if let Some(viewer) = state.media_viewer() {
@@ -105,8 +154,90 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 !state.forward_pending(),
                 !state.is_editing() && !state.mutation_pending(),
             ));
+    } else if state.account_menu() {
+        layers = layers
+            .push(opaque(
+                mouse_area(space().width(Fill).height(Fill))
+                    .on_press(app::Message::CloseAccountMenu),
+            ))
+            .push(account_menu(state));
+    } else if state.emoji_picker().is_some() {
+        layers = layers.push(responsive(move |available| {
+            let (sidebar, dock) = workspace_columns(state, available.width);
+            if dock {
+                return space().into();
+            }
+            let width = 320.0_f32.min(available.width - 16.0);
+            let height = 380.0_f32.min(available.height - 66.0);
+            let chat_width = available.width - sidebar - 1.0;
+            let x = (sidebar + 1.0 + m::lane_inset(chat_width))
+                .clamp(8.0, available.width - width - 8.0);
+            let y = available.height - 54.0 - height;
+            stack![
+                opaque(
+                    mouse_area(space().width(Fill).height(Fill)).on_press(app::Message::CloseEmoji)
+                ),
+                pin(opaque(emoji::view(state, width, height))).position(iced::Point::new(x, y)),
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into()
+        }));
     }
     layers.into()
+}
+
+fn workspace_columns(state: &app::State, width: f32) -> (f32, bool) {
+    let sidebar = m::preferred_sidebar_width(width, state.sidebar_preferred());
+    if state.emoji_picker().is_none() || width < 1280.0 {
+        return (sidebar, false);
+    }
+    let dock_limit = width - 902.0;
+    match state.sidebar_drag_dock() {
+        Some(true) => (sidebar.min(dock_limit), true),
+        Some(false) => (sidebar, false),
+        None => (sidebar, sidebar <= dock_limit),
+    }
+}
+
+fn account_menu(state: &app::State) -> Element<'_, app::Message> {
+    let motion = if state.reduce_motion() {
+        "✓  Reduce motion"
+    } else {
+        "Reduce motion"
+    };
+    let pending = state.logout_pending();
+    let menu = column![
+        focus_button(
+            theme_button(state.color_scheme()).width(Fill),
+            Some(app::Message::ToggleTheme),
+            None
+        ),
+        focus_button(
+            button(motion)
+                .width(Fill)
+                .padding(m::ACTION_PADDING)
+                .style(theme::appearance::toolbar_action),
+            Some(app::Message::ToggleReduceMotion),
+            None
+        ),
+        focus_button(
+            button(if pending { "Logging out…" } else { "Log out" })
+                .width(Fill)
+                .padding(m::ACTION_PADDING)
+                .style(theme::appearance::toolbar_action),
+            (!pending).then_some(app::Message::LogOut),
+            None
+        ),
+    ];
+    container(opaque(
+        container(menu)
+            .width(196)
+            .padding(6)
+            .style(theme::appearance::popup),
+    ))
+    .padding(iced::Padding::ZERO.top(50).left(12))
+    .into()
 }
 
 fn view(state: &app::State) -> Element<'_, app::Message> {
@@ -116,66 +247,83 @@ fn view(state: &app::State) -> Element<'_, app::Message> {
     if state.authorization_state() == Some(AuthorizationState::Ready) {
         return workspace(state);
     }
-    let mut content = column![text("Sign in to Telegram")]
-        .padding(m::SIGN_IN_PADDING)
-        .spacing(m::GAP_SECTION);
+    let mut content = column![
+        text("Sign in to Telegram")
+            .size(22)
+            .font(theme::typography::HEADING_FONT)
+    ]
+    .padding(m::SIGN_IN_PADDING)
+    .spacing(m::GAP_SECTION);
 
-    match state.authorization_state() {
-        Some(AuthorizationState::WaitPhoneNumber) => {
-            content = content
-                .push(text("Enter your phone number with country code"))
-                .push(
-                    text_input("+123456789", state.phone())
-                        .on_input(app::Message::PhoneChanged)
-                        .on_submit(app::Message::SubmitPhone),
-                )
-                .push(button("Continue").on_press(app::Message::SubmitPhone));
-        }
-        Some(AuthorizationState::WaitCode) => {
-            content = content
-                .push(text("Enter the login code sent by Telegram"))
-                .push(
-                    text_input("Login code", state.code())
-                        .on_input(app::Message::CodeChanged)
-                        .on_submit(app::Message::SubmitCode),
-                )
-                .push(button("Continue").on_press(app::Message::SubmitCode));
-        }
-        Some(AuthorizationState::WaitPassword) => {
-            content = content
-                .push(text("Enter your two-step verification password"))
-                .push(
-                    text_input("Password", state.password())
-                        .on_input(app::Message::PasswordChanged)
-                        .secure(true)
-                        .on_submit(app::Message::SubmitPassword),
-                )
-                .push(button("Continue").on_press(app::Message::SubmitPassword));
-        }
-        Some(AuthorizationState::WaitRegistration) => {
-            content = content.push(text("Account registration is not supported yet."));
-        }
-        Some(AuthorizationState::WaitTdlibParameters) => {
-            content = content.push(text(
-                "Initializing Telegram. The login form will appear when ready.",
-            ));
-        }
-        Some(AuthorizationState::Closed) => {
-            content = content.push(text("Telegram connection closed"));
-        }
-        Some(state) => {
-            content = content.push(text(format!("Connecting: {}", state.as_str())));
-        }
-        None => {
-            content = content.push(text("Connecting to Telegram…"));
-        }
+    let pending = state.authorization_pending();
+    let input = match state.authorization_state() {
+        Some(AuthorizationState::WaitPhoneNumber) => Some((
+            "Enter your phone number with country code",
+            "+123456789",
+            state.phone(),
+            app::Message::PhoneChanged as fn(String) -> app::Message,
+            app::Message::SubmitPhone,
+            false,
+        )),
+        Some(AuthorizationState::WaitCode) => Some((
+            "Enter the login code sent by Telegram",
+            "Login code",
+            state.code(),
+            app::Message::CodeChanged as fn(String) -> app::Message,
+            app::Message::SubmitCode,
+            false,
+        )),
+        Some(AuthorizationState::WaitPassword) => Some((
+            "Enter your two-step verification password",
+            "Password",
+            state.password(),
+            app::Message::PasswordChanged as fn(String) -> app::Message,
+            app::Message::SubmitPassword,
+            true,
+        )),
+        _ => None,
+    };
+    if let Some((label, placeholder, value, change, submit, secure)) = input {
+        let submit = (!pending && !value.trim().is_empty()).then_some(submit);
+        let mut field = text_input(placeholder, value)
+            .size(15)
+            .padding([10, 12])
+            .style(theme::appearance::search)
+            .secure(secure)
+            .on_input_maybe((!pending).then_some(change))
+            .on_submit_maybe(submit.clone());
+        field = field.id("authorization");
+        content = content.push(text(label)).push(field).push(focus_button(
+            button(if pending { "Checking…" } else { "Continue" })
+                .height(40)
+                .width(Fill)
+                .style(theme::appearance::primary_action),
+            submit,
+            None,
+        ));
+    } else {
+        content = content.push(match state.authorization_state() {
+            Some(AuthorizationState::WaitRegistration) => {
+                text("Account registration is not supported yet.")
+            }
+            Some(AuthorizationState::WaitTdlibParameters) => text("Initializing Telegram…"),
+            Some(AuthorizationState::Closed) => text("Telegram connection closed"),
+            Some(stage) => text(format!("Connecting to Telegram · {}", stage.as_str())),
+            None => text("Connecting to Telegram…"),
+        });
     }
 
     if let Some(error) = state.authorization_error() {
         content = content.push(text(error).style(theme::appearance::error_text));
     }
 
-    scrollable(content.push(theme_button(state.color_scheme()))).into()
+    iced::widget::center(scrollable(
+        container(content.push(theme_button(state.color_scheme())))
+            .width(380)
+            .style(theme::appearance::popup),
+    ))
+    .style(theme::appearance::conversation)
+    .into()
 }
 
 fn theme_button<'a>(scheme: ColorScheme) -> iced::widget::Button<'a, app::Message> {

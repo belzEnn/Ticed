@@ -98,6 +98,7 @@ pub enum BackendEvent {
     /// The requested chat history was loaded.
     ChatHistoryLoaded {
         chat_id: i64,
+        request_id: u64,
         messages: Vec<ChatMessage>,
         has_older_messages: bool,
     },
@@ -219,6 +220,7 @@ pub enum BackendEvent {
     /// A chat history request failed with a safe-to-display message.
     ChatHistoryError {
         chat_id: i64,
+        request_id: u64,
         message: String,
     },
 }
@@ -692,12 +694,20 @@ pub struct MessageBody {
     pub media: Option<MediaPreview>,
 }
 
+/// Stable sender identity within a Telegram message history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderId {
+    User(i64),
+    Chat(i64),
+}
+
 /// A message row with backend-independent display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: i64,
     pub date: i32,
     pub sender_name: String,
+    pub sender_id: Option<SenderId>,
     pub text: String,
     /// Empty for plain text. Otherwise covers the full text in byte order.
     pub text_runs: Box<[TextRun]>,
@@ -861,6 +871,7 @@ impl ChatKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSummary {
     pub id: i64,
+    pub is_saved_messages: bool,
     pub kind: ChatKind,
     pub title: String,
     pub avatar_file_id: Option<i32>,

@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 
-use super::{chat_avatar, delivery_mark, time_label};
+use super::{
+    chat_avatar, chat_title,
+    controls::{Icon, focus_button, icon_button},
+    dates, delivery_mark, labels,
+};
 
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use crate::{
@@ -14,7 +18,7 @@ use iced::{
         widget::{Id, Operation, Tree, operation, tree},
     },
     mouse,
-    widget::{button, column, container, row, scrollable, text, text_input},
+    widget::{button, column, container, row, scrollable, space, text, text_input, tooltip},
     window,
 };
 
@@ -39,6 +43,10 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
         chats = chats.push(text("Loading chats…").style(appearance::muted_text));
     }
     let list = scrollable(chats)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new().width(10).scroller_width(4),
+        ))
+        .style(appearance::scrollbar)
         .height(Length::Fill)
         .id(app::CHAT_LIST_SCROLL_ID)
         .on_scroll(|viewport| {
@@ -70,27 +78,20 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
         Some(ConnectionState::Online) | None => None,
     };
     let mut content = column![].height(Fill);
-    if !forwarding {
-        let controls =
-            row![button("Search all").on_press(app::Message::OpenSearch(SearchScope::Global))]
-                .spacing(m::GAP_TINY)
-                .padding(m::SIDEBAR_INSET)
-                .extend(state.open_chat_id().map(|chat_id| {
-                    button("In this chat")
-                        .on_press(app::Message::OpenSearch(SearchScope::Chat(chat_id)))
-                        .into()
-                }));
-        content = content.push(controls);
+    if forwarding {
+        content = content.push(
+            container(text("Choose a chat to forward to").size(ty::PREVIEW))
+                .padding([0, 12])
+                .center_y(m::HEADER_HEIGHT),
+        );
+    } else {
+        content = content.push(search_bar(None));
     }
     if state.folders().len() > 1 {
         let tabs = row(state.folders().iter().map(|folder| {
             let selected = state.chat_list() == folder.list;
             button(text(folder.title.as_ref()).wrapping(text::Wrapping::None))
-                .style(if selected {
-                    button::primary
-                } else {
-                    button::secondary
-                })
+                .style(move |theme, status| appearance::chat_button(theme, status, selected))
                 .on_press(app::Message::SelectChatList(folder.list))
                 .into()
         }))
@@ -119,25 +120,60 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
         .into()
 }
 
-fn search_view(search: &app::Search) -> Element<'_, app::Message> {
-    let placeholder = match search.scope {
-        SearchScope::Global => "Search chats and messages",
-        SearchScope::Chat(_) => "Search this chat",
+fn search_bar(search: Option<&app::Search>) -> Element<'_, app::Message> {
+    let placeholder = match search.map(|search| search.scope) {
+        Some(SearchScope::Chat(_)) => "Search this chat",
+        _ => "Search chats (Ctrl+K)",
     };
-    let search_action = (!search.loading() && !search.query.trim().is_empty())
-        .then_some(app::Message::SubmitSearch);
-    let input = row![
-        text_input(placeholder, &search.query)
-            .id("sidebar-search")
-            .on_input(app::Message::SearchChanged)
-            .on_submit_maybe(
-                (!search.loading() && !search.query.trim().is_empty())
-                    .then_some(app::Message::SubmitSearch)
-            ),
-        button("Search").on_press_maybe(search_action),
-        button("Close").on_press(app::Message::CloseSearch),
-    ]
-    .spacing(m::GAP_TINY);
+    let submit = match search {
+        Some(search) if !search.loading() && !search.query.trim().is_empty() => {
+            Some(app::Message::SubmitSearch)
+        }
+        None => Some(app::Message::OpenSearch(SearchScope::Global)),
+        _ => None,
+    };
+    let menu = icon_button(
+        Icon::Menu,
+        "Application menu",
+        36,
+        Some(app::Message::ToggleAccountMenu),
+        appearance::toolbar_action,
+    );
+    let input = text_input(placeholder, search.map_or("", |search| &search.query))
+        .id("sidebar-search")
+        .size(ty::PREVIEW)
+        .padding([9, 8])
+        .style(appearance::search)
+        .on_input(app::Message::SearchChanged)
+        .on_submit_maybe(submit.clone());
+    let mut controls = row![menu, input]
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
+    if search.is_some() {
+        controls = controls
+            .push(icon_button(
+                Icon::Search,
+                "Search (Enter)",
+                36,
+                submit,
+                appearance::toolbar_action,
+            ))
+            .push(icon_button(
+                Icon::Close,
+                "Close search (Esc)",
+                36,
+                Some(app::Message::CloseSearch),
+                appearance::toolbar_action,
+            ));
+    }
+    container(controls)
+        .width(Fill)
+        .center_y(m::HEADER_HEIGHT)
+        .padding([0, 6])
+        .into()
+}
+
+fn search_view(search: &app::Search) -> Element<'_, app::Message> {
     let mut results = column![].spacing(m::GAP_TINY);
     if let Some(page) = &search.page {
         if page.chats_unavailable {
@@ -160,11 +196,13 @@ fn search_view(search: &app::Search) -> Element<'_, app::Message> {
                         .style(appearance::muted_text),
                 );
             }
-            results = results.push(button(label).width(Fill).on_press(
-                app::Message::OpenSearchHit {
+            results = results.push(focus_button(
+                button(label).width(Fill).style(appearance::toolbar_action),
+                Some(app::Message::OpenSearchHit {
                     chat_id: hit.chat_id,
                     message_id: hit.message_id,
-                },
+                }),
+                Some(format!("hit-{}-{}", hit.chat_id, hit.message_id.unwrap_or(0)).into()),
             ));
         }
         if page.next.is_some() {
@@ -180,11 +218,15 @@ fn search_view(search: &app::Search) -> Element<'_, app::Message> {
     if let Some(error) = search.error {
         results = results.push(text(error).style(appearance::error_text));
     }
-    column![input, scrollable(results).id("search-results").height(Fill)]
-        .padding(m::SIDEBAR_INSET)
-        .spacing(m::GAP_TINY)
-        .height(Fill)
-        .into()
+    column![
+        search_bar(Some(search)),
+        scrollable(container(results).padding(m::SIDEBAR_INSET))
+            .id("search-results")
+            .height(Fill)
+    ]
+    .spacing(m::GAP_TINY)
+    .height(Fill)
+    .into()
 }
 
 // Scrollable suppresses on_scroll when all rows fit. Inspect its layout on
@@ -401,62 +443,76 @@ fn chat_row<'a>(
     } else {
         Some(app::Message::OpenChat(chat.id))
     };
-    let mut heading = row![
-        container(
-            text(&chat.title)
-                .size(ty::ROW_TITLE)
-                .font(ty::HEADING_FONT)
-                .wrapping(text::Wrapping::None)
-        )
-        .width(Fill)
-        .clip(true),
-        text(chat.kind.label())
-            .size(ty::CAPTION)
-            .style(appearance::muted_text),
-    ]
-    .align_y(iced::Alignment::Center)
-    .spacing(m::GAP_INLINE);
+    let kind = match chat.kind {
+        crate::domain::ChatKind::Private => None,
+        crate::domain::ChatKind::Group => Some("◇"),
+        crate::domain::ChatKind::Channel => Some("▱"),
+    };
+    let mut heading = row![]
+        .extend(kind.map(|marker| {
+            tooltip(
+                text(marker).size(12).style(move |theme| {
+                    if selected {
+                        text::Style::default()
+                    } else {
+                        appearance::muted_text(theme)
+                    }
+                }),
+                text(chat.kind.label()).size(12),
+                tooltip::Position::FollowCursor,
+            )
+            .delay(std::time::Duration::from_millis(450))
+            .style(appearance::popup)
+            .into()
+        }))
+        .push(labels::line(
+            chat_title(chat),
+            ty::HEADING_FONT,
+            ty::ROW_TITLE,
+            19.0,
+            false,
+        ))
+        .align_y(iced::Alignment::Center)
+        .spacing(m::GAP_INLINE);
     let mark = chat
         .last_message_id
         .filter(|_| chat.last_message_is_outgoing)
         .and_then(|id| delivery_mark(id, chat.last_read_outbox_message_id));
-    let enabled = destination.is_some() || selected;
+    let use_muted = destination.is_some() && !selected;
     if chat.last_message_date.is_some() || mark.is_some() {
         let prefix = match mark {
             Some("✓✓") => "✓✓ ",
             Some(_) => "✓ ",
             None => "",
         };
-        let mut time =
-            text(time_label(chat.last_message_date, prefix, "")).size(ty::DIALOG_METADATA);
-        if enabled {
+        let date = dates::dialog_date(chat.last_message_date, state.reference_timestamp());
+        let mut time = text(format!("{prefix}{date}")).size(ty::DIALOG_METADATA);
+        if use_muted {
             time = time.style(appearance::muted_text);
         }
         heading = heading.push(time);
     }
-    let mut preview = text(preview)
-        .size(ty::PREVIEW)
-        .width(Fill)
-        .wrapping(text::Wrapping::None);
-    if enabled {
-        preview = preview.style(appearance::muted_text);
-    }
-    let preview = container(preview).width(Fill).clip(true);
+    let preview = labels::line(preview, ty::BODY_FONT, ty::PREVIEW, 17.0, use_muted);
     let details: Element<'_, _> = if chat.unread_count == 0 {
-        preview.into()
+        preview
     } else {
-        row![
-            preview,
-            container(text(chat.unread_count.to_string()).size(ty::CAPTION))
-                .padding(m::BADGE_PADDING)
-                .style(appearance::badge),
-        ]
-        .align_y(iced::Alignment::Center)
-        .spacing(m::GAP_INLINE)
-        .into()
+        row![preview, unread_badge(chat.unread_count),]
+            .align_y(iced::Alignment::Center)
+            .spacing(m::GAP_INLINE)
+            .into()
     };
-    button(
+    let button = button(
         row![
+            if selected {
+                Element::from(
+                    container(space())
+                        .width(2)
+                        .height(20)
+                        .style(appearance::badge),
+                )
+            } else {
+                Element::from(space().width(2).height(20))
+            },
             chat_avatar(state, chat),
             column![heading, details].spacing(m::GAP_TINY).width(Fill),
         ]
@@ -467,9 +523,36 @@ fn chat_row<'a>(
     .height(m::CHAT_ROW_HEIGHT)
     .width(iced::Length::Fill)
     .clip(true)
-    .style(move |theme, status| appearance::chat_button(theme, status, selected))
-    .on_press_maybe(destination)
-    .into()
+    .style(move |theme, status| appearance::chat_button(theme, status, selected));
+    focus_button(
+        button,
+        destination,
+        Some(format!("chat-{}", chat.id).into()),
+    )
+}
+
+fn unread_badge(count: u32) -> Element<'static, app::Message> {
+    let label = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    let badge = container(text(label).size(ty::CAPTION))
+        .center(if count > 99 { 30 } else { 20 })
+        .height(20)
+        .style(appearance::badge);
+    if count > 99 {
+        tooltip(
+            badge,
+            text(format!("{count} unread")).size(12),
+            tooltip::Position::FollowCursor,
+        )
+        .delay(std::time::Duration::from_millis(450))
+        .style(appearance::popup)
+        .into()
+    } else {
+        badge.into()
+    }
 }
 
 fn single_line_preview(message: &str) -> Cow<'_, str> {
@@ -512,6 +595,7 @@ mod tests {
         let chats = (1..=4)
             .map(|id| ChatSummary {
                 id,
+                is_saved_messages: false,
                 kind: crate::domain::ChatKind::Private,
                 title: String::new(),
                 avatar_file_id: Some(id as i32),
@@ -548,7 +632,7 @@ mod tests {
         for (height, scroll, expected) in [
             (300.0, 0.0, &[1, 2, 3, 4][..]),
             (124.0, 0.0, &[1, 2][..]),
-            (124.0, 124.0, &[1, 3, 4][..]),
+            (124.0, 126.0, &[1, 3, 4][..]),
         ] {
             let size = Size::new(240.0, height);
             let node = widget.as_widget_mut().layout(

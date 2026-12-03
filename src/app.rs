@@ -39,6 +39,15 @@ pub(crate) const CHAT_COMPOSER_ID: &str = "chat-composer";
 /// State owned by the application's update loop.
 pub(crate) struct State {
     color_scheme: crate::config::ColorScheme,
+    sidebar_preferred: Option<f32>,
+    sidebar_drag: Option<SidebarDrag>,
+    account_menu: bool,
+    reduce_motion: bool,
+    emoji_picker: Option<EmojiPicker>,
+    recent_emojis: Vec<&'static str>,
+    ime_preedit: bool,
+    composer_has_text: bool,
+    text_permission_known: bool,
     backend: Adapter,
     authorization_state: Option<AuthorizationState>,
     connection_state: Option<ConnectionState>,
@@ -46,6 +55,7 @@ pub(crate) struct State {
     code: String,
     password: String,
     authorization_error: Option<String>,
+    authorization_pending: Option<AuthorizationState>,
     logout_pending: bool,
     chats: Vec<ChatSummary>,
     chat_pages: ChatPages,
@@ -56,6 +66,11 @@ pub(crate) struct State {
     web_link_pending: bool,
     link_error: Option<&'static str>,
     history_location: Option<HistoryLocation>,
+    history_open_request: Option<u64>,
+    history_highlight: Option<(MessageAddress, Instant)>,
+    unread_snapshot: Option<i64>,
+    jump_to_latest: bool,
+    reference_timestamp: i32,
     open_chat_id: Option<i64>,
     open_chat_can_send_text: bool,
     open_chat_summary: Option<ChatSummary>,
@@ -98,6 +113,32 @@ pub(crate) struct State {
     forward_selection: Option<ForwardSelection>,
     forward_pending: bool,
     forward_status: Option<String>,
+}
+
+/// Unicode groups available in the local emoji picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmojiCategory {
+    Recent,
+    Smileys,
+    People,
+    Nature,
+    Food,
+    Symbols,
+}
+
+/// Search and grid state shared by both presentations of the emoji picker.
+pub(crate) struct EmojiPicker {
+    pub category: EmojiCategory,
+    pub query: String,
+    pub active: Option<usize>,
+    pub opened: Instant,
+}
+
+struct SidebarDrag {
+    origin: f32,
+    width: f32,
+    preferred: Option<f32>,
+    dock: bool,
 }
 
 /// Distances to the edges of the active history viewport.
@@ -323,6 +364,32 @@ pub(crate) enum HistoryScrollDirection {
 pub(crate) enum Message {
     BackendEvent(BackendEvent),
     ToggleTheme,
+    ToggleAccountMenu,
+    CloseAccountMenu,
+    ToggleReduceMotion,
+    ToggleEmoji,
+    CloseEmoji,
+    EmojiSearchChanged(String),
+    SelectEmojiCategory(EmojiCategory),
+    InsertEmoji(&'static str),
+    FocusEmoji {
+        index: usize,
+        row: usize,
+    },
+    FocusStep {
+        backwards: bool,
+    },
+    ImePreedit(bool),
+    ViewerSpace,
+    StartSidebarDrag {
+        origin: f32,
+        width: f32,
+        dock: bool,
+    },
+    MoveSidebarDivider(f32),
+    FinishSidebarDrag,
+    ResetSidebarWidth,
+    SearchInOpenChat,
     Initialized(Result<(), AdapterCommandError>),
     PhoneChanged(String),
     CodeChanged(String),
@@ -330,7 +397,7 @@ pub(crate) enum Message {
     SubmitPhone,
     SubmitCode,
     SubmitPassword,
-    AuthorizationCommandSent(Result<(), AdapterCommandError>),
+    AuthorizationCommandSent(AuthorizationState, Result<(), AdapterCommandError>),
     LogOut,
     LogoutCommandSent(Result<(), AdapterCommandError>),
     OpenChat(i64),
@@ -351,7 +418,7 @@ pub(crate) enum Message {
     },
     ChatOpenCommandSent {
         chat_id: i64,
-        location: Option<HistoryLocation>,
+        request_id: u64,
         result: Result<(), AdapterCommandError>,
     },
     SelectChatList(ChatList),
@@ -369,6 +436,9 @@ pub(crate) enum Message {
         message_id: Option<i64>,
     },
     HistoryScrolled(HistoryViewport),
+    JumpToLatest,
+    RetryHistory,
+    GoToReply(MessageAddress),
     VisibleChatAvatarsChanged(Vec<i32>),
     VisibleMediaChanged {
         chat_id: i64,
@@ -463,6 +533,16 @@ pub(crate) fn boot(
         code: String::new(),
         password: String::new(),
         authorization_error: None,
+        authorization_pending: None,
+        sidebar_preferred: None,
+        sidebar_drag: None,
+        account_menu: false,
+        reduce_motion: false,
+        emoji_picker: None,
+        recent_emojis: Vec::new(),
+        ime_preedit: false,
+        composer_has_text: false,
+        text_permission_known: false,
         logout_pending: false,
         chats: Vec::new(),
         chat_pages: ChatPages::default(),
@@ -473,6 +553,11 @@ pub(crate) fn boot(
         web_link_pending: false,
         link_error: None,
         history_location: None,
+        history_open_request: None,
+        history_highlight: None,
+        unread_snapshot: None,
+        jump_to_latest: false,
+        reference_timestamp: current_unix_timestamp(),
         open_chat_id: None,
         open_chat_can_send_text: false,
         open_chat_summary: None,
@@ -528,6 +613,7 @@ pub(crate) fn subscription(state: &State) -> Subscription<Message> {
     let events = Subscription::batch([
         state.backend.subscription().map(Message::BackendEvent),
         event::listen_with(window_focus_event),
+        event::listen_with(workspace_shortcut),
     ]);
     if state.message_menu.is_some()
         || state.edit.is_some()
@@ -553,12 +639,52 @@ fn window_focus_event(event: Event, _: event::Status, id: window::Id) -> Option<
     }
 }
 
-fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
+fn workspace_shortcut(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
     match event {
+        Event::InputMethod(iced::advanced::input_method::Event::Preedit(value, _)) => {
+            Some(Message::ImePreedit(!value.is_empty()))
+        }
+        Event::InputMethod(iced::advanced::input_method::Event::Closed) => {
+            Some(Message::ImePreedit(false))
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Tab),
+            modifiers,
+            ..
+        }) if status == event::Status::Ignored
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo() =>
+        {
+            Some(Message::FocusStep {
+                backwards: modifiers.shift(),
+            })
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Space),
+            repeat: false,
+            ..
+        }) if status == event::Status::Ignored => Some(Message::ViewerSpace),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(Named::Escape),
             ..
         }) => Some(Message::Escape),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat: false,
+            ..
+        }) if modifiers.control() && !modifiers.alt() && !modifiers.logo() => match key.as_ref() {
+            keyboard::Key::Character("k" | "K") => Some(Message::OpenSearch(SearchScope::Global)),
+            keyboard::Key::Character("f" | "F") => Some(Message::SearchInOpenChat),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Option<Message> {
+    match event {
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
             if status == event::Status::Ignored =>
         {
@@ -593,6 +719,136 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return window::close(id);
             }
         }
+        Message::ToggleAccountMenu => {
+            state.account_menu = !state.account_menu;
+            state.message_menu = None;
+            state.emoji_picker = None;
+            if !state.account_menu {
+                return focus_conversation(state);
+            }
+        }
+        Message::CloseAccountMenu => {
+            state.account_menu = false;
+            return focus_conversation(state);
+        }
+        Message::ToggleReduceMotion => state.reduce_motion = !state.reduce_motion,
+        Message::StartSidebarDrag {
+            origin,
+            width,
+            dock,
+        } => {
+            state.sidebar_drag = Some(SidebarDrag {
+                origin,
+                width,
+                preferred: state.sidebar_preferred,
+                dock,
+            });
+        }
+        Message::MoveSidebarDivider(position) => {
+            if let Some(drag) = &state.sidebar_drag {
+                state.sidebar_preferred = Some(drag.width + position - drag.origin);
+            }
+        }
+        Message::FinishSidebarDrag => state.sidebar_drag = None,
+        Message::ResetSidebarWidth => {
+            state.sidebar_preferred = None;
+            state.sidebar_drag = None;
+        }
+        Message::SearchInOpenChat => {
+            if let Some(id) = state.open_chat_id {
+                return update(state, Message::OpenSearch(SearchScope::Chat(id)));
+            }
+        }
+        Message::FocusStep { backwards } => {
+            return if backwards {
+                iced::widget::operation::focus_previous()
+            } else {
+                iced::widget::operation::focus_next()
+            };
+        }
+        Message::ImePreedit(active) => state.ime_preedit = active,
+        Message::ViewerSpace => {
+            if state
+                .media_viewer
+                .as_ref()
+                .is_some_and(|viewer| matches!(viewer.source, MediaViewSource::Video { .. }))
+            {
+                return update(state, Message::ToggleVideoPause);
+            }
+        }
+        Message::ToggleEmoji => {
+            if state.emoji_picker.is_some() {
+                return update(state, Message::CloseEmoji);
+            }
+            if state.emoji_available() {
+                state.message_menu = None;
+                state.account_menu = false;
+                state.emoji_picker = Some(EmojiPicker {
+                    category: if state.recent_emojis.is_empty() {
+                        EmojiCategory::Smileys
+                    } else {
+                        EmojiCategory::Recent
+                    },
+                    query: String::new(),
+                    active: None,
+                    opened: Instant::now(),
+                });
+                return iced::widget::operation::focus("emoji-search");
+            }
+        }
+        Message::CloseEmoji => {
+            state.emoji_picker = None;
+            return focus_conversation(state);
+        }
+        Message::EmojiSearchChanged(query) => {
+            if let Some(picker) = &mut state.emoji_picker {
+                picker.query = query.chars().take(64).collect();
+                picker.active = None;
+                return iced::widget::operation::snap_to(
+                    "emoji-grid",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+        }
+        Message::SelectEmojiCategory(category) => {
+            if let Some(picker) = &mut state.emoji_picker {
+                picker.category = category;
+                picker.query.clear();
+                picker.active = None;
+                return iced::widget::operation::snap_to(
+                    "emoji-grid",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+        }
+        Message::InsertEmoji(glyph) => {
+            if state.emoji_picker.is_some() && state.emoji_available() {
+                state
+                    .composer
+                    .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        std::sync::Arc::new(glyph.to_owned()),
+                    )));
+                state.refresh_composer_has_text();
+                state.recent_emojis.retain(|recent| *recent != glyph);
+                state.recent_emojis.insert(0, glyph);
+                state.recent_emojis.truncate(24);
+                state.send_error = None;
+            }
+        }
+        Message::FocusEmoji { index, row } => {
+            if let Some(picker) = &mut state.emoji_picker {
+                picker.active = Some(index);
+                return iced::widget::operation::focus(format!("emoji-{index}")).chain(
+                    iced::widget::operation::scroll_to(
+                        "emoji-grid",
+                        iced::widget::operation::AbsoluteOffset {
+                            x: 0.0,
+                            y: row.saturating_sub(2) as f32 * 35.0,
+                        },
+                    ),
+                );
+            }
+        }
         Message::ToggleTheme => {
             use crate::config::ColorScheme;
             state.color_scheme = match state.color_scheme {
@@ -601,6 +857,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             };
         }
         Message::BackendEvent(BackendEvent::AuthorizationChanged(authorization_state)) => {
+            if state.authorization_state != Some(authorization_state) {
+                state.authorization_pending = None;
+            }
             if authorization_state == AuthorizationState::Closed {
                 state.authorization_state = None;
                 state.connection_state = None;
@@ -612,6 +871,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.chat_list = ChatList::Main;
                 state.folders.clear();
                 state.search = None;
+                state.emoji_picker = None;
+                state.recent_emojis.clear();
+                state.account_menu = false;
+                state.ime_preedit = false;
+                state.composer_has_text = false;
                 state.link_pending = None;
                 state.link_error = None;
                 state.history_location = None;
@@ -702,6 +966,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::BackendEvent(BackendEvent::AuthorizationError(error)) => {
+            state.authorization_pending = None;
             state.authorization_error = Some(error);
             state.password.clear();
             state.logout_pending = false;
@@ -709,6 +974,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::ChatTextPermission { chat_id, allowed }) => {
             if state.open_chat_id == Some(chat_id) {
                 state.open_chat_can_send_text = allowed;
+                state.text_permission_known = true;
+                if !allowed && !state.is_editing() {
+                    state.emoji_picker = None;
+                }
             }
         }
         Message::BackendEvent(BackendEvent::ChatFoldersUpdated(folders)) => {
@@ -938,6 +1207,12 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 if let Some(existing) = &mut state.open_chat_summary {
                     update_chat_summary(existing, summary);
                 } else {
+                    if state.history_loading
+                        && summary.unread_count > 0
+                        && summary.last_read_inbox_message_id > 0
+                    {
+                        state.unread_snapshot = Some(summary.last_read_inbox_message_id);
+                    }
                     state.open_chat_summary = Some(summary);
                 }
             }
@@ -945,6 +1220,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::LocatedHistory { request, result }) => {
             if state.history_location == Some(request) {
                 state.history_location = None;
+                state.history_open_request = None;
                 state.history_loading = false;
                 match result {
                     Ok(HistoryWindow {
@@ -955,6 +1231,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         replace_history_window(state, messages);
                         state.has_older_messages = has_older;
                         state.has_newer_messages = has_newer;
+                        state.history_highlight = Some((request.address, Instant::now()));
                         state.history_viewport = None;
                         state.history_end_revision = state.history_end_revision.wrapping_add(1);
                         return refresh_reply_previews(state);
@@ -973,12 +1250,22 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
             chat_id,
+            request_id,
             messages,
             has_older_messages,
         }) => {
-            if state.open_chat_id == Some(chat_id) && state.history_location.is_none() {
+            if state.open_chat_id == Some(chat_id)
+                && state.history_open_request == Some(request_id)
+                && state.history_location.is_none()
+            {
                 state.message_menu = None;
-                merge_history_page(&mut state.messages, messages);
+                state.history_open_request = None;
+                if state.has_newer_messages {
+                    replace_history_window(state, messages);
+                    state.history_end_revision = state.history_end_revision.wrapping_add(1);
+                } else {
+                    merge_history_page(&mut state.messages, messages);
+                }
                 state.history_loading = false;
                 state.retry_history_on_failure = false;
                 state.history_error = None;
@@ -1030,8 +1317,16 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }) => {
             return fail_history_page(state, request_id, message);
         }
-        Message::BackendEvent(BackendEvent::ChatHistoryError { chat_id, message }) => {
-            if state.open_chat_id == Some(chat_id) && state.history_location.is_none() {
+        Message::BackendEvent(BackendEvent::ChatHistoryError {
+            chat_id,
+            request_id,
+            message,
+        }) => {
+            if state.open_chat_id == Some(chat_id)
+                && state.history_location.is_none()
+                && state.history_open_request == Some(request_id)
+            {
+                state.history_open_request = None;
                 state.history_loading = false;
                 state.history_error = Some(message);
                 if std::mem::take(&mut state.retry_history_on_failure) {
@@ -1215,26 +1510,50 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.authorization_error = None;
         }
         Message::SubmitPhone => {
+            let stage = AuthorizationState::WaitPhoneNumber;
+            if state.authorization_state != Some(stage)
+                || state.authorization_pending.is_some()
+                || state.phone.trim().is_empty()
+            {
+                return Task::none();
+            }
+            state.authorization_pending = Some(stage);
             tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_submit");
             state.authorization_error = None;
             let backend = state.backend.clone();
             let phone = state.phone.trim().to_owned();
             return Task::perform(
                 async move { backend.submit_phone(phone).await },
-                Message::AuthorizationCommandSent,
+                move |result| Message::AuthorizationCommandSent(stage, result),
             );
         }
         Message::SubmitCode => {
+            let stage = AuthorizationState::WaitCode;
+            if state.authorization_state != Some(stage)
+                || state.authorization_pending.is_some()
+                || state.code.trim().is_empty()
+            {
+                return Task::none();
+            }
+            state.authorization_pending = Some(stage);
             tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_submit");
             state.authorization_error = None;
             let backend = state.backend.clone();
             let code = state.code.trim().to_owned();
             return Task::perform(
                 async move { backend.submit_code(code).await },
-                Message::AuthorizationCommandSent,
+                move |result| Message::AuthorizationCommandSent(stage, result),
             );
         }
         Message::SubmitPassword => {
+            let stage = AuthorizationState::WaitPassword;
+            if state.authorization_state != Some(stage)
+                || state.authorization_pending.is_some()
+                || state.password.trim().is_empty()
+            {
+                return Task::none();
+            }
+            state.authorization_pending = Some(stage);
             tracing::debug!(target: "tg_desktop_rs::perf", event = "auth_submit");
             state.authorization_error = None;
             let backend = state.backend.clone();
@@ -1242,7 +1561,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.password.clear();
             return Task::perform(
                 async move { backend.submit_password(password).await },
-                Message::AuthorizationCommandSent,
+                move |result| Message::AuthorizationCommandSent(stage, result),
             );
         }
         Message::LogOut => {
@@ -1284,9 +1603,26 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::OpenChat(chat_id) => {
             state.search = None;
+            state.reference_timestamp = current_unix_timestamp();
             return open_conversation(state, chat_id, None);
         }
         Message::OpenSearch(scope) => {
+            if state.authorization_state != Some(AuthorizationState::Ready)
+                || state.media_viewer.is_some()
+                || state.delete_confirmation.is_some()
+            {
+                return Task::none();
+            }
+            state.account_menu = false;
+            state.message_menu = None;
+            state.emoji_picker = None;
+            if state
+                .search
+                .as_ref()
+                .is_some_and(|search| search.scope == scope)
+            {
+                return iced::widget::operation::focus("sidebar-search");
+            }
             state.search = Some(Search {
                 scope,
                 query: String::new(),
@@ -1298,6 +1634,13 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             return iced::widget::operation::focus("sidebar-search");
         }
         Message::SearchChanged(query) => {
+            if state.search.is_none() {
+                let task = update(state, Message::OpenSearch(SearchScope::Global));
+                if let Some(search) = &mut state.search {
+                    search.query = query.chars().take(256).collect();
+                }
+                return task;
+            }
             if let Some(search) = &mut state.search {
                 search.query = query.chars().take(256).collect();
                 search.pending = None;
@@ -1307,7 +1650,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::SubmitSearch => return request_search(state, false),
         Message::NextSearchPage => return request_search(state, true),
-        Message::CloseSearch => state.search = None,
+        Message::CloseSearch => {
+            state.search = None;
+            return restore_chat_scroll(state, state.chat_pages.viewport)
+                .chain(iced::widget::operation::focus("sidebar-search"));
+        }
         Message::SearchQueued {
             request_id,
             result: Err(_),
@@ -1324,10 +1671,13 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::ChatOpenCommandSent {
             chat_id,
-            location,
+            request_id,
             result: Err(error),
-        } if state.open_chat_id == Some(chat_id) && state.history_location == location => {
+        } if state.open_chat_id == Some(chat_id)
+            && state.history_open_request == Some(request_id) =>
+        {
             state.history_location = None;
+            state.history_open_request = None;
             state.history_loading = false;
             state.history_error = Some(error.to_string());
             if std::mem::take(&mut state.retry_history_on_failure) {
@@ -1339,9 +1689,13 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.window_focused = focused;
             if focused {
                 state.history_read.failed_through = 0;
+                state.reference_timestamp = current_unix_timestamp();
             } else {
                 state.history_read.viewed_through = 0;
                 state.message_menu = None;
+                state.account_menu = false;
+                state.sidebar_drag = None;
+                state.ime_preedit = false;
             }
         }
         Message::HistoryReadBoundary(address) => {
@@ -1512,6 +1866,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     None
                 };
                 state.video.select(video_target);
+                state.emoji_picker = None;
+                state.account_menu = false;
                 state.message_menu = None;
                 state.media_viewer = Some(MediaViewer {
                     address,
@@ -1537,7 +1893,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return request_video_preview(state);
             }
         }
-        Message::CloseMedia => close_media_view(state),
+        Message::CloseMedia => {
+            close_media_view(state);
+            return focus_conversation(state);
+        }
         Message::ToggleVideoPause => {
             if let Some((viewer, controls)) = video_view_controls(state) {
                 controls.send_modify(|desired| {
@@ -1633,9 +1992,38 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.video.next_frame = Some(now + VIDEO_FRAME_INTERVAL);
             }
         }
+        Message::RetryHistory => return retry_open_history(state),
+        Message::JumpToLatest => {
+            if let Some(chat_id) = state.open_chat_id
+                && !state.history_loading
+            {
+                state.jump_to_latest = false;
+                state.history_highlight = None;
+                if state.has_newer_messages || state.history_location.is_some() {
+                    return open_conversation(state, chat_id, None);
+                }
+                state.history_end_revision = state.history_end_revision.wrapping_add(1);
+            }
+        }
+        Message::GoToReply(address) => {
+            if state.open_chat_id == Some(address.chat_id) && address.message_id > 0 {
+                if state
+                    .messages
+                    .iter()
+                    .any(|message| message.id == address.message_id)
+                {
+                    state.history_highlight = Some((address, Instant::now()));
+                    state.history_end_revision = state.history_end_revision.wrapping_add(1);
+                } else {
+                    return open_conversation(state, address.chat_id, Some(address.message_id));
+                }
+            }
+        }
         Message::HistoryScrolled(viewport) => {
             if state.open_chat_id == Some(viewport.chat_id) {
                 state.history_viewport = Some(viewport);
+                state.jump_to_latest =
+                    viewport.remaining_y > if state.jump_to_latest { 48.0 } else { 96.0 };
                 if viewport.direction.is_some() {
                     tracing::debug!(target: "tg_desktop_rs::perf", event = "scroll_applied");
                     state.message_menu = None;
@@ -1660,6 +2048,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 let is_edit = matches!(&action, text_editor::Action::Edit(_));
                 state.composer.perform(action);
                 if is_edit {
+                    state.refresh_composer_has_text();
                     tracing::debug!(target: "tg_desktop_rs::perf", event = "typing_applied");
                 }
                 state.send_error = None;
@@ -1718,18 +2107,29 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::DismissMessageMenu => state.message_menu = None,
         Message::Escape => {
+            if state.ime_preedit {
+                return Task::none();
+            }
             if state.media_viewer.is_some() {
                 close_media_view(state);
-            } else if state.message_menu.is_none()
-                && state.delete_confirmation.is_none()
-                && state.search.take().is_some()
-            {
-                return Task::none();
-            } else if state.message_menu.take().is_none()
-                && (state.delete_confirmation.take().is_some() || !state.mutation_pending())
-            {
-                restore_composer(state);
+                return focus_conversation(state);
+            } else if state.delete_confirmation.take().is_some() {
                 state.message_action_error = None;
+                return focus_conversation(state);
+            } else if state.account_menu {
+                return update(state, Message::CloseAccountMenu);
+            } else if state.message_menu.take().is_some() {
+                return focus_conversation(state);
+            } else if state.emoji_picker.is_some() {
+                return update(state, Message::CloseEmoji);
+            } else if let Some(drag) = state.sidebar_drag.take() {
+                state.sidebar_preferred = drag.preferred;
+            } else if state.search.is_some() {
+                return update(state, Message::CloseSearch);
+            } else if state.edit.is_some() && !state.mutation_pending() {
+                return update(state, Message::CancelEdit);
+            } else if state.reply_to.is_some() {
+                return update(state, Message::CancelReply);
             }
         }
         Message::StartEdit(message_id) => {
@@ -1746,6 +2146,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     message_id,
                     draft: std::mem::replace(&mut state.composer, edit_content),
                 });
+                state.refresh_composer_has_text();
                 state.message_action_error = None;
                 return iced::widget::operation::focus(CHAT_COMPOSER_ID);
             }
@@ -1766,6 +2167,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     .referenceable_message(message_id)
                     .is_some_and(|message| message.is_outgoing)
             {
+                state.emoji_picker = None;
                 state.delete_confirmation = Some(DeleteConfirmation {
                     message_id,
                     actions,
@@ -1789,6 +2191,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::CancelDelete => {
             state.delete_confirmation = None;
             state.message_action_error = None;
+            return focus_conversation(state);
         }
         Message::ActionQueued { request_id, result } => {
             if let Err(error) = result {
@@ -1885,7 +2288,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let text = state.composer.text();
-            if text.trim().is_empty() {
+            if state.ime_preedit || text.trim().is_empty() {
                 return Task::none();
             }
             if let Some(edit) = &state.edit {
@@ -1952,6 +2355,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     id: message_id,
                     date: current_unix_timestamp(),
                     sender_name: "You".into(),
+                    sender_id: None,
                     text: text.clone(),
                     links: Box::default(),
                     text_runs: Box::default(),
@@ -1968,8 +2372,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     forwarded_from: None,
                 },
             );
+            state.history_highlight = None;
             state.history_end_revision = state.history_end_revision.wrapping_add(1);
             state.composer = text_editor::Content::new();
+            state.composer_has_text = false;
             state.send_error = None;
             let backend = state.backend.clone();
             return Task::perform(
@@ -2001,10 +2407,13 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
         }
-        Message::AuthorizationCommandSent(Err(error)) => {
+        Message::AuthorizationCommandSent(stage, Err(error))
+            if state.authorization_pending == Some(stage) =>
+        {
+            state.authorization_pending = None;
             state.authorization_error = Some(error.to_string());
         }
-        Message::AuthorizationCommandSent(Ok(())) => {}
+        Message::AuthorizationCommandSent(..) => {}
     }
     Task::none()
 }
@@ -2338,8 +2747,18 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
         state.open_chat_summary = state.chat(chat_id).cloned();
         state.open_chat_id = Some(chat_id);
+        state.history_highlight = None;
+        state.unread_snapshot = state
+            .open_chat_summary
+            .as_ref()
+            .filter(|chat| chat.unread_count > 0 && chat.last_read_inbox_message_id > 0)
+            .map(|chat| chat.last_read_inbox_message_id);
+        state.jump_to_latest = false;
         state.retry_history_on_failure = false;
         state.open_chat_can_send_text = false;
+        state.text_permission_known = false;
+        state.emoji_picker = None;
+        state.ime_preedit = false;
         state.history_read = HistoryRead::default();
         state.edit = None;
         state.delete_confirmation = None;
@@ -2361,6 +2780,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         state.history_failed = None;
         state.history_viewport = None;
         state.composer = text_editor::Content::new();
+        state.composer_has_text = false;
         state.send_error = None;
     }
     if !switched
@@ -2373,21 +2793,18 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
     }
     state.history_request = None;
     state.history_failed = None;
+    state.history_highlight = None;
     state.history_location = message_id.map(|message_id| HistoryLocation {
         address: MessageAddress {
             chat_id,
             message_id,
         },
-        request_id: state.action_request_id(),
+        request_id: 0,
     });
     state.history_loading = true;
     state.history_error = None;
     if message_id.is_some() {
         close_media_view(state);
-    } else if !switched && state.has_newer_messages {
-        replace_history_window(state, Vec::new());
-        state.history_viewport = None;
-        state.history_end_revision = state.history_end_revision.wrapping_add(1);
     }
     queue_open_history(state, chat_id)
 }
@@ -2442,14 +2859,19 @@ fn finish_search(
     false
 }
 
-fn queue_open_history(state: &State, chat_id: i64) -> Task<Message> {
+fn queue_open_history(state: &mut State, chat_id: i64) -> Task<Message> {
     let backend = state.backend.clone();
+    let request_id = state.action_request_id();
+    state.history_open_request = Some(request_id);
+    if let Some(location) = &mut state.history_location {
+        location.request_id = request_id;
+    }
     let location = state.history_location;
     Task::perform(
-        async move { backend.open_chat(chat_id, location).await },
+        async move { backend.open_chat(chat_id, request_id, location).await },
         move |result| Message::ChatOpenCommandSent {
             chat_id,
-            location,
+            request_id,
             result,
         },
     )
@@ -2641,9 +3063,19 @@ fn finish_message_mutation(state: &mut State, request_id: u64, result: Result<()
     }
 }
 
+fn focus_conversation(state: &State) -> Task<Message> {
+    let target = if state.open_chat_can_send_text() || state.is_editing() {
+        CHAT_COMPOSER_ID
+    } else {
+        "sidebar-search"
+    };
+    iced::widget::operation::focus(target)
+}
+
 fn restore_composer(state: &mut State) {
     if let Some(edit) = state.edit.take() {
         state.composer = edit.draft;
+        state.refresh_composer_has_text();
     }
 }
 
@@ -3247,7 +3679,9 @@ fn insert_live_message(state: &mut State, message: ChatMessage) {
 fn current_unix_timestamp() -> i32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i32)
+        .map_or(0, |duration| {
+            i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
+        })
 }
 
 impl State {
@@ -3257,6 +3691,67 @@ impl State {
 
     pub(crate) fn open_chat_can_send_text(&self) -> bool {
         self.open_chat_id.is_some() && self.open_chat_can_send_text
+    }
+
+    fn refresh_composer_has_text(&mut self) {
+        self.composer_has_text = self
+            .composer
+            .lines()
+            .any(|line| !line.text.trim().is_empty());
+    }
+
+    pub(crate) fn composer_can_submit(&self) -> bool {
+        self.composer_has_text
+            && !self.ime_preedit
+            && self.delete_confirmation.is_none()
+            && if self.is_editing() {
+                !self.mutation_pending()
+            } else {
+                self.open_chat_can_send_text() && self.pending_sends.len() < MAX_PENDING_SENDS
+            }
+    }
+
+    pub(crate) fn ime_preedit(&self) -> bool {
+        self.ime_preedit
+    }
+
+    pub(crate) fn text_permission_known(&self) -> bool {
+        self.text_permission_known
+    }
+
+    pub(crate) fn emoji_available(&self) -> bool {
+        (self.open_chat_can_send_text() || self.is_editing())
+            && self.media_viewer.is_none()
+            && self.delete_confirmation.is_none()
+            && !(self.is_editing() && self.mutation_pending())
+    }
+
+    pub(crate) fn emoji_picker(&self) -> Option<&EmojiPicker> {
+        self.emoji_picker.as_ref()
+    }
+
+    pub(crate) fn recent_emojis(&self) -> &[&'static str] {
+        &self.recent_emojis
+    }
+
+    pub(crate) fn sidebar_preferred(&self) -> Option<f32> {
+        self.sidebar_preferred
+    }
+
+    pub(crate) fn sidebar_drag_dock(&self) -> Option<bool> {
+        self.sidebar_drag.as_ref().map(|drag| drag.dock)
+    }
+
+    pub(crate) fn sidebar_dragging(&self) -> bool {
+        self.sidebar_drag.is_some()
+    }
+
+    pub(crate) fn account_menu(&self) -> bool {
+        self.account_menu
+    }
+
+    pub(crate) fn reduce_motion(&self) -> bool {
+        self.reduce_motion
     }
 
     pub(crate) fn color_scheme(&self) -> crate::config::ColorScheme {
@@ -3277,6 +3772,10 @@ impl State {
     pub(crate) fn password(&self) -> &str {
         &self.password
     }
+    pub(crate) fn authorization_pending(&self) -> bool {
+        self.authorization_pending.is_some()
+    }
+
     pub(crate) fn authorization_error(&self) -> Option<&str> {
         self.authorization_error.as_deref()
     }
@@ -3444,6 +3943,33 @@ impl State {
     pub(crate) fn history_error(&self) -> Option<&str> {
         self.history_error.as_deref()
     }
+    pub(crate) fn can_show_latest(&self) -> bool {
+        !self.messages.is_empty() && (self.jump_to_latest || self.has_newer_messages)
+    }
+
+    pub(crate) fn history_highlight(&self) -> Option<(MessageAddress, Instant)> {
+        self.history_highlight
+    }
+
+    pub(crate) fn unread_divider(&self) -> Option<i64> {
+        let boundary = self.unread_snapshot?;
+        if self.has_older_messages && self.messages.first()?.id > boundary {
+            return None;
+        }
+        self.messages
+            .iter()
+            .find(|message| message.id > boundary && message.can_reference && !message.is_outgoing)
+            .map(|message| message.id)
+    }
+
+    pub(crate) fn at_known_history_start(&self) -> bool {
+        !self.has_older_messages
+    }
+
+    pub(crate) fn reference_timestamp(&self) -> i32 {
+        self.reference_timestamp
+    }
+
     pub(crate) fn history_end_revision(&self) -> u64 {
         self.history_end_revision
     }
@@ -3531,15 +4057,265 @@ pub(crate) fn visual_fixture(
     state.authorization_state = Some(AuthorizationState::Ready);
     state.open_chat_id = chats.first().map(|chat| chat.id);
     state.open_chat_can_send_text = true;
+    state.text_permission_known = true;
+    state.reference_timestamp = messages
+        .iter()
+        .map(|message| message.date)
+        .chain(chats.iter().filter_map(|chat| chat.last_message_date))
+        .max()
+        .unwrap_or(1_761_819_600);
+    state.unread_snapshot = chats
+        .first()
+        .filter(|chat| chat.unread_count > 0 && chat.last_read_inbox_message_id > 0)
+        .map(|chat| chat.last_read_inbox_message_id);
     state.chats = chats;
     state.messages = messages;
     state
+}
+
+#[cfg(any(test, feature = "native-perf"))]
+pub(crate) fn visual_open_history(
+    state: &mut State,
+    chat_id: i64,
+    messages: Vec<ChatMessage>,
+    has_older_messages: bool,
+) -> Task<Message> {
+    let request_id = state.history_open_request.unwrap_or_else(|| {
+        let id = state.action_request_id();
+        state.history_open_request = Some(id);
+        id
+    });
+    update(
+        state,
+        Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
+            chat_id,
+            request_id,
+            messages,
+            has_older_messages,
+        }),
+    )
+}
+
+#[cfg(any(test, feature = "native-perf"))]
+pub(crate) fn visual_media_pixels(state: &mut State, source: MediaSource, pixels: MediaPixels) {
+    let handle = image::Handle::from_rgba(
+        pixels.width,
+        pixels.height,
+        std::sync::Arc::unwrap_or_clone(pixels.rgba),
+    );
+    state.media.images.insert(source, Some(handle));
+}
+
+#[cfg(any(test, feature = "native-perf"))]
+pub(crate) fn visual_document_progress(
+    state: &mut State,
+    address: MessageAddress,
+    failed: bool,
+) -> Task<Message> {
+    if state.document_job.is_none() {
+        drop(update(state, Message::DownloadDocument(address)));
+    }
+    let Some(job) = &state.document_job else {
+        return Task::none();
+    };
+    let request_id = job.request_id;
+    if failed {
+        update(
+            state,
+            Message::BackendEvent(BackendEvent::DocumentFinished {
+                request_id,
+                result: Err("The connection was interrupted."),
+            }),
+        )
+    } else {
+        update(
+            state,
+            Message::BackendEvent(BackendEvent::DocumentProgress {
+                request_id,
+                progress: DownloadProgress {
+                    downloaded: 830_000,
+                    total: Some(2_150_800),
+                },
+            }),
+        )
+    }
+}
+
+#[cfg(feature = "native-perf")]
+pub(crate) fn visual_demo_update(state: &mut State, message: Message) -> Task<Message> {
+    use crate::domain::SearchHit;
+    match message {
+        Message::SubmitSearch => {
+            drop(update(state, Message::SubmitSearch));
+            let Some(search) = state.search.as_ref() else {
+                return Task::none();
+            };
+            let Some((request_id, _)) = search.pending else {
+                return Task::none();
+            };
+            let query = search.query.trim().to_lowercase();
+            let hits = state
+                .messages
+                .iter()
+                .filter(|message| message.text.to_lowercase().contains(&query))
+                .take(15)
+                .map(|message| SearchHit {
+                    chat_id: state.open_chat_id.unwrap_or(1),
+                    message_id: Some(message.id),
+                    chat_title: state
+                        .open_chat_id
+                        .and_then(|id| state.chat(id))
+                        .map_or("Chat", |chat| &chat.title)
+                        .into(),
+                    snippet: Some(message.snippet()),
+                })
+                .collect();
+            update(
+                state,
+                Message::BackendEvent(BackendEvent::SearchFinished {
+                    request_id,
+                    result: Ok(SearchPage {
+                        hits,
+                        next: None,
+                        chats_unavailable: false,
+                        messages_unavailable: false,
+                    }),
+                }),
+            )
+        }
+        Message::OpenSearchHit {
+            chat_id,
+            message_id: Some(message_id),
+        } if state.open_chat_id == Some(chat_id) => {
+            state.search = None;
+            update(
+                state,
+                Message::GoToReply(MessageAddress {
+                    chat_id,
+                    message_id,
+                }),
+            )
+        }
+        Message::OpenMessageMenu { .. } => {
+            drop(update(state, message));
+            if let Some(menu) = state.message_menu
+                && let Some(request_id) = menu.request_id
+            {
+                apply_message_actions(
+                    state,
+                    request_id,
+                    Ok(MessageActions {
+                        can_edit: true,
+                        can_delete_for_self: true,
+                        can_delete_for_everyone: true,
+                    }),
+                );
+            }
+            Task::none()
+        }
+        Message::DownloadDocument(address) => visual_document_progress(state, address, false),
+        Message::CancelDocument(address) => {
+            drop(update(state, Message::CancelDocument(address)));
+            if let Some(job) = &state.document_job {
+                finish_document(state, job.request_id, Err("Download cancelled"));
+            }
+            Task::none()
+        }
+        Message::Submit => {
+            drop(update(state, Message::Submit));
+            let Some(chat_id) = state.open_chat_id else {
+                return Task::none();
+            };
+            if let Some(mut sent) = state
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.send_status == crate::domain::SendStatus::Sending)
+                .cloned()
+            {
+                let old_message_id = sent.id;
+                sent.id = state
+                    .messages
+                    .iter()
+                    .map(|message| message.id)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                sent.can_reference = true;
+                sent.send_status = crate::domain::SendStatus::Sent;
+                return update(
+                    state,
+                    Message::BackendEvent(BackendEvent::MessageSendResolved {
+                        chat_id,
+                        old_message_id,
+                        local_message_id: Some(old_message_id),
+                        message: Box::new(sent),
+                    }),
+                );
+            }
+            Task::none()
+        }
+        message => update(state, message),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::TextRun;
+
+    #[test]
+    fn earlier_open_does_not_repaint_same_chat_after_returning() {
+        let mut state = visual_fixture(
+            Default::default(),
+            vec![unread_chat(1), unread_chat(2)],
+            Vec::new(),
+        );
+        drop(update(&mut state, Message::OpenChat(2)));
+        let stale = state.history_open_request.unwrap();
+        drop(update(&mut state, Message::OpenChat(1)));
+        drop(update(&mut state, Message::OpenChat(2)));
+        let current = state.history_open_request.unwrap();
+        assert_ne!(stale, current);
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
+                chat_id: 2,
+                request_id: stale,
+                messages: vec![message(99)],
+                has_older_messages: false,
+            }),
+        ));
+        assert!(state.messages.is_empty() && state.history_loading);
+        drop(visual_open_history(
+            &mut state,
+            2,
+            vec![message(100)],
+            false,
+        ));
+        assert_eq!(state.messages[0].id, 100);
+    }
+
+    #[test]
+    fn emoji_replaces_selection_and_escape_closes_one_layer() {
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], Vec::new());
+        state.composer = text_editor::Content::with_text("replace me");
+        drop(update(
+            &mut state,
+            Message::ComposerAction(text_editor::Action::SelectAll),
+        ));
+        drop(update(&mut state, Message::OpenSearch(SearchScope::Global)));
+        drop(update(&mut state, Message::ToggleEmoji));
+        drop(update(&mut state, Message::InsertEmoji("👩‍💻")));
+        assert_eq!(state.composer.text().trim_end(), "👩‍💻");
+        assert_eq!(state.recent_emojis(), &["👩‍💻"]);
+        assert!(state.composer_can_submit());
+        drop(update(&mut state, Message::Escape));
+        assert!(state.emoji_picker().is_none());
+        assert!(state.search().is_some());
+        drop(update(&mut state, Message::Escape));
+        assert!(state.search().is_none());
+    }
 
     #[test]
     fn close_request_waits_for_the_backend_and_ignores_duplicate_requests() {
@@ -4020,6 +4796,7 @@ mod tests {
             id,
             date: 0,
             sender_name: "Anna".into(),
+            sender_id: None,
             text: "first line\nsecond line".into(),
             links: Box::default(),
             text_runs: Box::default(),
@@ -4125,23 +4902,29 @@ mod tests {
             (1..=HISTORY_CACHE_LIMIT as i64).map(message).collect(),
         );
         state.has_newer_messages = true;
+        state.history_highlight = Some((
+            MessageAddress {
+                chat_id: 10,
+                message_id: 100,
+            },
+            Instant::now(),
+        ));
         state.composer = text_editor::Content::with_text("Sent from older history");
         state.reply_to = Some(100);
         let revision = state.history_end_revision;
         drop(update(&mut state, Message::Submit));
         assert_eq!(state.history_end_revision, revision + 1);
+        assert!(state.history_highlight.is_none());
         assert!(!state.has_newer_messages);
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, "Sent from older history");
         let pending_id = state.messages[0].id;
 
-        drop(update(
+        drop(visual_open_history(
             &mut state,
-            Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
-                chat_id: 10,
-                messages: (351..=400).map(message).collect(),
-                has_older_messages: true,
-            }),
+            10,
+            (351..=400).map(message).collect(),
+            true,
         ));
         assert!(
             state.messages[..50]
@@ -4350,14 +5133,7 @@ mod tests {
         let (previous, _) = state.history_request.unwrap();
 
         drop(update(&mut state, Message::OpenChat(20)));
-        drop(update(
-            &mut state,
-            Message::BackendEvent(BackendEvent::ChatHistoryLoaded {
-                chat_id: 20,
-                messages: vec![message(60)],
-                has_older_messages: true,
-            }),
-        ));
+        drop(visual_open_history(&mut state, 20, vec![message(60)], true));
         drop(update(&mut state, scroll(10)));
         assert_eq!(state.history_request, None);
         drop(update(&mut state, scroll(20)));
@@ -4639,6 +5415,7 @@ mod tests {
     fn unread_chat(id: i64) -> ChatSummary {
         ChatSummary {
             id,
+            is_saved_messages: false,
             kind: crate::domain::ChatKind::Private,
             title: "Chat".into(),
             avatar_file_id: None,

@@ -1,3 +1,4 @@
+use super::controls::{Icon, focus_button, icon_button};
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use crate::{
     app,
@@ -30,6 +31,7 @@ pub(in crate::ui) fn message_menu(
         ]
         .spacing(m::MENU_SPACING);
         let mut item_count = 2;
+        let mut separator = 0.0;
         if menu.actions.can_edit {
             actions = actions.push(menu_button(
                 "Edit",
@@ -38,6 +40,8 @@ pub(in crate::ui) fn message_menu(
             item_count += 1;
         }
         if menu.actions.can_delete_for_self || menu.actions.can_delete_for_everyone {
+            actions = actions.push(iced::widget::rule::horizontal(1).style(appearance::divider));
+            separator = 1.0 + m::MENU_SPACING;
             actions = actions.push(menu_button(
                 "Delete",
                 can_change.then_some(app::Message::ShowDeleteConfirmation(menu.message_id)),
@@ -54,12 +58,13 @@ pub(in crate::ui) fn message_menu(
         }
         let height = m::MENU_PADDING * 2.0
             + m::MENU_ITEM_HEIGHT * item_count as f32
-            + m::MENU_SPACING * (item_count - 1) as f32;
+            + m::MENU_SPACING * (item_count - 1) as f32
+            + separator;
         let panel = container(actions)
             .width(m::MENU_WIDTH)
             .height(height)
             .padding(m::MENU_PADDING)
-            .style(container::rounded_box);
+            .style(appearance::popup);
         pin(opaque(panel))
             .position(menu_position(menu.position, available, height))
             .into()
@@ -70,19 +75,35 @@ pub(in crate::ui) fn message_menu(
 fn menu_button(
     label: &'static str,
     action: Option<app::Message>,
-) -> iced::widget::Button<'static, app::Message> {
-    button(label)
-        .width(Fill)
-        .height(m::MENU_ITEM_HEIGHT)
-        .on_press_maybe(action)
+) -> Element<'static, app::Message> {
+    let style = if label == "Delete" {
+        appearance::destructive_action
+    } else {
+        appearance::toolbar_action
+    };
+    focus_button(
+        button(label)
+            .style(style)
+            .width(Fill)
+            .padding([0, 10])
+            .height(m::MENU_ITEM_HEIGHT),
+        action,
+        None,
+    )
 }
 
 fn menu_position(cursor: Point, available: Size, height: f32) -> Point {
+    fn axis(anchor: f32, available: f32, span: f32) -> f32 {
+        let max = available - span - 8.0;
+        if max < 8.0 {
+            return 0.0;
+        }
+        let origin = if anchor <= max { anchor } else { anchor - span };
+        origin.clamp(8.0, max)
+    }
     Point::new(
-        cursor
-            .x
-            .clamp(0.0, (available.width - m::MENU_WIDTH).max(0.0)),
-        cursor.y.clamp(0.0, (available.height - height).max(0.0)),
+        axis(cursor.x, available.width, m::MENU_WIDTH),
+        axis(cursor.y, available.height, height),
     )
 }
 
@@ -97,9 +118,16 @@ pub(in crate::ui) fn media_viewer<'a>(
             .size(ty::DIALOG_TITLE)
             .color(Color::WHITE),
         space().width(Fill),
-        button("Close").on_press(app::Message::CloseMedia),
+        icon_button(
+            Icon::Close,
+            "Close viewer (Esc)",
+            40,
+            Some(app::Message::CloseMedia),
+            appearance::viewer_action
+        ),
     ]
-    .align_y(iced::alignment::Vertical::Center);
+    .align_y(iced::alignment::Vertical::Center)
+    .height(48);
     let body: Element<'a, app::Message> = match preview {
         Some(handle) => image(handle.clone())
             .width(Fill)
@@ -131,9 +159,16 @@ pub(in crate::ui) fn media_viewer<'a>(
             let duration = |millis: u64| {
                 super::message::media_duration(u32::try_from(millis / 1000).unwrap_or(u32::MAX))
             };
-            let mut controls = row![button(action).on_press(app::Message::ToggleVideoPause)]
-                .align_y(iced::Alignment::Center)
-                .spacing(m::GAP_INLINE);
+            let mut controls = row![focus_button(
+                button(action)
+                    .style(appearance::viewer_action)
+                    .width(76)
+                    .height(40),
+                Some(app::Message::ToggleVideoPause),
+                None
+            )]
+            .align_y(iced::Alignment::Center)
+            .spacing(m::GAP_INLINE);
             if timeline.duration_ms > 0 {
                 let end = timeline.duration_ms as f64;
                 let position = timeline.position_ms.min(timeline.duration_ms) as f64;
@@ -176,27 +211,31 @@ pub(in crate::ui) fn delete_confirmation<'a>(
     pending: bool,
     error: Option<&'a str>,
 ) -> Element<'a, app::Message> {
-    let mut actions = row![
-        button(if pending { "Close" } else { "Cancel" }).on_press(app::Message::CancelDelete),
-    ]
+    let mut actions = row![focus_button(
+        button(if pending { "Close" } else { "Cancel" })
+            .style(appearance::toolbar_action)
+            .height(36),
+        Some(app::Message::CancelDelete),
+        Some("delete-cancel".into())
+    )]
     .spacing(m::GAP);
     if confirmation.actions.can_delete_for_self {
-        actions = actions.push(
+        actions = actions.push(focus_button(
             button("Delete for me")
-                .style(button::danger)
-                .on_press_maybe(
-                    (!pending).then_some(app::Message::ConfirmDelete(DeleteScope::ForSelf)),
-                ),
-        );
+                .height(36)
+                .style(appearance::destructive_action),
+            (!pending).then_some(app::Message::ConfirmDelete(DeleteScope::ForSelf)),
+            None,
+        ));
     }
     if confirmation.actions.can_delete_for_everyone {
-        actions = actions.push(
+        actions = actions.push(focus_button(
             button("Delete for everyone")
-                .style(button::danger)
-                .on_press_maybe(
-                    (!pending).then_some(app::Message::ConfirmDelete(DeleteScope::ForEveryone)),
-                ),
-        );
+                .height(36)
+                .style(appearance::destructive_action),
+            (!pending).then_some(app::Message::ConfirmDelete(DeleteScope::ForEveryone)),
+            None,
+        ));
     }
     let mut dialog = column![
         text(if pending {
@@ -215,14 +254,15 @@ pub(in crate::ui) fn delete_confirmation<'a>(
             .size(ty::PREVIEW),
         );
     }
-    dialog = dialog.push(actions);
+    dialog = dialog.push(actions.wrap());
     if let Some(error) = error {
         dialog = dialog.push(text(error).style(appearance::error_text));
     }
     center(opaque(
         container(dialog)
-            .padding(m::DIALOG_PADDING)
-            .style(container::rounded_box),
+            .width(400)
+            .padding(20)
+            .style(appearance::popup),
     ))
     .into()
 }
@@ -240,7 +280,7 @@ mod tests {
         );
         assert_eq!(
             menu_position(Point::new(799.0, 599.0), window, 144.0),
-            Point::new(648.0, 456.0)
+            Point::new(584.0, 448.0)
         );
         assert_eq!(
             menu_position(Point::new(10.0, 10.0), Size::new(80.0, 50.0), 76.0),

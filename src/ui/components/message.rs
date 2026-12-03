@@ -1,31 +1,53 @@
-use super::{delivery_mark, history::HistoryEvent, time_label};
+use super::{
+    controls::{Icon, icon_button},
+    dates, delivery_mark,
+    history::HistoryEvent,
+    labels,
+};
 use crate::app::{DocumentStatus, MediaViewerStatus};
 use crate::domain::{
-    ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MediaViewProgress, MessageAddress,
-    MessageLink, SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
+    ChatKind, ChatMessage, ChatSummary, Document, MediaKind, MediaPreview, MediaViewProgress,
+    MessageAddress, MessageLink, SendStatus, TextRun, TextStyle, conceal_spoilers, spoiler_mask,
 };
 use crate::ui::theme::{appearance, colors, metrics as m, typography as ty};
 use iced::{
-    Border, Color, ContentFit, Element, Fill, Font, Rectangle,
+    Color, ContentFit, Element, Fill, Font, Rectangle,
     advanced::Layout,
     alignment::Horizontal,
     font, mouse,
-    widget::{button, column, container, image, mouse_area, rich_text, row, span, stack, text},
+    widget::{
+        column, container, image, mouse_area, progress_bar, rich_text, row, span, stack, text,
+        tooltip,
+    },
 };
 use std::{
     borrow::Cow,
     hash::{DefaultHasher, Hash, Hasher},
 };
 
+#[derive(Clone, Copy, Default, Hash)]
+pub(super) struct Grouping {
+    pub previous: bool,
+    pub next: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RowStyle {
+    pub link: Color,
+    pub group: Grouping,
+    pub max_width: f32,
+}
+
 pub(super) fn layout_signature(
     chat: &ChatSummary,
     message: &ChatMessage,
-    grouped: bool,
+    group: Grouping,
     document_status: Option<DocumentStatus>,
     voice_status: Option<MediaViewerStatus>,
 ) -> u64 {
     let mut hash = DefaultHasher::new();
-    grouped.hash(&mut hash);
+    group.hash(&mut hash);
+    std::mem::discriminant(&chat.kind).hash(&mut hash);
     chat.last_read_outbox_message_id.is_some().hash(&mut hash);
     message.sender_name.hash(&mut hash);
     message.text.hash(&mut hash);
@@ -72,8 +94,7 @@ pub(super) fn layout_signature(
 pub(super) fn view<'a>(
     chat: &ChatSummary,
     message: &'a ChatMessage,
-    link: Color,
-    grouped: bool,
+    style: RowStyle,
     preview: Option<&image::Handle>,
     document_status: Option<DocumentStatus>,
     voice_status: Option<MediaViewerStatus>,
@@ -93,8 +114,9 @@ pub(super) fn view<'a>(
         Content::Placeholder(&message.text)
     };
     let outgoing = message.is_outgoing;
+    let link = style.link;
     let mut body = column![].spacing(m::GAP_TINY);
-    if show_sender(chat, message) {
+    if show_sender(chat.kind, message, style.group) {
         body = body.push(
             text(&message.sender_name)
                 .size(ty::CAPTION)
@@ -102,26 +124,46 @@ pub(super) fn view<'a>(
         );
     }
     if let Some(origin) = &message.forwarded_from {
-        body = body.push(
-            text(format!("Forwarded from {origin}"))
+        body = body.push(column![
+            text("Forwarded from")
                 .size(ty::CAPTION)
                 .style(appearance::muted_text),
-        );
+            text(origin.as_ref())
+                .size(ty::PREVIEW)
+                .font(ty::HEADING_FONT),
+        ]);
     }
     if let Some(reply) = &message.reply {
         let (sender, snippet) = reply_text(reply);
-        body = body.push(reply_preview(sender, snippet, iced::Shrink));
+        let preview = reply_preview(sender, snippet, iced::Shrink);
+        if reply.chat_id == address.chat_id && reply.message_id > 0 && reply.preview.is_some() {
+            body = body.push(
+                mouse_area(preview)
+                    .on_press(HistoryEvent::GoToReply(MessageAddress {
+                        chat_id: reply.chat_id,
+                        message_id: reply.message_id,
+                    }))
+                    .interaction(mouse::Interaction::Pointer),
+            );
+        } else {
+            body = body.push(preview);
+        }
     }
     let check = outgoing_check_mark(message, chat.last_read_outbox_message_id);
-    let status = message.is_outgoing.then_some(message.send_status);
-    let meta = (message.date > 0 || message.is_edited || status.is_some())
-        .then(|| metadata(message, check, status));
+    let status = (message.is_outgoing
+        && (!chat.is_saved_messages || message.send_status != SendStatus::Sent))
+        .then_some(message.send_status);
+    let mut meta = (message.date > 0 || message.is_edited || status.is_some())
+        .then(|| metadata(message, check, status, false));
+    let mut padding = iced::Padding::from(m::MESSAGE_PADDING);
     if let Some(media) = &message.media {
+        let footer_width;
         if media.caption_above && !message.text.is_empty() {
             body = body.push(content.view(address, link));
         }
         let can_open = message.can_reference && !media.hidden && media.viewer.is_some();
         if let MediaKind::Voice { duration_seconds } = media.kind {
+            footer_width = 200.0;
             body = body.push(voice_row(
                 address,
                 duration_seconds,
@@ -129,6 +171,7 @@ pub(super) fn view<'a>(
                 voice_status,
             ));
         } else if let Some(document) = &media.document {
+            footer_width = DOCUMENT_WIDTH;
             body = body.push(document_row(
                 document,
                 address,
@@ -139,7 +182,32 @@ pub(super) fn view<'a>(
                 document_status.unwrap_or(DocumentStatus::Ready),
             ));
         } else {
-            let thumbnail = media_preview(media, preview);
+            let bare = message.text.is_empty()
+                && !show_sender(chat.kind, message, style.group)
+                && message.reply.is_none()
+                && message.forwarded_from.is_none()
+                && matches!(
+                    media.kind,
+                    MediaKind::Photo | MediaKind::Video { .. } | MediaKind::Gif
+                );
+            if bare {
+                padding = iced::Padding::new(1.0);
+            }
+            let max_width = style.max_width - padding.x();
+            let size = preview_size(media, max_width);
+            footer_width = size.width.max(72.0);
+            let metadata_overlay = if bare
+                && size.width >= 106.0
+                && !matches!(status, Some(SendStatus::Failed(_)))
+                && meta.is_some()
+            {
+                meta = None;
+                Some(metadata(message, check, status, true))
+            } else {
+                None
+            };
+            let thumbnail =
+                media_preview_with_details(media, preview, size, metadata_overlay, can_open);
             body = if can_open {
                 body.push(
                     mouse_area(thumbnail)
@@ -151,17 +219,23 @@ pub(super) fn view<'a>(
             };
         }
         if media.caption_above || message.text.is_empty() {
-            body = body.extend(meta);
+            body = body.extend(meta.map(|meta| {
+                container(meta)
+                    .align_x(Horizontal::Right)
+                    .width(footer_width)
+                    .into()
+            }));
         } else {
             body = body.push(content_with_metadata(content.view(address, link), meta));
         }
     } else {
         body = body.push(content_with_metadata(content.view(address, link), meta));
     }
+    let radius = bubble_radius(style.group, outgoing);
     let bubble = container(body)
-        .style(move |theme| appearance::bubble(theme, outgoing))
-        .padding(m::MESSAGE_PADDING)
-        .max_width(m::MESSAGE_MAX_WIDTH);
+        .style(move |theme| appearance::bubble(theme, outgoing, radius))
+        .padding(padding)
+        .max_width(style.max_width);
     let bubble = if message.can_reference {
         let area = mouse_area(bubble).on_right_press(HistoryEvent::OpenMenu {
             chat_id: address.chat_id,
@@ -186,7 +260,7 @@ pub(super) fn view<'a>(
         Horizontal::Left
     };
     // Each message owns one variable-height child in the history column.
-    let gap = if grouped {
+    let gap = if style.group.previous {
         m::MESSAGE_GROUP_GAP
     } else {
         m::MESSAGE_GAP
@@ -198,27 +272,54 @@ pub(super) fn view<'a>(
         .into()
 }
 
-fn show_sender(chat: &ChatSummary, message: &ChatMessage) -> bool {
+fn bubble_radius(group: Grouping, outgoing: bool) -> iced::border::Radius {
+    let large = m::BUBBLE_RADIUS;
+    let top = if group.previous { 5.0 } else { large };
+    let bottom = if group.next { 5.0 } else { large };
+    if outgoing {
+        iced::border::radius(large)
+            .top_right(top)
+            .bottom_right(bottom)
+    } else {
+        iced::border::radius(large)
+            .top_left(top)
+            .bottom_left(bottom)
+    }
+}
+
+fn show_sender(kind: ChatKind, message: &ChatMessage, group: Grouping) -> bool {
     !message.is_outgoing
-        && chat.last_read_outbox_message_id.is_none()
+        && kind != ChatKind::Private
+        && !group.previous
         && !message.sender_name.is_empty()
 }
 
-pub(super) fn video_preview_bounds(
-    chat: &ChatSummary,
+pub(super) fn visual_media_bounds(
+    kind: ChatKind,
     message: &ChatMessage,
     row: Layout<'_>,
 ) -> Option<Rectangle> {
     let media = message.media.as_ref()?;
-    let preview_index = usize::from(show_sender(chat, message))
+    let preview_index = usize::from(show_sender(kind, message, Grouping::default()))
         + usize::from(message.forwarded_from.is_some())
         + usize::from(message.reply.is_some())
         + usize::from(media.caption_above && !message.text.is_empty());
     // The row wraps the bubble, and the bubble wraps the message column.
     let body = row.children().next()?.children().next()?;
-    body.children()
-        .nth(preview_index)
-        .map(|preview| preview.bounds())
+    let bounds = body.children().nth(preview_index)?.bounds();
+    let ratio = if media.width > 0 && media.height > 0 {
+        media.width as f32 / media.height as f32
+    } else {
+        4.0 / 3.0
+    };
+    let width = bounds.width.min(bounds.height * ratio);
+    let height = bounds.height.min(bounds.width / ratio);
+    Some(Rectangle {
+        x: bounds.center_x() - width / 2.0,
+        y: bounds.center_y() - height / 2.0,
+        width,
+        height,
+    })
 }
 
 fn content_with_metadata<'a>(
@@ -227,14 +328,17 @@ fn content_with_metadata<'a>(
 ) -> Element<'a, HistoryEvent> {
     match metadata {
         Some(metadata) => row![content, metadata]
-            .spacing(m::GAP_INLINE)
+            .spacing(m::GAP)
             .align_y(iced::alignment::Vertical::Bottom)
             .wrap()
+            .align_x(Horizontal::Right)
             .vertical_spacing(m::GAP_TINY)
             .into(),
         None => content,
     }
 }
+
+const DOCUMENT_WIDTH: f32 = 280.0;
 
 fn document_row(
     document: &Document,
@@ -244,41 +348,88 @@ fn document_row(
 ) -> Element<'_, HistoryEvent> {
     let download =
         (allowed && document.file_id.is_some()).then_some(HistoryEvent::DownloadDocument(address));
-    let (label, action, detail) = match status {
-        DocumentStatus::Ready => ("Download", download, None),
-        DocumentStatus::Busy => ("Download", None, None),
+    let (icon, label, action, detail) = match status {
+        DocumentStatus::Ready if download.is_none() => {
+            (Icon::File, "Download unavailable", None, None)
+        }
+        DocumentStatus::Ready => (Icon::Download, "Download", download, None),
+        DocumentStatus::Busy => (Icon::Download, "Another file is downloading", None, None),
         DocumentStatus::Downloading(progress) => {
-            let detail = if let Some(total) = progress.total.filter(|&total| total > 0) {
-                format!(
-                    "{}%",
-                    (progress.downloaded.saturating_mul(100) / total).min(100)
-                )
-            } else {
-                download_size(progress.downloaded)
-            };
+            let detail = progress.total.filter(|&total| total > 0).map_or_else(
+                || download_size(progress.downloaded),
+                |total| {
+                    format!(
+                        "{}%",
+                        (progress.downloaded.saturating_mul(100) / total).min(100)
+                    )
+                },
+            );
             (
-                "Cancel",
+                Icon::Close,
+                "Cancel download",
                 Some(HistoryEvent::CancelDocument(address)),
                 Some(detail),
             )
         }
-        DocumentStatus::Cancelling => ("Cancelling…", None, None),
+        DocumentStatus::Cancelling => (
+            Icon::Close,
+            "Cancelling download",
+            None,
+            Some("Cancelling…".into()),
+        ),
         DocumentStatus::Saved => (
+            Icon::Save,
             "Download again",
             download,
             Some("Saved to Downloads".into()),
         ),
-        DocumentStatus::Failed(error) => ("Retry", download, Some(error.into())),
+        DocumentStatus::Failed(error) => {
+            (Icon::Retry, "Retry download", download, Some(error.into()))
+        }
     };
-    let info = detail.or_else(|| document.size.map(download_size));
-    let mut content = column![text(document.name.as_ref())].spacing(m::GAP_TINY);
-    if let Some(info) = info {
-        content = content.push(text(info).size(ty::CAPTION).style(appearance::muted_text));
-    }
-    if download_button_visible(allowed, document, status) {
-        content = content.push(button(label).on_press_maybe(action));
-    }
-    content.into()
+    let info = detail
+        .or_else(|| document.size.map(download_size))
+        .unwrap_or_else(|| {
+            if allowed {
+                "Document".into()
+            } else {
+                "Download unavailable".into()
+            }
+        });
+    let name = tooltip(
+        labels::line(document.name.as_ref(), ty::HEADING_FONT, 14, 18.0, false),
+        text(document.name.as_ref()).size(ty::PREVIEW),
+        tooltip::Position::FollowCursor,
+    )
+    .delay(std::time::Duration::from_millis(450))
+    .style(appearance::popup);
+    let detail = container(
+        text(info)
+            .wrapping(text::Wrapping::None)
+            .size(ty::CAPTION)
+            .style(appearance::muted_text),
+    )
+    .width(Fill)
+    .clip(true);
+    let fraction = match status {
+        DocumentStatus::Downloading(progress) => progress
+            .total
+            .filter(|&total| total > 0)
+            .map(|total| (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0)),
+        _ => None,
+    };
+    let progress: Element<'_, HistoryEvent> = fraction.map_or_else(
+        || iced::widget::space().height(2).into(),
+        |fraction| progress_bar(0.0..=1.0, fraction).girth(2).into(),
+    );
+    row![
+        icon_button(icon, label, 40, action, appearance::media_action),
+        column![name, detail, progress].width(Fill),
+    ]
+    .width(DOCUMENT_WIDTH)
+    .spacing(10)
+    .align_y(iced::Alignment::Center)
+    .into()
 }
 
 fn voice_row(
@@ -315,20 +466,34 @@ fn voice_row(
         ),
     };
     row![
-        button(label).on_press_maybe(can_open.then_some(action)),
-        text(detail).size(ty::CAPTION).style(appearance::muted_text),
+        icon_button(
+            match label {
+                "Play" => Icon::Play,
+                "Retry" => Icon::Retry,
+                _ => Icon::Close,
+            },
+            label,
+            36,
+            can_open.then_some(action),
+            appearance::media_action
+        ),
+        column![
+            text("Voice message")
+                .size(ty::PREVIEW)
+                .font(ty::HEADING_FONT),
+            text(
+                detail
+                    .strip_prefix("Voice message · ")
+                    .unwrap_or(&detail)
+                    .to_owned()
+            )
+            .size(ty::CAPTION)
+            .style(appearance::muted_text),
+        ],
     ]
     .align_y(iced::Alignment::Center)
     .spacing(m::GAP_INLINE)
     .into()
-}
-
-fn download_button_visible(allowed: bool, document: &Document, status: DocumentStatus) -> bool {
-    (allowed && document.file_id.is_some())
-        || matches!(
-            status,
-            DocumentStatus::Downloading(_) | DocumentStatus::Cancelling
-        )
 }
 
 fn download_size(size: u64) -> String {
@@ -343,23 +508,49 @@ fn download_size(size: u64) -> String {
     }
 }
 
+fn preview_size(media: &MediaPreview, max_width: f32) -> iced::Size {
+    let ratio = if media.width > 0 && media.height > 0 {
+        media.width as f32 / media.height as f32
+    } else {
+        4.0 / 3.0
+    };
+    let (width_cap, height_cap): (f32, f32) = if media.kind == MediaKind::Sticker {
+        (112.0, 112.0)
+    } else if ratio > 1.1 {
+        (380.0, 216.0)
+    } else if ratio < 0.9 {
+        (224.0, 300.0)
+    } else {
+        (256.0, 256.0)
+    };
+    let width = width_cap.min(max_width).min(height_cap * ratio).max(1.0);
+    iced::Size::new(
+        width.max(46.0).min(max_width),
+        (width / ratio).max(46.0).min(height_cap),
+    )
+}
+
+#[cfg(test)]
 fn media_preview<'a>(
     media: &MediaPreview,
     preview: Option<&image::Handle>,
 ) -> Element<'a, HistoryEvent> {
-    let aspect = (media.width as f32 / media.height as f32).clamp(0.25, 4.0);
-    let max_edge = if media.kind == MediaKind::Sticker {
-        112.0
-    } else {
-        240.0
-    };
-    let width = (max_edge * aspect.min(1.0)).max(80.0);
-    let height = (max_edge / aspect.max(1.0)).max(60.0);
+    media_preview_with_details(media, preview, preview_size(media, 380.0), None, false)
+}
+
+fn media_preview_with_details<'a>(
+    media: &MediaPreview,
+    preview: Option<&image::Handle>,
+    size: iced::Size,
+    overlay: Option<Element<'a, HistoryEvent>>,
+    can_open: bool,
+) -> Element<'a, HistoryEvent> {
     let body: Element<'a, HistoryEvent> = if let Some(handle) = preview {
         image(handle.clone())
             .width(Fill)
             .height(Fill)
             .content_fit(ContentFit::Contain)
+            .border_radius(12)
             .into()
     } else {
         let label = if media.hidden {
@@ -367,35 +558,65 @@ fn media_preview<'a>(
         } else {
             media.kind.label()
         };
-        text(label)
-            .size(ty::CAPTION)
-            .style(appearance::muted_text)
-            .into()
+        column![
+            Element::new(match media.kind {
+                MediaKind::Video { .. } => Icon::Play,
+                _ => Icon::File,
+            }),
+            text(label).size(ty::CAPTION).style(appearance::muted_text),
+        ]
+        .align_x(iced::Alignment::Center)
+        .spacing(4)
+        .into()
     };
     let thumbnail = container(body)
-        .width(width)
-        .height(height)
+        .width(size.width)
+        .height(size.height)
         .align_x(Horizontal::Center)
         .align_y(iced::alignment::Vertical::Center)
-        .style(appearance::surface);
+        .style(appearance::media_placeholder)
+        .clip(true);
+    let mut layers = stack![thumbnail];
     if let MediaKind::Video { duration_seconds } = media.kind
-        && duration_seconds > 0
         && !media.hidden
     {
-        let badge = container(
-            text(media_duration(duration_seconds))
-                .size(ty::CAPTION)
-                .color(Color::WHITE),
-        )
-        .padding([m::GAP_TINY as f32, m::GAP_INLINE as f32])
-        .style(|_| container::Style {
-            background: Some(Color::BLACK.scale_alpha(0.75).into()),
-            border: Border::default().rounded(m::BADGE_RADIUS),
-            ..container::Style::default()
-        });
-        return stack![thumbnail, container(badge).padding(m::GAP_INLINE as f32)].into();
+        if duration_seconds > 0 {
+            layers = layers
+                .push(container(media_badge(text(media_duration(duration_seconds)))).padding(6));
+        }
+        if can_open {
+            layers = layers.push(
+                container(
+                    container(Element::new(Icon::Play))
+                        .center(38)
+                        .style(appearance::media_badge),
+                )
+                .center(Fill),
+            );
+        }
     }
-    thumbnail.into()
+    if let Some(overlay) = overlay {
+        layers = layers.push(
+            container(
+                container(overlay)
+                    .padding([2, 6])
+                    .style(appearance::media_badge),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding(6)
+            .align_x(Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Bottom),
+        );
+    }
+    layers.into()
+}
+
+fn media_badge(label: iced::widget::Text<'_>) -> Element<'_, HistoryEvent> {
+    container(label.size(ty::CAPTION))
+        .style(appearance::media_badge)
+        .padding([2, 6])
+        .into()
 }
 
 pub(super) fn media_duration(seconds: u32) -> String {
@@ -413,18 +634,46 @@ fn metadata<'a>(
     message: &ChatMessage,
     check: Option<&'static str>,
     status: Option<SendStatus>,
+    on_media: bool,
 ) -> Element<'a, HistoryEvent> {
     let prefix = if message.is_edited { "edited " } else { "" };
-    let suffix = match (status, check) {
-        (Some(SendStatus::Sending), _) => " Sending…",
-        (Some(SendStatus::Sent), Some("✓✓")) => " ✓✓",
-        (Some(SendStatus::Sent), _) => " ✓",
+    let mark = match (status, check) {
+        (Some(SendStatus::Sending), _) => "◷",
+        (Some(SendStatus::Failed(_)), _) => "!",
+        (Some(SendStatus::Sent), Some("✓✓")) => "✓✓",
+        (Some(SendStatus::Sent), _) => "✓",
         _ => "",
     };
-    let date = (message.date > 0).then_some(message.date);
-    let timestamp = text(time_label(date, prefix, suffix))
-        .size(ty::MESSAGE_METADATA)
-        .style(appearance::muted_text);
+    let clock = dates::clock(message.date);
+    let outgoing = message.is_outgoing;
+    let metadata_color = move |theme: &iced::Theme| {
+        if on_media {
+            text::Style {
+                color: Some(Color::WHITE),
+            }
+        } else {
+            appearance::bubble_metadata(theme, outgoing)
+        }
+    };
+    let line_height = text::LineHeight::Absolute(iced::Pixels(16.0));
+    let mut timestamp = row![
+        text(format!("{prefix}{clock}").trim_end().to_owned())
+            .size(ty::MESSAGE_METADATA)
+            .line_height(line_height)
+            .style(metadata_color),
+    ]
+    .spacing(4)
+    .align_y(iced::Alignment::Center);
+    if status.is_some() {
+        timestamp = timestamp.push(
+            text(mark)
+                .size(ty::MESSAGE_METADATA)
+                .line_height(line_height)
+                .width(19)
+                .align_x(Horizontal::Right)
+                .style(metadata_color),
+        );
+    }
     if let Some(SendStatus::Failed(reason)) = status {
         column![
             timestamp,
@@ -623,11 +872,21 @@ pub(super) fn reply_preview<'a, Message: 'a>(
             .wrapping(text::Wrapping::None),
     ]
     .spacing(m::GAP_TINY);
-    container(container(contents).width(width).clip(true))
-        .width(width)
-        .padding(m::QUOTE_PADDING)
-        .style(appearance::quote)
-        .into()
+    container(
+        row![
+            container(iced::widget::space())
+                .width(2)
+                .height(24)
+                .style(appearance::badge),
+            container(contents).width(width).clip(true),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+    )
+    .width(width)
+    .padding(m::QUOTE_PADDING)
+    .style(appearance::quote)
+    .into()
 }
 
 #[cfg(test)]
@@ -645,6 +904,7 @@ mod tests {
 
         let chat = ChatSummary {
             id: 1,
+            is_saved_messages: false,
             kind: ChatKind::Private,
             title: "Chat".into(),
             avatar_file_id: None,
@@ -662,6 +922,7 @@ mod tests {
             id: 7,
             date: 0,
             sender_name: String::new(),
+            sender_id: None,
             text: "A caption outside the Stop button".into(),
             links: Box::default(),
             text_runs: Box::default(),
@@ -693,8 +954,11 @@ mod tests {
         let mut row = view(
             &chat,
             &message,
-            Color::BLACK,
-            false,
+            RowStyle {
+                link: Color::BLACK,
+                group: Grouping::default(),
+                max_width: 400.0,
+            },
             None,
             None,
             Some(status),
@@ -771,7 +1035,7 @@ mod tests {
             tree.diff(&loaded);
             let after = loaded.as_widget_mut().layout(&mut tree, &renderer, &limits);
             assert_eq!(before.size(), after.size());
-            assert_eq!(after.size(), Size::new(240.0, 180.0));
+            assert_eq!(after.size(), Size::new(288.0, 216.0));
 
             let theme = Theme::Light;
             loaded.as_widget().draw(
@@ -808,6 +1072,7 @@ mod tests {
             id: 42,
             date: 0,
             sender_name: "You".into(),
+            sender_id: None,
             text: "Hello".into(),
             links: Box::default(),
             text_runs: Box::default(),

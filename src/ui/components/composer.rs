@@ -1,4 +1,7 @@
-use super::message::reply_preview;
+use super::{
+    controls::{Icon, icon_button},
+    message::reply_preview,
+};
 use crate::app;
 use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use iced::{
@@ -7,13 +10,15 @@ use iced::{
     widget::{button, column, container, row, text, text_editor},
 };
 
-pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
+pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Message> {
     let forward_selection = state.forward_selection();
     let editing = state.is_editing();
     let editing_pending = editing && state.mutation_pending();
+    let ime_preedit = state.ime_preedit();
+    let can_submit = state.composer_can_submit();
     let composer = text_editor(state.composer())
         .id(app::CHAT_COMPOSER_ID)
-        .size(ty::BODY_SIZE)
+        .size(ty::MESSAGE_SIZE)
         .line_height(ty::MESSAGE_LINE_HEIGHT)
         .style(appearance::composer)
         .placeholder("Write a message")
@@ -21,13 +26,20 @@ pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
         .min_height(m::COMPOSER_MIN_HEIGHT)
         .max_height(m::COMPOSER_MAX_HEIGHT)
         .on_action(app::Message::ComposerAction)
-        .key_binding(|press| {
-            if press.modified_key == Key::Named(Named::Enter) {
+        .key_binding(move |press| {
+            if !matches!(press.status, text_editor::Status::Focused { .. }) {
+                return None;
+            }
+            if press.modified_key == Key::Named(Named::Enter) && !ime_preedit {
                 if press.modifiers.shift() {
                     Some(text_editor::Binding::Enter)
-                } else {
+                } else if can_submit {
                     Some(text_editor::Binding::Custom(app::Message::Submit))
+                } else {
+                    None
                 }
+            } else if matches!(press.modified_key, Key::Named(Named::Escape | Named::Enter)) {
+                None
             } else {
                 text_editor::Binding::from_key_press(press)
             }
@@ -85,8 +97,13 @@ pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
                     "Editing message"
                 })
                 .width(Fill),
-                button("Cancel")
-                    .on_press_maybe((!editing_pending).then_some(app::Message::CancelEdit)),
+                icon_button(
+                    Icon::Close,
+                    "Cancel edit (Esc)",
+                    36,
+                    (!editing_pending).then_some(app::Message::CancelEdit),
+                    appearance::toolbar_action
+                ),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(m::GAP),
@@ -96,26 +113,57 @@ pub(in crate::ui) fn view(state: &app::State) -> Element<'_, app::Message> {
         conversation = conversation.push(
             row![
                 reply_preview(Some(&original.sender_name), snippet.into_string(), Fill),
-                button("Cancel reply").on_press(app::Message::CancelReply),
+                icon_button(
+                    Icon::Close,
+                    "Cancel reply (Esc)",
+                    36,
+                    Some(app::Message::CancelReply),
+                    appearance::toolbar_action
+                ),
             ]
             .align_y(iced::Alignment::Center)
             .spacing(m::GAP),
         );
     }
-    conversation = conversation.push(
-        row![
-            composer,
-            button(if editing { "Save" } else { "Send" })
-                .style(appearance::toolbar_action)
-                .padding(m::ACTION_PADDING)
-                .on_press_maybe((!editing_pending).then_some(app::Message::Submit)),
-        ]
-        .spacing(m::GAP)
-        .align_y(iced::Alignment::Center),
-    );
-    container(conversation.spacing(m::GAP))
+    if state.open_chat_can_send_text() || state.is_editing() {
+        conversation = conversation.push(
+            row![
+                icon_button(
+                    Icon::Emoji,
+                    "Emoji",
+                    40,
+                    state.emoji_available().then_some(app::Message::ToggleEmoji),
+                    if state.emoji_picker().is_some() {
+                        appearance::active_toolbar_action
+                    } else {
+                        appearance::toolbar_action
+                    }
+                ),
+                composer,
+                icon_button(
+                    if editing { Icon::Save } else { Icon::Send },
+                    if editing {
+                        "Save changes (Enter)"
+                    } else {
+                        "Send (Enter)"
+                    },
+                    40,
+                    can_submit.then_some(app::Message::Submit),
+                    appearance::primary_action
+                ),
+            ]
+            .spacing(m::GAP)
+            .align_y(iced::alignment::Vertical::Bottom),
+        );
+    }
+    let content = container(conversation.spacing(m::GAP))
         .style(appearance::surface)
-        .padding(m::COMPOSER_PADDING)
+        .padding(
+            iced::Padding::new(f32::from(m::COMPOSER_PADDING))
+                .left(inset)
+                .right(inset),
+        )
         .width(Fill)
-        .into()
+        .into();
+    super::surface_edge(content, true)
 }
