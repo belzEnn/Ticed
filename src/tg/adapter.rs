@@ -108,6 +108,11 @@ enum BackendCommand {
         chat_id: i64,
         request_id: u64,
     },
+    LoadGroupMembers {
+        chat_id: i64,
+        offset: i32,
+        request_id: u64,
+    },
     LoadStickerPack {
         set_id: i64,
         request_id: u64,
@@ -487,6 +492,20 @@ impl Adapter {
     ) -> Result<(), AdapterCommandError> {
         self.send_command(BackendCommand::LoadPeerDetails {
             chat_id,
+            request_id,
+        })
+        .await
+    }
+
+    pub(crate) async fn load_group_members(
+        &self,
+        chat_id: i64,
+        offset: i32,
+        request_id: u64,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadGroupMembers {
+            chat_id,
+            offset,
             request_id,
         })
         .await
@@ -946,6 +965,13 @@ async fn run_supervisor(
                         let result = tokio::time::timeout(HISTORY_TIMEOUT, load_peer_details(chat_id, client_id))
                             .await.unwrap_or(Err("Loading the profile timed out."));
                         BackendEvent::PeerDetailsLoaded { address: chat_id, request_id, result }
+                    });
+                }
+                Some(BackendCommand::LoadGroupMembers { chat_id, offset, request_id }) => {
+                    background_requests.spawn(async move {
+                        let result = tokio::time::timeout(HISTORY_TIMEOUT, load_group_members(chat_id, offset, client_id))
+                            .await.unwrap_or(Err("Loading members timed out."));
+                        BackendEvent::GroupMembersLoaded { chat_id, request_id, result }
                     });
                 }
                 Some(BackendCommand::LoadStickerPacks(request_id)) => {
@@ -1545,7 +1571,18 @@ async fn load_peer_details(
     let user_id = match &chat.r#type {
         enums::ChatType::Private(peer) => peer.user_id,
         enums::ChatType::Secret(peer) => peer.user_id,
-        _ => return Err(error),
+        enums::ChatType::BasicGroup(peer) => {
+            return functions::get_basic_group_full_info(peer.basic_group_id, client_id)
+                .await
+                .map(|info| mapping::basic_group_details(&chat, info))
+                .map_err(|_| "Couldn't load this group.");
+        }
+        enums::ChatType::Supergroup(peer) => {
+            return functions::get_supergroup_full_info(peer.supergroup_id, client_id)
+                .await
+                .map(|info| mapping::supergroup_details(&chat, info))
+                .map_err(|_| "Couldn't load this group.");
+        }
     };
     let (user, full) = tokio::try_join!(
         functions::get_user(user_id, client_id),
@@ -1553,6 +1590,73 @@ async fn load_peer_details(
     )
     .map_err(|_| error)?;
     Ok(mapping::profile_details(&chat, user, full))
+}
+
+async fn load_group_members(
+    chat_id: i64,
+    offset: i32,
+    client_id: i32,
+) -> Result<crate::domain::GroupMembersPage, &'static str> {
+    use iced::futures::StreamExt as _;
+    use tdlib_rs::{enums, functions};
+
+    let error = "Couldn't load the available group members.";
+    let limit = crate::domain::GROUP_PAGE_SIZE;
+    let enums::Chat::Chat(chat) = functions::get_chat(chat_id, client_id)
+        .await
+        .map_err(|_| error)?;
+    let (members, total) = match chat.r#type {
+        enums::ChatType::BasicGroup(peer) => {
+            let enums::BasicGroupFullInfo::BasicGroupFullInfo(info) =
+                functions::get_basic_group_full_info(peer.basic_group_id, client_id)
+                    .await
+                    .map_err(|_| error)?;
+            let total = info.members.len() as i32;
+            (
+                info.members
+                    .into_iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .collect::<Vec<_>>(),
+                total,
+            )
+        }
+        enums::ChatType::Supergroup(peer) if !peer.is_channel => {
+            let enums::SupergroupFullInfo::SupergroupFullInfo(info) =
+                functions::get_supergroup_full_info(peer.supergroup_id, client_id)
+                    .await
+                    .map_err(|_| error)?;
+            if !info.can_get_members {
+                return Err("Telegram restricts the member list for this group.");
+            }
+            let enums::ChatMembers::ChatMembers(page) = functions::get_supergroup_members(
+                peer.supergroup_id,
+                None,
+                offset,
+                limit,
+                client_id,
+            )
+            .await
+            .map_err(|_| error)?;
+            (page.members, page.total_count)
+        }
+        _ => return Err(error),
+    };
+    let end = offset + members.len() as i32;
+    let next = (!members.is_empty() && end < total).then_some(end);
+    let names = iced::futures::stream::iter(members)
+        .map(|member| async move {
+            resolve_sender_name(mapping::sender_reference(&member.member_id), client_id).await
+        })
+        .buffered(4)
+        .collect::<Vec<_>>()
+        .await
+        .into_boxed_slice();
+    Ok(crate::domain::GroupMembersPage {
+        offset,
+        next,
+        names,
+    })
 }
 
 async fn notification_candidate(address: MessageAddress, client_id: i32) -> Option<BackendEvent> {

@@ -27,12 +27,21 @@ pub(in crate::ui) fn peer_panel<'a>(
             appearance::toolbar_action,
         );
         let mut body = column![
-            row![text("Profile").font(ty::HEADING_FONT).width(Fill), close,]
-                .align_y(iced::Alignment::Center)
+            row![
+                text(if state.peer_panel_is_group() {
+                    "Group information"
+                } else {
+                    "Profile"
+                })
+                .font(ty::HEADING_FONT)
+                .width(Fill),
+                close,
+            ]
+            .align_y(iced::Alignment::Center)
         ]
         .spacing(12);
         body = match panel.data.as_ref() {
-            None => body.push(text("Loading profile…")),
+            None => body.push(text("Loading information…")),
             Some(Err(error)) => body.push(text(*error).style(appearance::error_text)).push(
                 button("Retry")
                     .style(appearance::toolbar_action)
@@ -50,6 +59,21 @@ pub(in crate::ui) fn peer_panel<'a>(
                 let mut body = body.push(identity.push(name));
                 if let Some(description) = &peer.description {
                     body = body.push(text(description));
+                }
+                if let Some(group) = &peer.group {
+                    if let Some(count) = group.member_count {
+                        body = body.push(text(if count == 1 {
+                            "1 member".into()
+                        } else {
+                            format!("{count} members")
+                        }));
+                    }
+                    if group.can_list_members {
+                        body = body.push(group_members(panel));
+                    } else {
+                        body = body
+                            .push(text("Member list unavailable").style(appearance::muted_text));
+                    }
                 }
                 body
             }
@@ -71,6 +95,46 @@ pub(in crate::ui) fn peer_panel<'a>(
         .into()
     })
     .into()
+}
+
+fn group_members(panel: &app::PeerPanel) -> Element<'_, app::Message> {
+    let mut list = column![].spacing(5);
+    match panel.members.as_ref() {
+        None => list = list.push(text("Loading members…")),
+        Some(Err(error)) => {
+            list = list.push(text(*error).style(appearance::error_text)).push(
+                button("Retry")
+                    .style(appearance::toolbar_action)
+                    .on_press(app::Message::LoadGroupPage(panel.member_offset)),
+            );
+        }
+        Some(Ok(page)) => {
+            if page.names.is_empty() {
+                list = list.push(text("No visible members").style(appearance::muted_text));
+            }
+            for name in &page.names {
+                list = list.push(text(name));
+            }
+            let previous = (page.offset > 0).then_some(app::Message::LoadGroupPage(
+                (page.offset - crate::domain::GROUP_PAGE_SIZE).max(0),
+            ));
+            let next = page.next.map(app::Message::LoadGroupPage);
+            if previous.is_some() || next.is_some() {
+                list = list.push(
+                    row![
+                        button("Previous")
+                            .style(appearance::toolbar_action)
+                            .on_press_maybe(previous),
+                        button("Next")
+                            .style(appearance::toolbar_action)
+                            .on_press_maybe(next),
+                    ]
+                    .spacing(6),
+                );
+            }
+        }
+    }
+    list.into()
 }
 
 pub(in crate::ui) fn attachment_review<'a>(

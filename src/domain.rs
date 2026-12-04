@@ -121,6 +121,12 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<PeerDetails, &'static str>,
     },
+    /// A page of names visible to the current user in a group.
+    GroupMembersLoaded {
+        chat_id: i64,
+        request_id: u64,
+        result: Result<GroupMembersPage, &'static str>,
+    },
     /// Identity of the authorized account for account-local preferences.
     AccountIdentified(i64),
     /// A snapshot from TDLib or a change from another Telegram client.
@@ -1217,7 +1223,25 @@ pub struct PeerDetails {
     pub username: Option<String>,
     pub description: Option<String>,
     pub avatar_file_id: Option<i32>,
+    pub group: Option<GroupDetails>,
 }
+
+/// Group attributes subject to Telegram's membership visibility rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDetails {
+    pub member_count: Option<u32>,
+    pub can_list_members: bool,
+}
+
+/// Bounded page of group member names in Telegram's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMembersPage {
+    pub offset: i32,
+    pub next: Option<i32>,
+    pub names: Box<[String]>,
+}
+
+pub(crate) const GROUP_PAGE_SIZE: i32 = 24;
 
 /// The small amount of chat data needed to render one main-list row.
 #[derive(Debug, Clone, PartialEq, Eq)]

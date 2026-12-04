@@ -216,6 +216,9 @@ pub(crate) struct PeerPanel {
     chat_id: i64,
     request_id: u64,
     pub data: Option<Result<crate::domain::PeerDetails, &'static str>>,
+    pub members: Option<Result<crate::domain::GroupMembersPage, &'static str>>,
+    pub member_offset: i32,
+    members_request: Option<u64>,
 }
 
 struct VoiceSession {
@@ -565,6 +568,11 @@ pub(crate) enum Message {
     OpenChat(i64),
     OpenPeerPanel(i64),
     ClosePeerPanel,
+    LoadGroupPage(i32),
+    GroupPageFailed {
+        chat_id: i64,
+        request_id: u64,
+    },
     PeerRequestFailed {
         chat_id: i64,
         request_id: u64,
@@ -1839,13 +1847,16 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.open_chat_id == Some(chat_id)
                 && state
                     .chat(chat_id)
-                    .is_some_and(|chat| chat.kind == crate::domain::ChatKind::Private)
+                    .is_some_and(|chat| chat.kind != crate::domain::ChatKind::Channel)
             {
                 let request_id = state.action_request_id();
                 state.peer_panel = Some(PeerPanel {
                     chat_id,
                     request_id,
                     data: None,
+                    members: None,
+                    member_offset: 0,
+                    members_request: None,
                 });
                 state.peer_image.reset();
                 let backend = state.backend.clone();
@@ -1868,6 +1879,69 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.peer_panel = None;
             state.peer_image.reset();
             return focus_conversation(state);
+        }
+        Message::LoadGroupPage(offset) => {
+            let request_id = state.action_request_id();
+            if let Some(panel) = &mut state.peer_panel
+                && state.open_chat_id == Some(panel.chat_id)
+                && panel.members_request.is_none()
+                && panel
+                    .data
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|peer| peer.group.as_ref())
+                    .is_some_and(|group| group.can_list_members)
+            {
+                let chat_id = panel.chat_id;
+                panel.members = None;
+                panel.member_offset = offset.max(0);
+                panel.members_request = Some(request_id);
+                let backend = state.backend.clone();
+                return Task::perform(
+                    async move {
+                        backend
+                            .load_group_members(chat_id, offset.max(0), request_id)
+                            .await
+                    },
+                    move |result| {
+                        if result.is_err() {
+                            Message::GroupPageFailed {
+                                chat_id,
+                                request_id,
+                            }
+                        } else {
+                            Message::DraftCommandQueued
+                        }
+                    },
+                );
+            }
+        }
+        Message::GroupPageFailed {
+            chat_id,
+            request_id,
+        } => {
+            return update(
+                state,
+                Message::BackendEvent(BackendEvent::GroupMembersLoaded {
+                    chat_id,
+                    request_id,
+                    result: Err("Telegram is unavailable."),
+                }),
+            );
+        }
+        Message::BackendEvent(BackendEvent::GroupMembersLoaded {
+            chat_id,
+            request_id,
+            result,
+        }) => {
+            if let Some(panel) = &mut state.peer_panel
+                && state.open_chat_id == Some(chat_id)
+                && panel.chat_id == chat_id
+                && panel.members_request == Some(request_id)
+            {
+                panel.members_request = None;
+                panel.members = Some(result);
+            }
         }
         Message::PeerRequestFailed {
             chat_id,
@@ -1899,8 +1973,18 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     .map(avatar_source)
                     .into_iter()
                     .collect();
+                let members = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|data| data.group.as_ref())
+                    .is_some_and(|group| group.can_list_members);
                 panel.data = Some(result);
-                return request_visible_images(state, VisibleImageScope::PeerAvatar);
+                let image = request_visible_images(state, VisibleImageScope::PeerAvatar);
+                return if members {
+                    Task::batch([image, update(state, Message::LoadGroupPage(0))])
+                } else {
+                    image
+                };
             }
         }
         Message::BackendEvent(BackendEvent::OpenChatSummary(summary)) => {
@@ -5868,6 +5952,12 @@ impl State {
 
     pub(crate) fn video_frame_deadline(&self) -> Option<Instant> {
         self.video.next_frame
+    }
+
+    pub(crate) fn peer_panel_is_group(&self) -> bool {
+        self.open_chat_id
+            .and_then(|chat| self.chat(chat))
+            .is_some_and(|chat| chat.kind == crate::domain::ChatKind::Group)
     }
 
     pub(crate) fn peer_panel(&self) -> Option<&PeerPanel> {

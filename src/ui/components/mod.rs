@@ -36,7 +36,7 @@ pub(super) fn chat_header<'a>(
         .spacing(m::GAP)
         .width(Fill);
     let title: Element<'_, app::Message> =
-        if let Some(chat) = chat.filter(|chat| chat.kind == crate::domain::ChatKind::Private) {
+        if let Some(chat) = chat.filter(|chat| chat.kind != crate::domain::ChatKind::Channel) {
             controls::focus_button(
                 iced::widget::button(title)
                     .width(Fill)

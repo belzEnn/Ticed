@@ -225,7 +225,11 @@ pub(super) fn message_sender(message: &tdlib_rs::types::Message) -> MessageSende
     if message.is_outgoing {
         return MessageSenderReference::Outgoing;
     }
-    match &message.sender_id {
+    sender_reference(&message.sender_id)
+}
+
+pub(super) fn sender_reference(sender: &tdlib_rs::enums::MessageSender) -> MessageSenderReference {
+    match sender {
         tdlib_rs::enums::MessageSender::User(sender) => {
             MessageSenderReference::User(sender.user_id)
         }
@@ -1220,6 +1224,51 @@ pub(super) fn profile_details(
         }),
         description,
         avatar_file_id: avatar.or_else(|| avatar_file_id(chat.photo.as_ref())),
+        group: None,
+    }
+}
+
+pub(super) fn basic_group_details(
+    chat: &Chat,
+    group: tdlib_rs::enums::BasicGroupFullInfo,
+) -> crate::domain::PeerDetails {
+    let tdlib_rs::enums::BasicGroupFullInfo::BasicGroupFullInfo(group) = group;
+    group_details(
+        chat,
+        group.description,
+        Some(group.members.len() as u32),
+        true,
+    )
+}
+
+pub(super) fn supergroup_details(
+    chat: &Chat,
+    group: tdlib_rs::enums::SupergroupFullInfo,
+) -> crate::domain::PeerDetails {
+    let tdlib_rs::enums::SupergroupFullInfo::SupergroupFullInfo(group) = group;
+    group_details(
+        chat,
+        group.description,
+        (group.member_count > 0).then_some(group.member_count as u32),
+        group.can_get_members,
+    )
+}
+
+fn group_details(
+    chat: &Chat,
+    description: String,
+    member_count: Option<u32>,
+    can_list_members: bool,
+) -> crate::domain::PeerDetails {
+    crate::domain::PeerDetails {
+        name: chat_title(chat),
+        avatar_file_id: avatar_file_id(chat.photo.as_ref()),
+        description: (!description.trim().is_empty()).then_some(description),
+        username: None,
+        group: Some(crate::domain::GroupDetails {
+            member_count,
+            can_list_members,
+        }),
     }
 }
 
