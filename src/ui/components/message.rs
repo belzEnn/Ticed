@@ -930,6 +930,7 @@ mod tests {
             last_read_inbox_message_id: 0,
             last_read_outbox_message_id: Some(0),
             position: 0,
+            is_pinned: false,
             can_receive_forwards: true,
         };
         let message = ChatMessage {

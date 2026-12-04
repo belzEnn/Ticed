@@ -18,11 +18,11 @@ use tokio::sync::watch;
 use crate::domain::{VoiceCapture, VoiceClip};
 use crate::{
     domain::{
-        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatDraft, ChatFolder, ChatLink,
-        ChatList, ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState,
-        DeleteScope, Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow,
-        LocalAttachment, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels,
-        MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
+        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatAction, ChatDraft, ChatFolder,
+        ChatLink, ChatList, ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary,
+        ConnectionState, DeleteScope, Document, DownloadProgress, HistoryEdge, HistoryLocation,
+        HistoryWindow, LocalAttachment, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat,
+        MediaPixels, MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
         MessageActions, MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage,
         ReactionKind, SearchPage, SearchRequest, SearchScope, SendPermissions, StickerChoice,
         StickerPack, TextStyle, VIDEO_PREVIEW_FPS, VideoControls, VideoPreviewSource,
@@ -117,6 +117,9 @@ pub(crate) struct State {
     next_temporary_message_id: i64,
     send_error: Option<String>,
     message_menu: Option<MessageMenu>,
+    chat_menu: Option<ChatMenu>,
+    chat_action: Option<(i64, u64)>,
+    chat_action_error: Option<&'static str>,
     edit: Option<EditSession>,
     delete_confirmation: Option<DeleteConfirmation>,
     pending_mutation: Option<PendingMutation>,
@@ -283,6 +286,14 @@ impl HistoryViewport {
                 HistoryEdge::Newer => self.remaining_y <= self.height,
             }
     }
+}
+
+/// Chat and active list associated with an open sidebar context menu.
+#[derive(Clone, Copy)]
+pub(crate) struct ChatMenu {
+    pub chat_id: i64,
+    pub list: ChatList,
+    pub position: Point,
 }
 
 /// The message and window position of an open context menu.
@@ -566,6 +577,14 @@ pub(crate) enum Message {
     LogOut,
     LogoutCommandSent(Result<(), AdapterCommandError>),
     OpenChat(i64),
+    ChatMenuRequested(i64),
+    OpenChatMenu(i64, Point),
+    CloseChatMenu,
+    ToggleChatPin,
+    ChatActionUnavailable {
+        chat_id: i64,
+        request_id: u64,
+    },
     OpenPeerPanel(i64),
     ClosePeerPanel,
     LoadGroupPage(i32),
@@ -799,6 +818,9 @@ pub(crate) fn boot(
         next_temporary_message_id: -1,
         send_error: None,
         message_menu: None,
+        chat_menu: None,
+        chat_action: None,
+        chat_action_error: None,
         edit: None,
         delete_confirmation: None,
         pending_mutation: None,
@@ -1388,6 +1410,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.peer_panel = None;
                 state.peer_image.reset();
                 drop(cancel_voice(state));
+                state.chat_menu = None;
+                state.chat_action = None;
+                state.chat_action_error = None;
                 state.pending_mutation = None;
                 let store = state.drafts.store.take();
                 state.drafts = Drafts {
@@ -1841,6 +1866,59 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 set_draft_text(state, &text);
                 state.drafts.recovery = false;
                 return focus_conversation(state);
+            }
+        }
+        Message::ChatMenuRequested(_) => {}
+        Message::OpenChatMenu(chat_id, position) => {
+            if state.chats.iter().any(|chat| chat.id == chat_id)
+                && state.forward_selection.is_none()
+            {
+                state.message_menu = None;
+                state.account_menu = false;
+                state.chat_action_error = None;
+                state.chat_menu = Some(ChatMenu {
+                    chat_id,
+                    list: state.chat_list,
+                    position,
+                });
+            }
+        }
+        Message::CloseChatMenu => state.chat_menu = None,
+        Message::ToggleChatPin => {
+            if let Some(menu) = state.chat_menu
+                && let Some(chat) = state.chats.iter().find(|chat| chat.id == menu.chat_id)
+            {
+                return start_chat_action(
+                    state,
+                    menu,
+                    ChatAction::Pin {
+                        list: menu.list,
+                        pinned: !chat.is_pinned,
+                    },
+                );
+            }
+        }
+        Message::ChatActionUnavailable {
+            chat_id,
+            request_id,
+        } => {
+            return update(
+                state,
+                Message::BackendEvent(BackendEvent::ChatActionFinished {
+                    chat_id,
+                    request_id,
+                    result: Err("Telegram is unavailable."),
+                }),
+            );
+        }
+        Message::BackendEvent(BackendEvent::ChatActionFinished {
+            chat_id,
+            request_id,
+            result,
+        }) => {
+            if state.chat_action == Some((chat_id, request_id)) {
+                state.chat_action = None;
+                state.chat_action_error = result.err();
             }
         }
         Message::OpenPeerPanel(chat_id) => {
@@ -3014,6 +3092,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             } else if state.delete_confirmation.take().is_some() {
                 state.message_action_error = None;
                 return focus_conversation(state);
+            } else if state.chat_menu.is_some() {
+                return update(state, Message::CloseChatMenu);
             } else if state.account_menu {
                 return update(state, Message::CloseAccountMenu);
             } else if state.message_menu.take().is_some() {
@@ -4175,6 +4255,31 @@ fn finish_link(state: &mut State, request_id: u64) -> bool {
         .is_some()
 }
 
+fn start_chat_action(state: &mut State, menu: ChatMenu, action: ChatAction) -> Task<Message> {
+    if state.chat_action.is_some() || state.chat_list != menu.list {
+        return Task::none();
+    }
+    state.chat_menu = None;
+    state.chat_action_error = None;
+    let chat_id = menu.chat_id;
+    let request_id = state.action_request_id();
+    state.chat_action = Some((chat_id, request_id));
+    let backend = state.backend.clone();
+    Task::perform(
+        async move { backend.chat_action(chat_id, request_id, action).await },
+        move |result| {
+            if result.is_err() {
+                Message::ChatActionUnavailable {
+                    chat_id,
+                    request_id,
+                }
+            } else {
+                Message::DraftCommandQueued
+            }
+        },
+    )
+}
+
 fn sort_chats(chats: &mut [ChatSummary]) {
     chats.sort_unstable_by_key(|chat| std::cmp::Reverse((chat.position, chat.id)));
 }
@@ -4278,6 +4383,7 @@ fn restore_chat_scroll(state: &State, viewport: Option<ChatListViewport>) -> Tas
 }
 
 fn switch_chat_list(state: &mut State, list: ChatList) -> Task<Message> {
+    state.chat_menu = None;
     if state.chat_list == list {
         return Task::none();
     }
@@ -4604,6 +4710,7 @@ fn finish_draft_send(state: &mut State, chat_id: i64, id: i64, sent: bool) -> Ta
 
 fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -> Task<Message> {
     state.message_menu = None;
+    state.chat_menu = None;
     state.reaction_menu = None;
     state.link_pending = None;
     state.link_error = None;
@@ -5971,6 +6078,22 @@ impl State {
             .get(&source)
             .and_then(Option::as_ref)
             .or_else(|| self.avatars.images.get(&source).and_then(Option::as_ref))
+    }
+
+    pub(crate) fn chat_menu(&self) -> Option<(ChatMenu, &ChatSummary)> {
+        let menu = self.chat_menu.filter(|menu| menu.list == self.chat_list)?;
+        self.chats
+            .iter()
+            .find(|chat| chat.id == menu.chat_id)
+            .map(|chat| (menu, chat))
+    }
+
+    pub(crate) fn chat_action_pending(&self) -> bool {
+        self.chat_action.is_some()
+    }
+
+    pub(crate) fn chat_action_error(&self) -> Option<&'static str> {
+        self.chat_action_error
     }
 
     pub(crate) fn chat_avatar(&self, chat: &ChatSummary) -> Option<&image::Handle> {
@@ -7742,6 +7865,32 @@ mod tests {
     }
 
     #[test]
+    fn rejected_chat_pin_does_not_change_the_active_list_order() {
+        let mut state = visual_fixture(
+            Default::default(),
+            vec![unread_chat(2), unread_chat(1)],
+            Vec::new(),
+        );
+        drop(update(&mut state, Message::OpenChatMenu(1, Point::ORIGIN)));
+        drop(update(&mut state, Message::ToggleChatPin));
+        let (chat_id, request_id) = state.chat_action.unwrap();
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatActionFinished {
+                chat_id,
+                request_id,
+                result: Err("Pin limit reached."),
+            }),
+        ));
+        assert_eq!(
+            state.chats.iter().map(|chat| chat.id).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert!(!state.chats[1].is_pinned);
+        assert_eq!(state.chat_action_error(), Some("Pin limit reached."));
+    }
+
+    #[test]
     fn a_late_profile_response_does_not_replace_the_current_chat_profile() {
         let chats = vec![unread_chat(10), unread_chat(11)];
         let mut state = visual_fixture(Default::default(), chats, Vec::new());
@@ -7899,6 +8048,7 @@ mod tests {
             last_read_inbox_message_id: 1,
             last_read_outbox_message_id: Some(0),
             position: 1,
+            is_pinned: false,
             can_receive_forwards: true,
         }
     }

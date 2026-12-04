@@ -399,6 +399,29 @@ pub(in crate::ui) fn message_menu(
     .into()
 }
 
+pub(in crate::ui) fn chat_menu(
+    menu: app::ChatMenu,
+    chat: &crate::domain::ChatSummary,
+    pending: bool,
+) -> Element<'static, app::Message> {
+    let pinned = chat.is_pinned;
+    responsive(move |available| {
+        let label = if pinned { "Unpin chat" } else { "Pin chat" };
+        let action = menu_button(label, (!pending).then_some(app::Message::ToggleChatPin));
+        let height = m::MENU_ITEM_HEIGHT + m::MENU_PADDING * 2.0;
+        pin(opaque(
+            container(action)
+                .width(m::MENU_WIDTH)
+                .height(height)
+                .padding(m::MENU_PADDING)
+                .style(appearance::popup),
+        ))
+        .position(menu_position(menu.position, available, height))
+        .into()
+    })
+    .into()
+}
+
 fn menu_button(
     label: &'static str,
     action: Option<app::Message>,

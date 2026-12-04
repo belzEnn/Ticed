@@ -18,7 +18,9 @@ use iced::{
         widget::{Id, Operation, Tree, operation, tree},
     },
     mouse,
-    widget::{button, column, container, row, scrollable, space, text, text_input, tooltip},
+    widget::{
+        button, column, container, mouse_area, row, scrollable, space, text, text_input, tooltip,
+    },
     window,
 };
 
@@ -34,6 +36,9 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
     let mut chats = column![].padding(m::SIDEBAR_INSET);
     for chat in state.chats() {
         chats = chats.push(chat_row(state, chat, forwarding));
+    }
+    if let Some(error) = state.chat_action_error() {
+        chats = chats.push(text(error).style(appearance::error_text));
     }
     if let Some(error) = state.chat_page_error() {
         chats = chats
@@ -317,16 +322,40 @@ impl Widget<app::Message, Theme, Renderer> for AvatarViewport<'_> {
         viewport: &Rectangle,
     ) {
         let list = self.list.as_widget_mut();
-        list.update(
-            &mut tree.children[0],
+        if matches!(
             event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+        ) {
+            let mut messages = Vec::new();
+            let mut rows = Shell::new(&mut messages);
+            list.update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut rows,
+                viewport,
+            );
+            shell.merge(rows, |message| match (message, cursor.position()) {
+                (app::Message::ChatMenuRequested(chat_id), Some(position)) => {
+                    app::Message::OpenChatMenu(chat_id, position)
+                }
+                (other, _) => other,
+            });
+        } else {
+            list.update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             let mut offset = ScrollOffset::default();
             list.operate(&mut tree.children[0], layout, renderer, &mut offset);
@@ -449,6 +478,14 @@ fn chat_row<'a>(
         crate::domain::ChatKind::Channel => Some("▱"),
     };
     let mut heading = row![]
+        .extend(chat.is_pinned.then(|| {
+            tooltip(
+                text("📌").size(12),
+                text("Pinned chat").size(12),
+                tooltip::Position::Top,
+            )
+            .into()
+        }))
         .extend(kind.map(|marker| {
             tooltip(
                 text(marker).size(12).style(move |theme| {
@@ -524,11 +561,18 @@ fn chat_row<'a>(
     .width(iced::Length::Fill)
     .clip(true)
     .style(move |theme, status| appearance::chat_button(theme, status, selected));
-    focus_button(
+    let button = focus_button(
         button,
         destination,
         Some(format!("chat-{}", chat.id).into()),
-    )
+    );
+    if forwarding {
+        button
+    } else {
+        mouse_area(button)
+            .on_right_press(app::Message::ChatMenuRequested(chat.id))
+            .into()
+    }
 }
 
 fn unread_badge(count: u32) -> Element<'static, app::Message> {
@@ -607,6 +651,7 @@ mod tests {
                 last_read_inbox_message_id: 0,
                 last_read_outbox_message_id: None,
                 position: 100 - id,
+                is_pinned: false,
                 can_receive_forwards: true,
             })
             .collect::<Vec<_>>();

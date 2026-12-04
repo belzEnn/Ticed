@@ -127,6 +127,12 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<GroupMembersPage, &'static str>,
     },
+    /// Result of a mutation requested from the chat menu.
+    ChatActionFinished {
+        chat_id: i64,
+        request_id: u64,
+        result: Result<(), &'static str>,
+    },
     /// Identity of the authorized account for account-local preferences.
     AccountIdentified(i64),
     /// A snapshot from TDLib or a change from another Telegram client.
@@ -1243,6 +1249,12 @@ pub struct GroupMembersPage {
 
 pub(crate) const GROUP_PAGE_SIZE: i32 = 24;
 
+/// A requested change to a chat's Telegram settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatAction {
+    Pin { list: ChatList, pinned: bool },
+}
+
 /// The small amount of chat data needed to render one main-list row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSummary {
@@ -1260,6 +1272,7 @@ pub struct ChatSummary {
     /// Read boundary in a private chat with another user. Zero means none read.
     pub last_read_outbox_message_id: Option<i64>,
     pub position: i64,
+    pub is_pinned: bool,
     pub can_receive_forwards: bool,
 }
 

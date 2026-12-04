@@ -618,6 +618,7 @@ fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
         last_read_inbox_message_id: 6,
         last_read_outbox_message_id: Some(4),
         position: 10 - index as i64,
+        is_pinned: false,
         can_receive_forwards: true,
     })
     .collect();
