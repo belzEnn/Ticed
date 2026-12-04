@@ -57,7 +57,18 @@ async fn main() -> anyhow::Result<()> {
     let backend = tg::Adapter::new(config.use_test_dc(), credentials, data_dir)
         .context("failed to start Telegram backend")?;
 
-    let result = ui::run(backend, config.color_scheme(), draft_store);
+    let (voice_shutdown, mut voice_worker) = tokio::sync::mpsc::unbounded_channel();
+    let result = ui::run(
+        backend.clone(),
+        config.color_scheme(),
+        draft_store.clone(),
+        voice_shutdown,
+    );
+    if let Err(error) =
+        app::finish_shutdown(&backend, &draft_store, voice_worker.try_recv().ok()).await
+    {
+        tracing::warn!(%error, "Telegram shutdown did not complete cleanly");
+    }
     domain::flush_clipboard_cleanup();
     result?;
     Ok(())

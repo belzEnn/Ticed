@@ -13,7 +13,7 @@ use iced::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::domain::{MuteAction, MuteUntil, VoiceCapture, VoiceClip};
 use crate::{
@@ -86,7 +86,8 @@ pub(crate) struct State {
     forward_chat_summary: Option<ChatSummary>,
     window_focused: bool,
     notifications_in_flight: usize,
-    closing_window: Option<window::Id>,
+    closing_window: bool,
+    voice_shutdown: Option<mpsc::UnboundedSender<VoiceWorkerDone>>,
     history_read: HistoryRead,
     read_in_flight: Option<PendingRead>,
     messages: Vec<ChatMessage>,
@@ -626,7 +627,6 @@ pub(crate) enum Message {
     WindowFocusChanged(bool),
     NotificationDelivered,
     WindowCloseRequested(window::Id),
-    BackendShutdownFinished(Result<(), AdapterCommandError>),
     HistoryReadBoundary(MessageAddress),
     ReadReceiptQueued {
         request_id: u64,
@@ -816,7 +816,8 @@ pub(crate) fn boot(
         forward_chat_summary: None,
         window_focused: false,
         notifications_in_flight: 0,
-        closing_window: None,
+        closing_window: false,
+        voice_shutdown: None,
         history_read: HistoryRead::default(),
         read_in_flight: None,
         messages: Vec::new(),
@@ -974,46 +975,46 @@ pub(crate) fn boot_with_drafts(
     backend: Adapter,
     scheme: crate::config::ColorScheme,
     store: DraftStore,
+    voice_shutdown: mpsc::UnboundedSender<VoiceWorkerDone>,
 ) -> (State, Task<Message>) {
     let (mut state, task) = boot(backend, scheme);
     state.drafts.store = Some(store);
+    state.voice_shutdown = Some(voice_shutdown);
     (state, task)
+}
+
+/// Signals that the active voice worker has stopped using its resources.
+pub(crate) type VoiceWorkerDone = oneshot::Receiver<()>;
+
+/// Finishes shutdown after the window has closed.
+pub(crate) async fn finish_shutdown(
+    backend: &Adapter,
+    drafts: &DraftStore,
+    voice_worker: Option<VoiceWorkerDone>,
+) -> Result<(), AdapterCommandError> {
+    let flush = drafts.flush();
+    if let Some(voice_worker) = voice_worker {
+        let _ = voice_worker.await;
+    }
+    let _ = flush.await;
+    backend.shutdown().await
 }
 
 /// Applies backend events and command results to application state.
 pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
-    if state.closing_window.is_some() && !matches!(message, Message::BackendShutdownFinished(_)) {
+    if state.closing_window {
         return Task::none();
     }
     match message {
         Message::WindowCloseRequested(id) => {
-            state.closing_window = Some(id);
+            state.closing_window = true;
             close_media_view(state);
-            let voice_job = cancel_voice(state);
-            let backend = state.backend.clone();
-            return Task::perform(
-                {
-                    let flush = state.drafts.store.as_ref().map(DraftStore::flush);
-                    async move {
-                        if let Some(voice_job) = voice_job {
-                            let _ = voice_job.await;
-                        }
-                        if let Some(flush) = flush {
-                            let _ = flush.await;
-                        }
-                        backend.shutdown().await
-                    }
-                },
-                Message::BackendShutdownFinished,
-            );
-        }
-        Message::BackendShutdownFinished(result) => {
-            if let Err(error) = result {
-                tracing::warn!(%error, "Telegram shutdown did not complete cleanly");
+            if let Some(voice_worker) = cancel_voice(state)
+                && let Some(shutdown) = state.voice_shutdown.take()
+            {
+                let _ = shutdown.send(voice_worker);
             }
-            if let Some(id) = state.closing_window {
-                return window::close(id);
-            }
+            return window::close(id);
         }
         Message::ToggleAccountMenu => {
             state.account_menu = !state.account_menu;
@@ -3846,7 +3847,7 @@ fn prepare_history_for_send(state: &mut State) -> bool {
     reload_history
 }
 
-fn cancel_voice(state: &mut State) -> Option<tokio::sync::oneshot::Receiver<()>> {
+fn cancel_voice(state: &mut State) -> Option<VoiceWorkerDone> {
     let phase = state.voice.take()?.phase;
     match phase {
         VoicePhase::Recording { done, .. } | VoicePhase::Preview { done, .. } => Some(done),
@@ -5987,10 +5988,6 @@ fn current_unix_timestamp() -> i32 {
 }
 
 impl State {
-    pub(crate) fn closing_window(&self) -> bool {
-        self.closing_window.is_some()
-    }
-
     pub(crate) fn open_chat_can_send_text(&self) -> bool {
         self.open_chat_id.is_some() && self.send_permissions.text
     }
@@ -6842,22 +6839,36 @@ mod tests {
     }
 
     #[test]
-    fn close_request_waits_for_the_backend_and_ignores_duplicate_requests() {
+    fn close_request_hands_off_the_active_recorder_without_waiting() {
         let (mut state, _) = boot(Adapter::fixture(), Default::default());
+        let (shutdown, mut stopping_voice) = mpsc::unbounded_channel();
+        state.voice_shutdown = Some(shutdown);
+        let (stop, recording) = watch::channel(false);
+        let (finished, done) = oneshot::channel();
+        state.voice = Some(VoiceSession {
+            chat_id: 1,
+            request_id: 1,
+            phase: VoicePhase::Recording {
+                seconds: 1,
+                stop,
+                done,
+            },
+        });
         let id = window::Id::unique();
         assert_eq!(
             update(&mut state, Message::WindowCloseRequested(id)).units(),
             1
         );
-        assert!(state.closing_window());
+        assert!(state.closing_window);
+        assert!(recording.has_changed().is_err());
+        let mut worker = stopping_voice.try_recv().unwrap();
+        assert_eq!(worker.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(
             update(&mut state, Message::WindowCloseRequested(id)).units(),
             0
         );
-        assert_eq!(
-            update(&mut state, Message::BackendShutdownFinished(Ok(()))).units(),
-            1
-        );
+        finished.send(()).unwrap();
+        assert_eq!(worker.try_recv(), Ok(()));
     }
 
     #[test]

@@ -28,9 +28,17 @@ pub(crate) fn run(
     backend: Adapter,
     scheme: ColorScheme,
     draft_store: app::DraftStore,
+    voice_shutdown: tokio::sync::mpsc::UnboundedSender<app::VoiceWorkerDone>,
 ) -> iced::Result {
     run_window(
-        move || app::boot_with_drafts(backend.clone(), scheme, draft_store.clone()),
+        move || {
+            app::boot_with_drafts(
+                backend.clone(),
+                scheme,
+                draft_store.clone(),
+                voice_shutdown.clone(),
+            )
+        },
         app::update,
         "Ticed",
         1.0,
@@ -273,9 +281,6 @@ fn account_menu(state: &app::State) -> Element<'_, app::Message> {
 }
 
 fn view(state: &app::State) -> Element<'_, app::Message> {
-    if state.closing_window() {
-        return iced::widget::center(text("Closing Telegram…")).into();
-    }
     if state.authorization_state() == Some(AuthorizationState::Ready) {
         return workspace(state);
     }
