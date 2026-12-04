@@ -127,6 +127,15 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<GroupMembersPage, &'static str>,
     },
+    /// Confirmed notification override on a chat.
+    ChatMuteChanged {
+        chat_id: i64,
+        mute: Option<MuteUntil>,
+    },
+    /// Account-wide notification setting for a chat category.
+    ScopeMuteChanged(NotificationScope, MuteUntil),
+    /// A timed mute may have expired.
+    MuteDeadlineReached(i64),
     /// Result of a mutation requested from the chat menu.
     ChatActionFinished {
         chat_id: i64,
@@ -1294,6 +1303,65 @@ pub(crate) const GROUP_PAGE_SIZE: i32 = 24;
 pub(crate) enum ChatAction {
     Pin { list: ChatList, pinned: bool },
     MoveTo(ChatList),
+    Mute(MuteAction),
+}
+
+/// Notification settings inherited by a chat when it has no override.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotificationScope {
+    #[default]
+    Private,
+    Group,
+    Channel,
+}
+
+impl NotificationScope {
+    pub(crate) const ALL: [Self; 3] = [Self::Private, Self::Group, Self::Channel];
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Effective mute state for a chat or an inherited scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteUntil {
+    Unmuted,
+    Until(i64),
+    Forever,
+}
+
+impl MuteUntil {
+    pub(crate) fn active_at(self, now: i64) -> bool {
+        match self {
+            Self::Unmuted => false,
+            Self::Until(until) => until > now,
+            Self::Forever => true,
+        }
+    }
+
+    pub(crate) fn deadline(self) -> Option<i64> {
+        match self {
+            Self::Until(until) => Some(until),
+            _ => None,
+        }
+    }
+}
+
+/// Notification override plus the scope used for inherited mutes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatNotifications {
+    pub scope: NotificationScope,
+    pub mute: Option<MuteUntil>,
+}
+
+/// Mute selection from the chat menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MuteAction {
+    Unmute,
+    For(i32),
+    Forever,
+    Inherit,
 }
 
 /// The small amount of chat data needed to render one main-list row.
@@ -1315,6 +1383,7 @@ pub struct ChatSummary {
     pub position: i64,
     pub is_pinned: bool,
     pub is_archived: bool,
+    pub notifications: ChatNotifications,
     pub can_receive_forwards: bool,
 }
 

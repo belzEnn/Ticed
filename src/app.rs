@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-use crate::domain::{VoiceCapture, VoiceClip};
+use crate::domain::{MuteAction, MuteUntil, VoiceCapture, VoiceClip};
 use crate::{
     domain::{
         AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatAction, ChatDraft, ChatFolder,
@@ -120,6 +120,8 @@ pub(crate) struct State {
     chat_menu: Option<ChatMenu>,
     chat_action: Option<(i64, u64)>,
     chat_action_error: Option<&'static str>,
+    notification_scopes: [Option<MuteUntil>; 3],
+    mute_deadline: Option<(i64, watch::Sender<()>)>,
     edit: Option<EditSession>,
     delete_confirmation: Option<DeleteConfirmation>,
     pending_mutation: Option<PendingMutation>,
@@ -308,6 +310,7 @@ pub(crate) struct ChatMenu {
     pub chat_id: i64,
     pub list: ChatList,
     pub position: Point,
+    pub mute_menu: bool,
 }
 
 /// The message and window position of an open context menu.
@@ -597,6 +600,8 @@ pub(crate) enum Message {
     CloseChatMenu,
     ToggleChatPin,
     ToggleChatArchive,
+    OpenMuteMenu,
+    SetChatMute(MuteAction),
     ChatActionUnavailable {
         chat_id: i64,
         request_id: u64,
@@ -845,6 +850,8 @@ pub(crate) fn boot(
         chat_menu: None,
         chat_action: None,
         chat_action_error: None,
+        notification_scopes: [None; 3],
+        mute_deadline: None,
         edit: None,
         delete_confirmation: None,
         pending_mutation: None,
@@ -1439,6 +1446,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.chat_menu = None;
                 state.chat_action = None;
                 state.chat_action_error = None;
+                state.notification_scopes = [None; 3];
+                state.mute_deadline = None;
                 state.pending_mutation = None;
                 let store = state.drafts.store.take();
                 state.drafts = Drafts {
@@ -1590,6 +1599,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             } else if state.chat_pages.started {
                 add_live_chat(state, chat);
             }
+            return update_mute_deadline(state);
         }
         Message::BackendEvent(BackendEvent::ChatAvatarChanged { chat_id, file_id }) => {
             for chat in state.chat_entries_mut(chat_id) {
@@ -1693,7 +1703,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 } else {
                     Task::none()
                 };
-                return Task::batch([restore_chat_scroll(state, viewport), follow_up]);
+                return Task::batch([
+                    restore_chat_scroll(state, viewport),
+                    follow_up,
+                    update_mute_deadline(state),
+                ]);
             }
         }
         Message::BackendEvent(BackendEvent::ChatPageFailed {
@@ -1706,12 +1720,37 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.chat_pages.refresh_required = true;
             return refresh_chat_pages(state);
         }
+        Message::BackendEvent(BackendEvent::ChatMuteChanged { chat_id, mute }) => {
+            for chat in state.chat_entries_mut(chat_id) {
+                chat.notifications.mute = mute;
+            }
+            return update_mute_deadline(state);
+        }
+        Message::BackendEvent(BackendEvent::ScopeMuteChanged(scope, mute)) => {
+            state.notification_scopes[scope.index()] = Some(mute);
+            return update_mute_deadline(state);
+        }
+        Message::BackendEvent(BackendEvent::MuteDeadlineReached(deadline)) => {
+            if state
+                .mute_deadline
+                .as_ref()
+                .is_some_and(|(expected, _)| *expected == deadline)
+            {
+                state.mute_deadline = None;
+                return update_mute_deadline(state);
+            }
+        }
         Message::BackendEvent(BackendEvent::NotificationCandidate {
             address,
             title,
             muted,
             last_read_message_id,
         }) => {
+            // A candidate may have been checked before the latest settings event.
+            let muted = muted
+                || state
+                    .chat(address.chat_id)
+                    .is_some_and(|chat| state.chat_is_muted(chat));
             let read_boundary = state
                 .chat(address.chat_id)
                 .map_or(last_read_message_id, |chat| {
@@ -1922,6 +1961,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     chat_id,
                     list: state.chat_list,
                     position,
+                    mute_menu: false,
                 });
             }
         }
@@ -1938,6 +1978,21 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         pinned: !chat.is_pinned,
                     },
                 );
+            }
+        }
+        Message::OpenMuteMenu => {
+            if let Some(menu) = &mut state.chat_menu {
+                menu.mute_menu = true;
+            }
+        }
+        Message::SetChatMute(action) => {
+            if let Some(menu) = state.chat_menu
+                && state
+                    .chats
+                    .iter()
+                    .any(|chat| chat.id == menu.chat_id && !chat.is_saved_messages)
+            {
+                return start_chat_action(state, menu, ChatAction::Mute(action));
             }
         }
         Message::ToggleChatArchive => {
@@ -2133,6 +2188,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     }
                     state.open_chat_summary = Some(summary);
                 }
+                return update_mute_deadline(state);
             }
         }
         Message::BackendEvent(BackendEvent::LocatedHistory { request, result }) => {
@@ -4414,6 +4470,31 @@ fn finish_link(state: &mut State, request_id: u64) -> bool {
         .is_some()
 }
 
+fn update_mute_deadline(state: &mut State) -> Task<Message> {
+    let now = i64::from(current_unix_timestamp());
+    let next = state
+        .chats
+        .iter()
+        .chain(state.open_chat_summary.iter())
+        .filter_map(|chat| state.effective_mute(chat).and_then(MuteUntil::deadline))
+        .filter(|&deadline| deadline > now)
+        .min();
+    if next == state.mute_deadline.as_ref().map(|(deadline, _)| *deadline) {
+        return Task::none();
+    }
+    state.mute_deadline = None;
+    if let Some(deadline) = next {
+        let (cancel, receiver) = watch::channel(());
+        state.mute_deadline = Some((deadline, cancel));
+        let backend = state.backend.clone();
+        return Task::perform(
+            async move { backend.schedule_mute_deadline(deadline, receiver).await },
+            |_| Message::DraftCommandQueued,
+        );
+    }
+    Task::none()
+}
+
 fn start_chat_action(state: &mut State, menu: ChatMenu, action: ChatAction) -> Task<Message> {
     if state.chat_action.is_some() || state.chat_list != menu.list {
         return Task::none();
@@ -6280,6 +6361,17 @@ impl State {
             .or_else(|| self.avatars.images.get(&source).and_then(Option::as_ref))
     }
 
+    fn effective_mute(&self, chat: &ChatSummary) -> Option<MuteUntil> {
+        chat.notifications
+            .mute
+            .or(self.notification_scopes[chat.notifications.scope.index()])
+    }
+
+    pub(crate) fn chat_is_muted(&self, chat: &ChatSummary) -> bool {
+        self.effective_mute(chat)
+            .is_some_and(|mute| mute.active_at(i64::from(current_unix_timestamp())))
+    }
+
     pub(crate) fn chat_menu(&self) -> Option<(ChatMenu, &ChatSummary)> {
         let menu = self.chat_menu.filter(|menu| menu.list == self.chat_list)?;
         self.chats
@@ -8067,6 +8159,46 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_override_takes_precedence_over_a_muted_scope() {
+        use crate::domain::NotificationScope;
+        let mut chat = unread_chat(10);
+        chat.notifications.scope = NotificationScope::Group;
+        let mut state = visual_fixture(Default::default(), vec![chat], Vec::new());
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ScopeMuteChanged(
+                NotificationScope::Group,
+                MuteUntil::Forever,
+            )),
+        ));
+        assert!(state.chat_is_muted(&state.chats[0]));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatMuteChanged {
+                chat_id: 10,
+                mute: Some(MuteUntil::Unmuted),
+            }),
+        ));
+        assert!(!state.chat_is_muted(&state.chats[0]));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatMuteChanged {
+                chat_id: 10,
+                mute: None,
+            }),
+        ));
+        assert!(state.chat_is_muted(&state.chats[0]));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatMuteChanged {
+                chat_id: 10,
+                mute: Some(MuteUntil::Until(i64::from(current_unix_timestamp()) - 1)),
+            }),
+        ));
+        assert!(!state.chat_is_muted(&state.chats[0]));
+    }
+
+    #[test]
     fn archived_chat_cannot_reappear_from_an_in_flight_main_page() {
         let original = unread_chat(10);
         let mut state = visual_fixture(Default::default(), vec![original.clone()], Vec::new());
@@ -8318,6 +8450,7 @@ mod tests {
             position: 1,
             is_pinned: false,
             is_archived: false,
+            notifications: Default::default(),
             can_receive_forwards: true,
         }
     }
