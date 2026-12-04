@@ -190,6 +190,18 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<Box<[ReactionKind]>, String>,
     },
+    /// Installed regular sticker packs.
+    StickerPacks {
+        request_id: u64,
+        result: Result<Box<[StickerPack]>, &'static str>,
+    },
+    /// Stickers in the pack selected in the composer.
+    StickerPackLoaded {
+        request_id: u64,
+        result: Result<Box<[StickerChoice]>, &'static str>,
+    },
+    /// Installed regular packs changed.
+    InstalledStickersChanged,
     /// The result of adding or removing a reaction.
     ReactionFinished {
         request_id: u64,
@@ -371,6 +383,7 @@ pub(crate) struct SendPermissions {
     pub text: bool,
     pub documents: bool,
     pub photos: bool,
+    pub stickers: bool,
 }
 
 /// Text from TDLib's saved composer draft.
@@ -386,6 +399,24 @@ pub(crate) struct OutgoingMessage {
     pub text: String,
     pub document: Option<LocalAttachment>,
     pub photo_dimensions: Option<(u32, u32)>,
+    pub sticker: Option<StickerChoice>,
+}
+
+/// Installed sticker pack summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerPack {
+    pub id: i64,
+    pub title: Box<str>,
+}
+
+/// A sendable sticker and its optional static image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerChoice {
+    pub file_id: i32,
+    pub width: i32,
+    pub height: i32,
+    pub emoji: Box<str>,
+    pub preview: Option<MediaSource>,
 }
 
 /// A selected document and, for clipboard images, a lease on its private file.
