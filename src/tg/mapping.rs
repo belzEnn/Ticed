@@ -34,6 +34,7 @@ pub(super) enum MessageSenderReference {
 pub(super) fn td_chat_list(list: ChatList) -> TdChatList {
     match list {
         ChatList::Main => TdChatList::Main,
+        ChatList::Archive => TdChatList::Archive,
         ChatList::Folder(chat_folder_id) => {
             TdChatList::Folder(tdlib_rs::types::ChatListFolder { chat_folder_id })
         }
@@ -69,6 +70,14 @@ pub(super) fn chat(
     account_user_id: Option<i64>,
     list: &TdChatList,
 ) -> Option<ChatSummary> {
+    let other = match list {
+        TdChatList::Main => Some(TdChatList::Archive),
+        TdChatList::Archive => Some(TdChatList::Main),
+        TdChatList::Folder(_) => None,
+    };
+    if other.is_some_and(|other| chat.chat_lists.contains(&other)) {
+        return None;
+    }
     let position = chat
         .positions
         .iter()
@@ -116,6 +125,7 @@ pub(super) fn chat_summary(
         last_read_outbox_message_id,
         position,
         is_pinned: false,
+        is_archived: chat.chat_lists.contains(&TdChatList::Archive),
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
     }
 }
@@ -1364,6 +1374,14 @@ pub(super) fn chat_removed_from_list(update: &Update, list: ChatList) -> Option<
         |position: &tdlib_rs::types::ChatPosition| position.list == list && position.order == 0;
     match update {
         Update::ChatRemovedFromList(update) if update.chat_list == list => Some(update.chat_id),
+        Update::ChatAddedToList(update)
+            if matches!(
+                (&list, &update.chat_list),
+                (TdChatList::Main, TdChatList::Archive) | (TdChatList::Archive, TdChatList::Main)
+            ) =>
+        {
+            Some(update.chat_id)
+        }
         Update::ChatPosition(update) if removed(&update.position) => Some(update.chat_id),
         Update::ChatLastMessage(update) if update.positions.iter().any(removed) => {
             Some(update.chat_id)

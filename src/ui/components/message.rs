@@ -935,6 +935,7 @@ mod tests {
             last_read_outbox_message_id: Some(0),
             position: 0,
             is_pinned: false,
+            is_archived: false,
             can_receive_forwards: true,
         };
         let message = ChatMessage {

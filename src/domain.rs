@@ -380,6 +380,7 @@ pub struct SearchPage {
 pub enum ChatList {
     #[default]
     Main,
+    Archive,
     Folder(i32),
 }
 
@@ -1292,6 +1293,7 @@ pub(crate) const GROUP_PAGE_SIZE: i32 = 24;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChatAction {
     Pin { list: ChatList, pinned: bool },
+    MoveTo(ChatList),
 }
 
 /// The small amount of chat data needed to render one main-list row.
@@ -1312,6 +1314,7 @@ pub struct ChatSummary {
     pub last_read_outbox_message_id: Option<i64>,
     pub position: i64,
     pub is_pinned: bool,
+    pub is_archived: bool,
     pub can_receive_forwards: bool,
 }
 

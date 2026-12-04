@@ -92,14 +92,27 @@ pub(in crate::ui) fn view(state: &app::State, width: f32) -> Element<'_, app::Me
     } else {
         content = content.push(search_bar(None));
     }
-    if state.folders().len() > 1 {
-        let tabs = row(state.folders().iter().map(|folder| {
-            let selected = state.chat_list() == folder.list;
-            button(text(folder.title.as_ref()).wrapping(text::Wrapping::None))
-                .style(move |theme, status| appearance::chat_button(theme, status, selected))
-                .on_press(app::Message::SelectChatList(folder.list))
-                .into()
-        }))
+    if !forwarding || state.folders().len() > 1 {
+        let folders = state
+            .folders()
+            .iter()
+            .map(|folder| (folder.list, folder.title.as_ref()));
+        let fallback = state
+            .folders()
+            .is_empty()
+            .then_some((crate::domain::ChatList::Main, "All chats"));
+        let archive = (!forwarding).then_some((crate::domain::ChatList::Archive, "Archive"));
+        let tabs = row(fallback
+            .into_iter()
+            .chain(folders)
+            .chain(archive)
+            .map(|(list, title)| {
+                let selected = state.chat_list() == list;
+                button(text(title).wrapping(text::Wrapping::None))
+                    .style(move |theme, status| appearance::chat_button(theme, status, selected))
+                    .on_press(app::Message::SelectChatList(list))
+                    .into()
+            }))
         .spacing(m::GAP_TINY)
         .padding(m::SIDEBAR_INSET);
         content = content.push(
@@ -652,6 +665,7 @@ mod tests {
                 last_read_outbox_message_id: None,
                 position: 100 - id,
                 is_pinned: false,
+                is_archived: false,
                 can_receive_forwards: true,
             })
             .collect::<Vec<_>>();
