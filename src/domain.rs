@@ -339,6 +339,7 @@ pub(crate) const MAX_PENDING_SENDS: usize = 32;
 pub(crate) struct SendPermissions {
     pub text: bool,
     pub documents: bool,
+    pub photos: bool,
 }
 
 /// An outgoing message with a temporary ID and an optional local document path.
@@ -346,6 +347,7 @@ pub(crate) struct OutgoingMessage {
     pub local_id: i64,
     pub text: String,
     pub document: Option<LocalAttachment>,
+    pub photo_dimensions: Option<(u32, u32)>,
 }
 
 /// A selected document and, for clipboard images, a lease on its private file.
@@ -389,6 +391,20 @@ impl LocalAttachment {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn stage_png(bytes: &[u8]) -> io::Result<Self> {
+        Self::stage_image(bytes, "clipboard.png", &STAGED_IMAGES)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_jpeg(bytes: &[u8]) -> io::Result<Self> {
+        Self::stage_image(bytes, "photo.jpg", &STAGED_PHOTOS)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stage_image(
+        bytes: &[u8],
+        name: &'static str,
+        slots: &'static AtomicUsize,
+    ) -> io::Result<Self> {
         use std::{
             fs::{DirBuilder, OpenOptions},
             hash::{BuildHasher, RandomState},
@@ -399,7 +415,7 @@ impl LocalAttachment {
         const MAX_STAGED_IMAGES: usize = 8;
         let cleanup = image_cleanup_worker()?;
         let temp_dir = std::path::absolute(std::env::temp_dir())?;
-        STAGED_IMAGES
+        slots
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < MAX_STAGED_IMAGES).then_some(count + 1)
             })
@@ -409,11 +425,16 @@ impl LocalAttachment {
             RandomState::new().hash_one(())
         ));
         if let Err(error) = DirBuilder::new().mode(0o700).create(&directory) {
-            STAGED_IMAGES.fetch_sub(1, Ordering::Relaxed);
+            slots.fetch_sub(1, Ordering::Relaxed);
             return Err(error);
         }
-        let file = Arc::new(StagedImage { directory, cleanup });
-        let path = file.directory.join("clipboard.png");
+        let file = Arc::new(StagedImage {
+            directory,
+            name,
+            slots,
+            cleanup,
+        });
+        let path = file.directory.join(name);
         let path_string = path
             .to_str()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
@@ -434,11 +455,13 @@ impl LocalAttachment {
 #[cfg(target_os = "linux")]
 static STAGED_IMAGES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
+static STAGED_PHOTOS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
 static IMAGE_CLEANUP: OnceLock<Option<mpsc::Sender<ImageCleanup>>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
 enum ImageCleanup {
-    Remove(PathBuf),
+    Remove(PathBuf, &'static str, &'static AtomicUsize),
     Flush(mpsc::Sender<()>),
 }
 
@@ -446,15 +469,19 @@ enum ImageCleanup {
 #[cfg(target_os = "linux")]
 struct StagedImage {
     directory: PathBuf,
+    name: &'static str,
+    slots: &'static AtomicUsize,
     cleanup: &'static mpsc::Sender<ImageCleanup>,
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for StagedImage {
     fn drop(&mut self) {
-        let _ = self
-            .cleanup
-            .send(ImageCleanup::Remove(std::mem::take(&mut self.directory)));
+        let _ = self.cleanup.send(ImageCleanup::Remove(
+            std::mem::take(&mut self.directory),
+            self.name,
+            self.slots,
+        ));
     }
 }
 
@@ -468,10 +495,10 @@ fn image_cleanup_worker() -> io::Result<&'static mpsc::Sender<ImageCleanup>> {
                 .spawn(move || {
                     for job in receiver {
                         match job {
-                            ImageCleanup::Remove(directory) => {
-                                let _ = std::fs::remove_file(directory.join("clipboard.png"));
+                            ImageCleanup::Remove(directory, name, slots) => {
+                                let _ = std::fs::remove_file(directory.join(name));
                                 let _ = std::fs::remove_dir(directory);
-                                STAGED_IMAGES.fetch_sub(1, Ordering::Relaxed);
+                                slots.fetch_sub(1, Ordering::Relaxed);
                             }
                             ImageCleanup::Flush(done) => {
                                 let _ = done.send(());

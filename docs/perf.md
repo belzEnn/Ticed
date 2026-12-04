@@ -622,8 +622,8 @@ forwarding, and file-transfer acceptance.
 ## Outgoing attachments
 
 The composer keeps up to eight local paths. The picker and path validation run
-on a worker thread. TDLib reads the files from disk, so the application does
-not buffer attachment contents. The headless layout test checks that an
+on a worker thread, and TDLib reads upload data from disk. The headless layout
+test checks that an
 eight-file selection leaves room for history and send controls at the minimum
 window size.
 
@@ -639,3 +639,11 @@ invocation has a deadline. Clipboard metadata and file lists are limited to
 attachment payload at a time and writes PNGs to private temporary files.
 At most eight such files are staged across drafts and pending uploads.
 Native clipboard latency remains unmeasured.
+
+The image review decodes one PNG, JPEG, or WebP at a time off the UI thread.
+Encoded input is limited to 32 MiB per file. The decoder has an 8192-pixel
+limit per side and a 64 MiB allocation budget. Review thumbnails are at most
+512 pixels per side, with up to eight thumbnails held while the review is
+open. Photo uploads use temporary JPEGs limited to 1600 pixels on the
+longest side. The lease for a selected upload remains active until TDLib
+finishes with it. Live Test DC measurements remain pending.

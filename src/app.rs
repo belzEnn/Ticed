@@ -37,6 +37,7 @@ pub(crate) const HISTORY_CACHE_LIMIT: usize = 250;
 pub(crate) const CHAT_LIST_SCROLL_ID: &str = "main-chats";
 pub(crate) const CHAT_HISTORY_SCROLL_ID: &str = "chat-history";
 pub(crate) const CHAT_COMPOSER_ID: &str = "chat-composer";
+pub(crate) const ATTACHMENT_CAPTION_ID: &str = "attachment-caption";
 
 /// State owned by the application's update loop.
 pub(crate) struct State {
@@ -103,6 +104,8 @@ pub(crate) struct State {
     pending_sends: HashMap<i64, Option<i64>>,
     composer: text_editor::Content,
     attachments: Vec<LocalAttachment>,
+    attachment_review: Option<AttachmentReview>,
+    attachment_preview_request: Option<(u64, watch::Sender<()>)>,
     attachment_picker: AttachmentPicker,
     clipboard_paste: Option<u64>,
     next_temporary_message_id: i64,
@@ -125,6 +128,20 @@ enum AttachmentPicker {
     Closed,
     Open(i64),
     DiscardResult,
+}
+
+/// Confirmation state for attachments, including a separate caption draft.
+pub(crate) struct AttachmentReview {
+    pub caption: text_editor::Content,
+    pictures: HashMap<String, AttachmentPicture>,
+    pub as_document: bool,
+}
+
+/// Decoded thumbnail and a prepared photo upload when encoding succeeded.
+#[derive(Debug, Clone)]
+pub(crate) struct AttachmentPicture {
+    pub thumbnail: image::Handle,
+    photo: Option<(LocalAttachment, (u32, u32))>,
 }
 
 /// A file dialog or selected path could not be used.
@@ -548,6 +565,13 @@ pub(crate) enum Message {
     ForwardQueued(Result<(), AdapterCommandError>),
     ChooseAttachments,
     AttachmentsChosen(Result<Vec<String>, AttachmentPickerError>),
+    AttachmentPreviews {
+        request_id: u64,
+        pictures: HashMap<String, AttachmentPicture>,
+    },
+    AttachmentCaption(text_editor::Action),
+    SendImagesAsDocuments(bool),
+    CancelAttachmentReview,
     PasteIntoComposer,
     ClipboardPasteReady {
         request_id: u64,
@@ -632,6 +656,8 @@ pub(crate) fn boot(
         history_end_revision: 0,
         pending_sends: HashMap::new(),
         attachments: Vec::new(),
+        attachment_review: None,
+        attachment_preview_request: None,
         attachment_picker: AttachmentPicker::Closed,
         clipboard_paste: None,
         composer: text_editor::Content::new(),
@@ -803,7 +829,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.sidebar_drag = None;
         }
         Message::SearchInOpenChat => {
-            if let Some(id) = state.open_chat_id {
+            if state.attachment_review.is_none()
+                && let Some(id) = state.open_chat_id
+            {
                 return update(state, Message::OpenSearch(SearchScope::Chat(id)));
             }
         }
@@ -1026,11 +1054,19 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }) => {
             if state.open_chat_id == Some(chat_id) {
                 state.send_permissions = permissions;
+                if let Some(review) = &mut state.attachment_review {
+                    match (permissions.photos, permissions.documents) {
+                        (true, false) => review.as_document = false,
+                        (false, true) => review.as_document = true,
+                        _ => {}
+                    }
+                }
                 state.text_permission_known = true;
                 if !state.composer_visible() {
                     state.emoji_picker = None;
                 }
                 if !permissions.documents
+                    && !permissions.photos
                     && state.attachment_picker == AttachmentPicker::Open(chat_id)
                 {
                     state.attachment_picker = AttachmentPicker::DiscardResult;
@@ -2167,7 +2203,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.ime_preedit {
                 return Task::none();
             }
-            if state.media_viewer.is_some() {
+            if state.attachment_review.is_some() || state.attachments_preparing() {
+                return update(state, Message::CancelAttachmentReview);
+            } else if state.media_viewer.is_some() {
                 close_media_view(state);
                 return focus_conversation(state);
             } else if state.delete_confirmation.take().is_some() {
@@ -2350,19 +2388,68 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AttachmentsChosen(result) => {
             let picker = std::mem::replace(&mut state.attachment_picker, AttachmentPicker::Closed);
             if !matches!(picker, AttachmentPicker::Open(chat_id) if state.open_chat_id == Some(chat_id))
-                || !state.send_permissions.documents
+                || (!state.send_permissions.documents && !state.send_permissions.photos)
             {
                 return Task::none();
             }
             match result {
                 Ok(paths) if !paths.is_empty() => {
-                    add_attachments(state, paths.into_iter().map(LocalAttachment::from));
-                    if state.delete_confirmation.is_none() && state.media_viewer.is_none() {
-                        return focus_conversation(state);
-                    }
+                    return add_attachments(state, paths.into_iter().map(LocalAttachment::from));
                 }
                 Ok(_) => {}
                 Err(error) => state.send_error = Some(error.to_string()),
+            }
+        }
+        Message::AttachmentPreviews {
+            request_id,
+            mut pictures,
+        } => {
+            if !state
+                .attachment_preview_request
+                .as_ref()
+                .is_some_and(|(active, _)| *active == request_id)
+            {
+                return Task::none();
+            }
+            state.attachment_preview_request = None;
+            pictures.retain(|path, _| state.attachments.iter().any(|file| file.path() == path));
+            if let Some(review) = &mut state.attachment_review {
+                review.pictures.extend(pictures);
+            } else if !pictures.is_empty()
+                && !state.is_editing()
+                && state.media_viewer.is_none()
+                && state.delete_confirmation.is_none()
+            {
+                state.emoji_picker = None;
+                state.ime_preedit = false;
+                state.attachment_review = Some(AttachmentReview {
+                    caption: text_editor::Content::with_text(&state.composer.text()),
+                    as_document: !state.send_permissions.photos
+                        || !pictures.values().any(|picture| picture.photo.is_some()),
+                    pictures,
+                });
+            }
+            return focus_conversation(state);
+        }
+        Message::AttachmentCaption(action) => {
+            if let Some(review) = &mut state.attachment_review {
+                review.caption.perform(action);
+                state.send_error = None;
+            }
+        }
+        Message::SendImagesAsDocuments(as_document) => {
+            if state.can_change_photo_mode()
+                && let Some(review) = &mut state.attachment_review
+            {
+                review.as_document = as_document;
+            }
+        }
+        Message::CancelAttachmentReview => {
+            if state.attachment_review.is_some() || state.attachments_preparing() {
+                clear_attachments(state);
+                state.send_error = None;
+                state.ime_preedit = false;
+                return focus_conversation(state);
             }
         }
         Message::PasteIntoComposer => {
@@ -2401,10 +2488,15 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         let paste = text_editor::Action::Edit(text_editor::Edit::Paste(
                             std::sync::Arc::new(text),
                         ));
-                        return update(state, Message::ComposerAction(paste));
+                        let message = if state.attachment_review.is_some() {
+                            Message::AttachmentCaption(paste)
+                        } else {
+                            Message::ComposerAction(paste)
+                        };
+                        return update(state, message);
                     }
                 }
-                Ok(paths) if state.can_paste_attachments() => add_attachments(state, paths),
+                Ok(paths) if state.can_paste_attachments() => return add_attachments(state, paths),
                 Err(error) if state.can_paste_attachments() => {
                     state.send_error = Some(error.to_string());
                 }
@@ -2413,13 +2505,20 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::RemoveAttachment(index) => {
             if !state.is_editing() && index < state.attachments.len() {
-                state.attachments.remove(index);
+                let removed = state.attachments.remove(index);
+                if let Some(review) = &mut state.attachment_review {
+                    review.pictures.remove(removed.path());
+                    if state.attachments.is_empty() {
+                        return update(state, Message::CancelAttachmentReview);
+                    }
+                }
                 state.send_error = None;
             }
         }
         Message::Submit => {
             if state.delete_confirmation.is_some()
                 || state.clipboard_paste.is_some()
+                || state.attachment_preview_request.is_some()
                 || matches!(state.attachment_picker, AttachmentPicker::Open(_))
             {
                 return Task::none();
@@ -2427,7 +2526,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             let Some(chat_id) = state.open_chat_id else {
                 return Task::none();
             };
-            let text = state.composer.text();
+            let text = state
+                .attachment_review
+                .as_ref()
+                .map_or_else(|| state.composer.text(), |review| review.caption.text());
             if state.ime_preedit {
                 return Task::none();
             }
@@ -2451,7 +2553,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return start_message_mutation(state, address, MessageAction::Edit(text));
             }
             let has_attachments = !state.attachments.is_empty();
-            if has_attachments && !state.send_permissions.documents
+            if has_attachments && !state.can_send_selected_attachments()
                 || !has_attachments && (!state.open_chat_can_send_text() || text.trim().is_empty())
             {
                 return Task::none();
@@ -2505,8 +2607,26 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             };
             let date = current_unix_timestamp();
             for &message_id in &message_ids {
-                let document = attachments.next();
+                let original = attachments.next();
+                let photo = original.as_ref().and_then(|file| state.photo_to_send(file));
+                let (document, photo_dimensions) = match photo {
+                    Some((file, dimensions)) => (Some(file.clone()), Some(*dimensions)),
+                    None => (original, None),
+                };
                 let media = document.as_ref().map(|document| {
+                    if let Some((width, height)) = photo_dimensions {
+                        return MediaPreview {
+                            kind: crate::domain::MediaKind::Photo,
+                            width,
+                            height,
+                            hidden: false,
+                            caption_above: false,
+                            source: None,
+                            video: None,
+                            viewer: None,
+                            document: None,
+                        };
+                    }
                     MediaPreview::document(Document {
                         file_id: None,
                         name: document.name().into(),
@@ -2540,11 +2660,13 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     local_id: message_id,
                     text: std::mem::take(&mut text),
                     document,
+                    photo_dimensions,
                 });
             }
             state.history_highlight = None;
             state.history_end_revision = state.history_end_revision.wrapping_add(1);
             state.composer = text_editor::Content::new();
+            state.attachment_review = None;
             state.composer_has_text = false;
             state.send_error = None;
             let backend = state.backend.clone();
@@ -2592,13 +2714,18 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
 
 fn clear_attachments(state: &mut State) {
     state.attachments.clear();
+    state.attachment_review = None;
+    state.attachment_preview_request = None;
     state.clipboard_paste = None;
     if state.attachment_picker != AttachmentPicker::Closed {
         state.attachment_picker = AttachmentPicker::DiscardResult;
     }
 }
 
-fn add_attachments(state: &mut State, attachments: impl IntoIterator<Item = LocalAttachment>) {
+fn add_attachments(
+    state: &mut State,
+    attachments: impl IntoIterator<Item = LocalAttachment>,
+) -> Task<Message> {
     let mut added = Vec::<LocalAttachment>::new();
     for file in attachments {
         if !state
@@ -2612,10 +2739,149 @@ fn add_attachments(state: &mut State, attachments: impl IntoIterator<Item = Loca
     }
     if state.attachments.len() + added.len() > MAX_ATTACHMENTS {
         state.send_error = Some(AttachmentPickerError::TooManyFiles.to_string());
-    } else {
-        state.attachments.extend(added);
-        state.send_error = None;
+        return focus_conversation(state);
     }
+    let images: Vec<_> = added
+        .iter()
+        .filter(|file| is_image_attachment(file))
+        .cloned()
+        .collect();
+    state.attachments.extend(added);
+    state.send_error = None;
+    if images.is_empty() {
+        return focus_conversation(state);
+    }
+    let request_id = state.action_request_id();
+    let (cancel_on_drop, cancelled) = watch::channel(());
+    state.attachment_preview_request = Some((request_id, cancel_on_drop));
+    let prepare_photos = state.send_permissions.photos;
+    Task::perform(
+        prepare_attachment_pictures(images, prepare_photos, cancelled),
+        move |pictures| Message::AttachmentPreviews {
+            request_id,
+            pictures,
+        },
+    )
+}
+
+fn is_image_attachment(file: &LocalAttachment) -> bool {
+    Path::new(file.path())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
+        })
+}
+
+async fn prepare_attachment_pictures(
+    files: Vec<LocalAttachment>,
+    prepare_photos: bool,
+    cancelled: watch::Receiver<()>,
+) -> HashMap<String, AttachmentPicture> {
+    static DECODER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(_permit) = DECODER.acquire().await else {
+        return HashMap::new();
+    };
+    if cancelled.has_changed().is_err() {
+        return HashMap::new();
+    }
+    let (finished, wait) = iced::futures::channel::oneshot::channel();
+    if std::thread::Builder::new()
+        .name("attachment-preview".into())
+        .spawn(move || {
+            let pictures = files
+                .into_iter()
+                .take_while(|_| cancelled.has_changed().is_ok())
+                .filter_map(|file| {
+                    prepare_attachment_picture(&file, prepare_photos)
+                        .map(|picture| (file.path().into(), picture))
+                })
+                .collect();
+            let _ = finished.send(pictures);
+        })
+        .is_err()
+    {
+        return HashMap::new();
+    }
+    wait.await.unwrap_or_default()
+}
+
+fn prepare_attachment_picture(
+    file: &LocalAttachment,
+    prepare_photos: bool,
+) -> Option<AttachmentPicture> {
+    use ::image::ImageDecoder as _;
+
+    const MAX_INPUT: u64 = 32 * 1024 * 1024;
+    let path = Path::new(file.path());
+    if !path
+        .metadata()
+        .ok()
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() <= MAX_INPUT)
+    {
+        return None;
+    }
+    let mut reader = ::image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut decoded = ::image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        decoded.apply_orientation(orientation);
+    }
+    let preview = if decoded.width().max(decoded.height()) > 512 {
+        decoded.thumbnail(512, 512).into_rgba8()
+    } else {
+        decoded.to_rgba8()
+    };
+    let (width, height) = preview.dimensions();
+    let thumbnail = image::Handle::from_rgba(width, height, preview.into_raw());
+    let photo = prepare_photos.then(|| prepare_jpeg(decoded)).flatten();
+    Some(AttachmentPicture { thumbnail, photo })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_jpeg(decoded: ::image::DynamicImage) -> Option<(LocalAttachment, (u32, u32))> {
+    let (width, height) = (decoded.width(), decoded.height());
+    if width.max(height) > width.min(height).saturating_mul(20) {
+        return None;
+    }
+    let decoded = if width.max(height) > 1600 {
+        decoded.thumbnail(1600, 1600)
+    } else {
+        decoded
+    };
+    let rgba = decoded.into_rgba8();
+    let dimensions = rgba.dimensions();
+    let rgb =
+        ::image::RgbImage::from_fn(dimensions.0, dimensions.1, |x, y| {
+            let [r, g, b, alpha] = rgba.get_pixel(x, y).0;
+            let alpha = u16::from(alpha);
+            ::image::Rgb([r, g, b].map(|channel| {
+                ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+            }))
+        });
+    let mut bytes = Vec::new();
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88)
+        .encode_image(&rgb)
+        .ok()?;
+    Some((LocalAttachment::stage_jpeg(&bytes).ok()?, dimensions))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_jpeg(_: ::image::DynamicImage) -> Option<(LocalAttachment, (u32, u32))> {
+    None
 }
 
 async fn choose_attachments() -> Result<Vec<String>, AttachmentPickerError> {
@@ -3503,7 +3769,9 @@ fn finish_message_mutation(state: &mut State, request_id: u64, result: Result<()
 }
 
 fn focus_conversation(state: &State) -> Task<Message> {
-    let target = if state.composer_visible() {
+    let target = if state.attachment_review.is_some() {
+        ATTACHMENT_CAPTION_ID
+    } else if state.composer_visible() {
         CHAT_COMPOSER_ID
     } else {
         "sidebar-search"
@@ -4159,20 +4427,64 @@ impl State {
             && self.delete_confirmation.is_none()
             && self.media_viewer.is_none()
             && self.attachment_picker == AttachmentPicker::Closed
+            && self.attachment_preview_request.is_none()
     }
 
     pub(crate) fn attachment_button_visible(&self) -> bool {
-        cfg!(target_os = "linux") && !self.is_editing() && self.send_permissions.documents
+        cfg!(target_os = "linux")
+            && !self.is_editing()
+            && (self.send_permissions.documents || self.send_permissions.photos)
     }
 
     pub(crate) fn attachments(&self) -> &[LocalAttachment] {
         &self.attachments
     }
 
+    pub(crate) fn attachment_review(&self) -> Option<&AttachmentReview> {
+        self.attachment_review.as_ref()
+    }
+
+    pub(crate) fn attachments_preparing(&self) -> bool {
+        self.attachment_preview_request.is_some()
+    }
+
+    pub(crate) fn attachment_picture(&self, file: &LocalAttachment) -> Option<&AttachmentPicture> {
+        self.attachment_review.as_ref()?.pictures.get(file.path())
+    }
+
+    pub(crate) fn can_change_photo_mode(&self) -> bool {
+        self.send_permissions.documents
+            && self.send_permissions.photos
+            && self.attachment_review.as_ref().is_some_and(|review| {
+                review
+                    .pictures
+                    .values()
+                    .any(|picture| picture.photo.is_some())
+            })
+    }
+
+    fn photo_to_send(&self, file: &LocalAttachment) -> Option<&(LocalAttachment, (u32, u32))> {
+        if self.attachment_review.as_ref()?.as_document {
+            return None;
+        }
+        self.attachment_picture(file)?.photo.as_ref()
+    }
+
+    pub(crate) fn can_send_selected_attachments(&self) -> bool {
+        self.attachments.iter().all(|file| {
+            if self.photo_to_send(file).is_some() {
+                self.send_permissions.photos
+            } else {
+                self.send_permissions.documents
+            }
+        })
+    }
+
     pub(crate) fn composer_can_submit(&self) -> bool {
         !self.ime_preedit
             && self.delete_confirmation.is_none()
             && self.clipboard_paste.is_none()
+            && self.attachment_preview_request.is_none()
             && !matches!(self.attachment_picker, AttachmentPicker::Open(_))
             && if self.is_editing() {
                 self.composer_has_text && !self.mutation_pending()
@@ -4181,7 +4493,7 @@ impl State {
                     && self.open_chat_can_send_text()
                     && self.pending_sends.len() < MAX_PENDING_SENDS
             } else {
-                self.send_permissions.documents
+                self.can_send_selected_attachments()
                     && self.pending_sends.len() + self.attachments.len() <= MAX_PENDING_SENDS
             }
     }
@@ -4522,6 +4834,30 @@ pub(crate) fn visual_history_page(state: &mut State, messages: Vec<ChatMessage>)
     ));
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn visual_attachment_review(state: &mut State, image: &MediaPixels) {
+    let path = String::from("/tmp/Coastal trail.png");
+    drop(add_attachments(
+        state,
+        [LocalAttachment::from(path.clone())],
+    ));
+    let request_id = state.attachment_preview_request.as_ref().unwrap().0;
+    let picture = AttachmentPicture {
+        thumbnail: image::Handle::from_rgba(image.width, image.height, image.rgba.as_ref().clone()),
+        photo: Some((
+            LocalAttachment::from("/tmp/photo.jpg".to_owned()),
+            (image.width, image.height),
+        )),
+    };
+    drop(update(
+        state,
+        Message::AttachmentPreviews {
+            request_id,
+            pictures: [(path, picture)].into(),
+        },
+    ));
+}
+
 #[cfg(any(test, feature = "native-perf"))]
 pub(crate) fn visual_fixture(
     scheme: crate::config::ColorScheme,
@@ -4534,6 +4870,7 @@ pub(crate) fn visual_fixture(
     state.send_permissions = SendPermissions {
         text: true,
         documents: true,
+        photos: true,
     };
     state.text_permission_known = true;
     state.reference_timestamp = messages
@@ -4909,6 +5246,83 @@ mod tests {
             parse_attachment_paths(oversized.as_bytes(), separator),
             Err(AttachmentPickerError::TooManyFiles)
         ));
+    }
+
+    #[test]
+    fn image_review_preserves_draft_on_cancel_and_uses_caption_on_send() {
+        use ::image::ImageEncoder as _;
+
+        let mut png = Vec::new();
+        let pixels = ::image::RgbaImage::from_pixel(800, 400, ::image::Rgba([90, 150, 210, 255]));
+        ::image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, 800, 400, ::image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let original = LocalAttachment::stage_png(&png).unwrap();
+        let path = original.path().to_owned();
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], vec![]);
+        state.composer = text_editor::Content::with_text("Draft");
+        for choice in [None, Some(false), Some(true)] {
+            drop(add_attachments(&mut state, [original.clone()]));
+            let request_id = state.attachment_preview_request.as_ref().unwrap().0;
+            assert!(!state.composer_can_submit());
+            let picture = prepare_attachment_picture(&original, true).unwrap();
+            assert!(matches!(
+                &picture.thumbnail,
+                image::Handle::Rgba {
+                    width: 512,
+                    height: 256,
+                    ..
+                }
+            ));
+            let (jpeg, dimensions) = picture.photo.as_ref().unwrap();
+            assert_eq!(*dimensions, (800, 400));
+            assert!(
+                std::fs::read(jpeg.path())
+                    .unwrap()
+                    .starts_with(&[0xff, 0xd8])
+            );
+            drop(update(
+                &mut state,
+                Message::AttachmentPreviews {
+                    request_id,
+                    pictures: [(path.clone(), picture)].into(),
+                },
+            ));
+            let review = state.attachment_review().unwrap();
+            assert_eq!(review.caption.text(), state.composer.text());
+            assert!(!review.as_document);
+            for action in [
+                text_editor::Action::SelectAll,
+                text_editor::Action::Edit(text_editor::Edit::Paste("Caption".to_owned().into())),
+            ] {
+                drop(update(&mut state, Message::AttachmentCaption(action)));
+            }
+            if let Some(as_document) = choice {
+                drop(update(
+                    &mut state,
+                    Message::SendImagesAsDocuments(as_document),
+                ));
+                assert_eq!(state.photo_to_send(&original).is_none(), as_document);
+                assert_eq!(update(&mut state, Message::Submit).units(), 1);
+                let kind = if as_document {
+                    crate::domain::MediaKind::Document
+                } else {
+                    crate::domain::MediaKind::Photo
+                };
+                assert!(state.messages().iter().any(|message| {
+                    message.text == "Caption"
+                        && message
+                            .media
+                            .as_ref()
+                            .is_some_and(|media| media.kind == kind)
+                }));
+            } else {
+                drop(update(&mut state, Message::CancelAttachmentReview));
+                assert_eq!(state.composer.text(), "Draft");
+            }
+            assert!(state.attachment_review().is_none());
+            assert!(state.attachments.is_empty());
+        }
     }
 
     #[test]

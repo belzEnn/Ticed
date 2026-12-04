@@ -1003,7 +1003,7 @@ async fn run_supervisor(
                             }).await;
                             continue;
                         }
-                        let content = mapping::outgoing_content(outgoing.text, outgoing.document.as_ref());
+                        let content = mapping::outgoing_content(outgoing.text, outgoing.document.as_ref(), outgoing.photo_dimensions);
                         let submission_key = (chat_id, message_id);
                         if let Some(document) = outgoing.document.filter(LocalAttachment::is_staged) {
                             // Hold the path even if shutdown interrupts the TDLib request.
@@ -1988,6 +1988,7 @@ async fn refresh_send_permissions(
                 SendPermissions {
                     text: allowed,
                     documents: allowed,
+                    photos: allowed,
                 }
             }
             enums::ChatType::BasicGroup(peer) => {

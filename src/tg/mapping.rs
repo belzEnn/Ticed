@@ -190,10 +190,12 @@ pub(super) fn group_send_permissions(
     let unrestricted = |allowed| SendPermissions {
         text: allowed,
         documents: allowed,
+        photos: allowed,
     };
     let member = |permissions: &tdlib_rs::types::ChatPermissions| SendPermissions {
         text: permissions.can_send_basic_messages,
         documents: permissions.can_send_documents,
+        photos: permissions.can_send_photos,
     };
     match status {
         ChatMemberStatus::Creator(owner) => unrestricted(owner.is_member || is_channel),
@@ -262,25 +264,40 @@ pub(super) fn input_text_content(
 pub(super) fn outgoing_content(
     text: String,
     document: Option<&LocalAttachment>,
+    photo_dimensions: Option<(u32, u32)>,
 ) -> tdlib_rs::enums::InputMessageContent {
     use tdlib_rs::{enums, types};
 
-    match document {
-        Some(document) => {
-            enums::InputMessageContent::InputMessageDocument(types::InputMessageDocument {
-                document: enums::InputFile::Local(types::InputFileLocal {
-                    path: document.path().into(),
-                }),
+    let Some(document) = document else {
+        return input_text_content(text, true);
+    };
+    let file = enums::InputFile::Local(types::InputFileLocal {
+        path: document.path().into(),
+    });
+    let caption = (!text.is_empty()).then_some(FormattedText {
+        text,
+        entities: Vec::new(),
+    });
+    match photo_dimensions {
+        Some((width, height)) => {
+            enums::InputMessageContent::InputMessagePhoto(types::InputMessagePhoto {
+                photo: file,
+                width: width as i32,
+                height: height as i32,
+                caption,
                 thumbnail: None,
-                disable_content_type_detection: true,
-                caption: Some(FormattedText {
-                    text,
-                    entities: Vec::new(),
-                })
-                .filter(|caption| !caption.text.is_empty()),
+                added_sticker_file_ids: Vec::new(),
+                show_caption_above_media: false,
+                self_destruct_type: None,
+                has_spoiler: false,
             })
         }
-        None => input_text_content(text, true),
+        None => enums::InputMessageContent::InputMessageDocument(types::InputMessageDocument {
+            document: file,
+            thumbnail: None,
+            disable_content_type_detection: true,
+            caption,
+        }),
     }
 }
 
@@ -1111,9 +1128,11 @@ mod tests {
     fn outgoing_document_uses_a_local_path_and_disables_media_conversion() {
         use tdlib_rs::enums::{InputFile, InputMessageContent};
 
-        let InputMessageContent::InputMessageDocument(document) =
-            outgoing_content("Caption".into(), Some(&"/tmp/photo.jpg".to_owned().into()))
-        else {
+        let InputMessageContent::InputMessageDocument(document) = outgoing_content(
+            "Caption".into(),
+            Some(&"/tmp/photo.jpg".to_owned().into()),
+            None,
+        ) else {
             panic!("expected a document");
         };
         assert!(
@@ -1121,6 +1140,21 @@ mod tests {
         );
         assert!(document.disable_content_type_detection);
         assert_eq!(document.caption.unwrap().text, "Caption");
+    }
+
+    #[test]
+    fn outgoing_photo_carries_the_prepared_dimensions_and_caption() {
+        use tdlib_rs::enums::{InputFile, InputMessageContent};
+
+        let photo = LocalAttachment::from("/tmp/photo.jpg".to_owned());
+        let InputMessageContent::InputMessagePhoto(photo) =
+            outgoing_content("Caption".into(), Some(&photo), Some((800, 600)))
+        else {
+            panic!("expected a photo");
+        };
+        assert_eq!((photo.width, photo.height), (800, 600));
+        assert_eq!(photo.caption.unwrap().text, "Caption");
+        assert!(matches!(photo.photo, InputFile::Local(file) if file.path == "/tmp/photo.jpg"));
     }
 
     #[test]

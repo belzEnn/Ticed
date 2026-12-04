@@ -28,13 +28,15 @@ On Linux, web links in messages open in the default browser via `xdg-open`.
 Telegram links to chats and messages open in the client.
 
 On Linux, install `zenity` to attach local files. Use the paperclip in the
-composer to choose up to eight files. Each is sent as a document, with the
-composer text as the first document's caption.
+composer to choose up to eight files.
 You can also press **Ctrl+V** in the composer after copying files in a file
 manager or taking a screenshot that copies a PNG to the clipboard. A PNG of
-up to 16 MiB appears as `clipboard.png` and sends as a document. Attachment
-paste uses `wl-paste` from `wl-clipboard` on Wayland or `xclip` on X11, with the
-system `timeout` command. Text paste works with or without these tools.
+up to 16 MiB appears as `clipboard.png`. Supported images open a preview with
+a caption and a **Send as a document** option. Images are sent as photos by
+default when the chat allows it. The caption goes with the first attachment.
+Attachment paste uses `wl-paste` from `wl-clipboard` on Wayland or `xclip` on
+X11, with the system `timeout` command. Text paste works with or without these
+tools.
 
 Video playback uses the system `libmpv` library. Install its development
 package to build the app. Videos open in the same viewer as photos, with

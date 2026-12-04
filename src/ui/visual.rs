@@ -311,6 +311,18 @@ fn capture_visual_baseline() {
             let path = directory.join(format!("{label}-{variant}.ppm"));
             capture(&path, &state, size, 1.0).unwrap();
         }
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = fixture(scheme);
+            app::visual_attachment_review(&mut state, &mountain_photo(true));
+            capture(
+                &directory.join(format!("{label}-attachment-minimum.ppm")),
+                &state,
+                m::MIN_WINDOW_SIZE,
+                1.0,
+            )
+            .unwrap();
+        }
         let mut media = media_fixture(scheme, false);
         for (variant, size, scale) in [
             ("media-default", m::WINDOW_SIZE, 1.0),
@@ -768,6 +780,7 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
                             permissions: crate::domain::SendPermissions {
                                 text: true,
                                 documents: true,
+                                photos: true,
                             },
                         }),
                     ));

@@ -6,11 +6,158 @@ use crate::{
 };
 use iced::{
     Color, ContentFit, Element, Fill, Point, Size,
+    keyboard::{Key, key::Named},
     widget::{
-        button, center, column, container, image, opaque, pin, progress_bar, responsive, row,
-        slider, space, text,
+        button, center, checkbox, column, container, image, opaque, pin, progress_bar, responsive,
+        row, scrollable, slider, space, stack, text, text_editor,
     },
 };
+
+pub(in crate::ui) fn attachment_review<'a>(
+    state: &'a app::State,
+    review: &'a app::AttachmentReview,
+) -> Element<'a, app::Message> {
+    let attachments = state.attachments();
+    let single = attachments.len() == 1;
+    let can_send = state.composer_can_submit();
+    let can_paste = state.can_paste_attachments();
+    let ime_preedit = state.ime_preedit();
+    let files = column(attachments.iter().enumerate().map(|(index, file)| {
+        let mut item = column![
+            row![
+                text(file.name())
+                    .size(ty::CAPTION)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .width(Fill),
+                icon_button(
+                    Icon::Close,
+                    "Remove attachment",
+                    30,
+                    Some(app::Message::RemoveAttachment(index)),
+                    appearance::toolbar_action,
+                ),
+            ]
+            .align_y(iced::Alignment::Center)
+        ];
+        if let Some(picture) = state.attachment_picture(file) {
+            let preview = image(picture.thumbnail.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Fill)
+                .height(if single { 186 } else { 134 });
+            item = item.push(
+                container(preview)
+                    .width(Fill)
+                    .style(appearance::conversation),
+            );
+        }
+        item.into()
+    }))
+    .spacing(m::GAP);
+    let caption = text_editor(&review.caption)
+        .id(app::ATTACHMENT_CAPTION_ID)
+        .placeholder("Add a caption")
+        .min_height(46)
+        .max_height(62)
+        .padding(m::EDITOR_PADDING)
+        .size(ty::MESSAGE_SIZE)
+        .style(appearance::composer)
+        .on_action(app::Message::AttachmentCaption)
+        .key_binding(move |press| {
+            if !matches!(press.status, text_editor::Status::Focused { .. }) {
+                return None;
+            }
+            if press.modified_key == Key::Named(Named::Enter) && !ime_preedit {
+                return if press.modifiers.shift() {
+                    Some(text_editor::Binding::Enter)
+                } else {
+                    can_send.then_some(text_editor::Binding::Custom(app::Message::Submit))
+                };
+            }
+            match text_editor::Binding::from_key_press(press) {
+                Some(text_editor::Binding::Paste) if can_paste && !ime_preedit => Some(
+                    text_editor::Binding::Custom(app::Message::PasteIntoComposer),
+                ),
+                binding => binding,
+            }
+        });
+    let mut dialog = column![
+        text(
+            if single && state.attachment_picture(&attachments[0]).is_some() {
+                "Send an image"
+            } else {
+                "Send attachments"
+            }
+        )
+        .size(ty::DIALOG_TITLE),
+        container(scrollable(files)).max_height(220),
+        checkbox(review.as_document)
+            .label(if single {
+                "Send as a document"
+            } else {
+                "Send images as documents"
+            })
+            .on_toggle_maybe(
+                state
+                    .can_change_photo_mode()
+                    .then_some(app::Message::SendImagesAsDocuments)
+            ),
+        caption,
+    ]
+    .spacing(m::GAP);
+    if let Some(error) = state.send_error() {
+        dialog = dialog.push(text(error).size(ty::CAPTION).style(appearance::error_text));
+    } else if state.attachments_preparing() {
+        dialog = dialog.push(text("Preparing image preview…").size(ty::CAPTION));
+    } else if !state.can_send_selected_attachments() {
+        dialog = dialog.push(
+            text("This chat does not allow the selected attachment types.")
+                .size(ty::CAPTION)
+                .style(appearance::error_text),
+        );
+    }
+    dialog = dialog.push(
+        row![
+            focus_button(
+                button("Add files")
+                    .style(appearance::toolbar_action)
+                    .height(36),
+                state
+                    .can_choose_attachments()
+                    .then_some(app::Message::ChooseAttachments),
+                None
+            ),
+            space().width(Fill),
+            focus_button(
+                button("Cancel")
+                    .style(appearance::toolbar_action)
+                    .height(36),
+                Some(app::Message::CancelAttachmentReview),
+                None
+            ),
+            focus_button(
+                button("Send").style(appearance::primary_action).height(36),
+                can_send.then_some(app::Message::Submit),
+                None
+            ),
+        ]
+        .spacing(m::GAP),
+    );
+    stack![
+        container(space())
+            .width(Fill)
+            .height(Fill)
+            .style(|_| { container::Style::default().background(Color::BLACK.scale_alpha(0.55)) }),
+        center(opaque(
+            container(dialog)
+                .width(440)
+                .padding(20)
+                .style(appearance::popup)
+        )),
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
 
 pub(in crate::ui) fn message_menu(
     menu: app::MessageMenu,

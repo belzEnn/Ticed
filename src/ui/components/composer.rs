@@ -58,8 +58,13 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
             }
         });
     let mut conversation = column![];
-    if let Some(error) = state.send_error() {
+    if state.attachment_review().is_none()
+        && let Some(error) = state.send_error()
+    {
         conversation = conversation.push(text(error).style(appearance::error_text));
+    }
+    if state.attachments_preparing() && state.attachment_review().is_none() {
+        conversation = conversation.push(text("Preparing image preview…").size(ty::CAPTION));
     }
     if let Some(selection) = forward_selection {
         if let Some(source) = state.forward_message() {
@@ -138,7 +143,7 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
             .spacing(m::GAP),
         );
     }
-    if !editing && !attachments.is_empty() {
+    if !editing && !attachments.is_empty() && state.attachment_review().is_none() {
         let files = column(attachments.iter().enumerate().map(|(index, attachment)| {
             row![
                 text(attachment.name())
