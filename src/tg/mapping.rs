@@ -22,6 +22,7 @@ use crate::domain::{
     TextStyle, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
     VIEW_PHOTO_MAX_EDGE, VideoPreviewSource, conceal_spoilers,
 };
+use crate::domain::{MessageReaction, ReactionKind};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) enum MessageSenderReference {
@@ -418,7 +419,64 @@ pub(super) fn chat_message(
         spoilers_revealed: false,
         reply,
         forwarded_from,
+        reactions: message_reactions(message.interaction_info),
     }
+}
+
+fn reaction_kind(kind: tdlib_rs::enums::ReactionType) -> ReactionKind {
+    use tdlib_rs::enums::ReactionType;
+    match kind {
+        ReactionType::Emoji(value) => ReactionKind::Emoji(value.emoji.into_boxed_str()),
+        ReactionType::CustomEmoji(value) => ReactionKind::CustomEmoji(value.custom_emoji_id),
+        ReactionType::Paid => ReactionKind::Paid,
+    }
+}
+
+pub(super) fn td_reaction(kind: ReactionKind) -> tdlib_rs::enums::ReactionType {
+    use tdlib_rs::{enums::ReactionType, types};
+    match kind {
+        ReactionKind::Emoji(emoji) => ReactionType::Emoji(types::ReactionTypeEmoji {
+            emoji: emoji.into(),
+        }),
+        ReactionKind::CustomEmoji(custom_emoji_id) => {
+            ReactionType::CustomEmoji(types::ReactionTypeCustomEmoji { custom_emoji_id })
+        }
+        ReactionKind::Paid => ReactionType::Paid,
+    }
+}
+
+pub(super) fn reaction_choices(
+    value: tdlib_rs::enums::AvailableReactions,
+    is_premium: bool,
+) -> Box<[ReactionKind]> {
+    let tdlib_rs::enums::AvailableReactions::AvailableReactions(value) = value;
+    let mut seen = std::collections::HashSet::new();
+    value
+        .top_reactions
+        .into_iter()
+        .chain(value.recent_reactions)
+        .chain(value.popular_reactions)
+        .filter(|reaction| is_premium || !reaction.needs_premium)
+        .map(|reaction| reaction_kind(reaction.r#type))
+        .filter(|kind| *kind != ReactionKind::Paid && seen.insert(kind.clone()))
+        .collect()
+}
+
+fn message_reactions(
+    info: Option<tdlib_rs::types::MessageInteractionInfo>,
+) -> Box<[MessageReaction]> {
+    let Some(reactions) = info.and_then(|info| info.reactions) else {
+        return Box::default();
+    };
+    reactions
+        .reactions
+        .into_iter()
+        .map(|reaction| MessageReaction {
+            kind: reaction_kind(reaction.r#type),
+            count: reaction.total_count.max(0) as u32,
+            chosen: reaction.is_chosen,
+        })
+        .collect()
 }
 
 pub(super) fn send_failure_reason(error: &tdlib_rs::types::Error) -> crate::domain::SendFailure {
@@ -951,6 +1009,16 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
         Update::ChatReadOutbox(update) => Some(BackendEvent::ChatOutboxRead {
             chat_id: update.chat_id,
             last_read_message_id: update.last_read_outbox_message_id,
+        }),
+        Update::ChatAvailableReactions(update) => {
+            Some(BackendEvent::ChatReactionChoicesChanged(update.chat_id))
+        }
+        Update::MessageInteractionInfo(update) => Some(BackendEvent::MessageReactionsChanged {
+            address: MessageAddress {
+                chat_id: update.chat_id,
+                message_id: update.message_id,
+            },
+            reactions: message_reactions(update.interaction_info),
         }),
         Update::MessageContent(update) => Some(BackendEvent::MessageContentChanged {
             address: MessageAddress {

@@ -1710,6 +1710,44 @@ async fn perform_message_action(
                     .map_err(|_| "Couldn't load message actions.".into());
             return BackendEvent::MessageActionsLoaded { request_id, result };
         }
+        MessageAction::InspectReactions => {
+            let result = tokio::time::timeout(HISTORY_TIMEOUT, async {
+                let tdlib_rs::enums::User::User(user) =
+                    tdlib_rs::functions::get_me(client_id).await?;
+                tdlib_rs::functions::get_message_available_reactions(
+                    chat_id, message_id, 7, client_id,
+                )
+                .await
+                .map(|choices| mapping::reaction_choices(choices, user.is_premium))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| "Couldn't load reactions.".into());
+            return BackendEvent::ReactionChoicesLoaded { request_id, result };
+        }
+        MessageAction::SetReaction { kind, add } => {
+            let kind = mapping::td_reaction(kind);
+            let change = async {
+                if add {
+                    tdlib_rs::functions::add_message_reaction(
+                        chat_id, message_id, kind, false, true, client_id,
+                    )
+                    .await
+                } else {
+                    tdlib_rs::functions::remove_message_reaction(
+                        chat_id, message_id, kind, client_id,
+                    )
+                    .await
+                }
+            };
+            let result = tokio::time::timeout(HISTORY_TIMEOUT, change)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| "Telegram couldn't change the reaction.".into());
+            return BackendEvent::ReactionFinished { request_id, result };
+        }
         MessageAction::Edit(text) => {
             let content = mapping::input_text_content(text, false);
             tdlib_rs::functions::edit_message_text(chat_id, message_id, content, client_id)

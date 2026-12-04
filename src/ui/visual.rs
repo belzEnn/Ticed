@@ -694,6 +694,7 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         spoilers_revealed: false,
         reply: None,
         forwarded_from: None,
+        reactions: Box::default(),
     }
 }
 fn latin_only() -> bool {

@@ -647,3 +647,10 @@ limit per side and a 64 MiB allocation budget. Review thumbnails are at most
 open. Photo uploads use temporary JPEGs limited to 1600 pixels on the
 longest side. The lease for a selected upload remains active until TDLib
 finishes with it. Live Test DC measurements remain pending.
+
+### Everyday messaging and chat management
+
+After adding reactions, the offscreen Linux tiny-skia test drew 250 synthetic
+history messages and 50 chat rows. Mean layout and draw time was 0.150 ms
+over 50 iterations and process RSS was 17,812 KiB. The fixture had no reaction
+chips. Test DC login, an authenticated chat, and the one-hour run are unmeasured.

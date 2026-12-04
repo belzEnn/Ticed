@@ -81,6 +81,7 @@ fn continues_group(previous: &ChatMessage, current: &ChatMessage, kind: ChatKind
 pub(super) enum HistoryEvent {
     OpenMenu { chat_id: i64, message_id: i64 },
     RevealSpoilers(MessageAddress),
+    ToggleReaction(MessageAddress, crate::domain::ReactionKind),
     OpenMedia(MessageAddress),
     StopVoice(MessageAddress),
     GoToReply(MessageAddress),
@@ -1143,6 +1144,9 @@ impl Widget<app::Message, Theme, Renderer> for History<'_> {
             viewport,
         );
         shell.merge(history, |message| match message {
+            HistoryEvent::ToggleReaction(address, kind) => {
+                app::Message::ToggleReaction(address, kind)
+            }
             HistoryEvent::RevealSpoilers(address) => app::Message::RevealSpoilers(address),
             HistoryEvent::OpenMedia(address) => app::Message::OpenMedia(address),
             HistoryEvent::StopVoice(address) => app::Message::StopVoice(address),
@@ -1310,6 +1314,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         };
         let mut prepared = Tree::empty();
         prepared.state = tree::State::new(4_i64);
@@ -1374,6 +1379,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         };
         let mut app = app::visual_fixture(
             crate::config::ColorScheme::Light,
@@ -1570,6 +1576,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         }
     }
 
@@ -1738,6 +1745,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         });
         let mut column: Element<'_, HistoryEvent> = Column::from_vec(
             messages
@@ -1863,6 +1871,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         });
         let thumbnail = |height| {
             container(container(iced::widget::column![

@@ -161,15 +161,71 @@ pub(in crate::ui) fn attachment_review<'a>(
 
 pub(in crate::ui) fn message_menu(
     menu: app::MessageMenu,
+    chat_id: Option<i64>,
+    reaction_menu: Option<&app::ReactionMenu>,
+    reaction_pending: bool,
     can_reply: bool,
     can_forward: bool,
     can_change: bool,
-) -> Element<'static, app::Message> {
+) -> Element<'_, app::Message> {
     responsive(move |available| {
+        if let (Some(chat_id), Some(reaction_menu)) = (chat_id, reaction_menu) {
+            let mut panel = column![].spacing(4);
+            match reaction_menu.choices.as_ref() {
+                Some(Ok(choices)) if choices.is_empty() => {
+                    panel = panel.push(text("No available reactions").size(ty::CAPTION));
+                }
+                Some(Ok(choices)) => {
+                    for choices in choices.chunks(5) {
+                        let mut cells = row![].spacing(2);
+                        for kind in choices {
+                            cells = cells.push(
+                                button(text(kind.glyph()).size(19))
+                                    .padding(4)
+                                    .style(appearance::toolbar_action)
+                                    .on_press_maybe((!reaction_pending).then(|| {
+                                        app::Message::ToggleReaction(
+                                            crate::domain::MessageAddress {
+                                                chat_id,
+                                                message_id: menu.message_id,
+                                            },
+                                            kind.clone(),
+                                        )
+                                    })),
+                            );
+                        }
+                        panel = panel.push(cells);
+                    }
+                }
+                Some(Err(error)) => panel = panel.push(text(error).size(ty::CAPTION)),
+                None => panel = panel.push(text("Loading reactions…").size(ty::CAPTION)),
+            }
+            let rows = reaction_menu
+                .choices
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map_or(1, |choices| choices.len().div_ceil(5).max(1));
+            let height = (34.0 * rows as f32 + 2.0 * m::MENU_PADDING)
+                .min((available.height - 16.0).max(1.0))
+                .min(250.0);
+            return pin(opaque(
+                container(iced::widget::scrollable(panel))
+                    .width(m::MENU_WIDTH)
+                    .height(height)
+                    .padding(m::MENU_PADDING)
+                    .style(appearance::popup),
+            ))
+            .position(menu_position(menu.position, available, height))
+            .into();
+        }
         let mut actions = column![
             menu_button(
                 "Reply",
                 can_reply.then_some(app::Message::SelectReply(menu.message_id))
+            ),
+            menu_button(
+                "React",
+                (!reaction_pending).then_some(app::Message::OpenReactionMenu)
             ),
             menu_button(
                 "Forward",
@@ -177,7 +233,7 @@ pub(in crate::ui) fn message_menu(
             ),
         ]
         .spacing(m::MENU_SPACING);
-        let mut item_count = 2;
+        let mut item_count = 3;
         let mut separator = 0.0;
         if menu.actions.can_edit {
             actions = actions.push(menu_button(

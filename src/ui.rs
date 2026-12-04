@@ -82,6 +82,10 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 .padding(m::ACTION_PADDING),
             );
         }
+        if let Some(error) = state.reaction_error() {
+            conversation =
+                conversation.push(text(error).size(13).style(theme::appearance::error_text));
+        }
         if state.composer_visible() || state.forward_selection().is_some() {
             conversation = conversation.push(composer::view(state, inset));
         } else if state.open_chat_id().is_some() {
@@ -150,6 +154,9 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
             )
             .push(overlay::message_menu(
                 menu,
+                state.open_chat_id(),
+                state.reaction_menu(),
+                state.reaction_pending(),
                 !state.is_editing(),
                 !state.forward_pending(),
                 !state.is_editing() && !state.mutation_pending(),
