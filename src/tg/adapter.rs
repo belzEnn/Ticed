@@ -103,6 +103,11 @@ enum BackendCommand {
         cancel: watch::Receiver<()>,
     },
     LoadChatPage(ChatPageQuery),
+    LoadStickerPacks(u64),
+    LoadStickerPack {
+        set_id: i64,
+        request_id: u64,
+    },
     LoadMediaPreview {
         chat_id: Option<i64>,
         request_id: u64,
@@ -469,6 +474,23 @@ impl Adapter {
             text,
         })
         .await
+    }
+
+    pub(crate) async fn load_sticker_packs(
+        &self,
+        request_id: u64,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadStickerPacks(request_id))
+            .await
+    }
+
+    pub(crate) async fn load_sticker_pack(
+        &self,
+        set_id: i64,
+        request_id: u64,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadStickerPack { set_id, request_id })
+            .await
     }
 
     /// Queues a thumbnail request for the active chat.
@@ -845,6 +867,24 @@ async fn run_supervisor(
                         load_chat_page(query, client_id, account_user_id),
                     ));
                 }
+                Some(BackendCommand::LoadStickerPacks(request_id)) => {
+                    background_requests.spawn(async move {
+                        let result = tokio::time::timeout(HISTORY_TIMEOUT,
+                            tdlib_rs::functions::get_installed_sticker_sets(tdlib_rs::enums::StickerType::Regular, client_id)
+                        ).await.ok().and_then(Result::ok).map(mapping::sticker_packs)
+                        .ok_or("Couldn't load installed sticker packs.");
+                        BackendEvent::StickerPacks { request_id, result }
+                    });
+                }
+                Some(BackendCommand::LoadStickerPack { set_id, request_id }) => {
+                    background_requests.spawn(async move {
+                        let result = tokio::time::timeout(HISTORY_TIMEOUT,
+                            tdlib_rs::functions::get_sticker_set(set_id, client_id)
+                        ).await.ok().and_then(Result::ok).map(mapping::stickers)
+                        .ok_or("Couldn't load this sticker pack.");
+                        BackendEvent::StickerPackLoaded { request_id, result }
+                    });
+                }
                 Some(BackendCommand::ResolveLink { request_id, url, mut cancel }) => {
                     if cancel.has_changed().is_ok() {
                         background_requests.spawn(async move {
@@ -1038,7 +1078,11 @@ async fn run_supervisor(
                             }).await;
                             continue;
                         }
-                        let content = mapping::outgoing_content(outgoing.text, outgoing.document.as_ref(), outgoing.photo_dimensions);
+                        let content = if let Some(sticker) = outgoing.sticker {
+                            mapping::input_sticker(sticker)
+                        } else {
+                            mapping::outgoing_content(outgoing.text, outgoing.document.as_ref(), outgoing.photo_dimensions)
+                        };
                         let submission_key = (chat_id, message_id);
                         if let Some(document) = outgoing.document.filter(LocalAttachment::is_staged) {
                             // Hold the path even if shutdown interrupts the TDLib request.
@@ -2089,6 +2133,7 @@ async fn refresh_send_permissions(
                     text: allowed,
                     documents: allowed,
                     photos: allowed,
+                    stickers: allowed,
                 }
             }
             enums::ChatType::BasicGroup(peer) => {

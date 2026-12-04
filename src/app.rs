@@ -23,14 +23,16 @@ use crate::{
         LocalAttachment, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels,
         MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
         MessageActions, MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage,
-        ReactionKind, SearchPage, SearchRequest, SearchScope, SendPermissions, TextStyle,
-        VIDEO_PREVIEW_FPS, VideoControls, VideoPreviewSource, VideoTimeline, VideoUpdate,
+        ReactionKind, SearchPage, SearchRequest, SearchScope, SendPermissions, StickerChoice,
+        StickerPack, TextStyle, VIDEO_PREVIEW_FPS, VideoControls, VideoPreviewSource,
+        VideoTimeline, VideoUpdate,
     },
     tg::{Adapter, AdapterCommandError},
 };
 
 const NOTIFICATION_DELIVERY_LIMIT: usize = 4;
 const MEDIA_REQUEST_LIMIT: usize = 2;
+const STICKER_PREVIEW_LIMIT: usize = 32;
 const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(1000 / VIDEO_PREVIEW_FPS as u64);
 const REPLY_LOOKUP_BATCH_SIZE: usize = 4;
 const CHAT_PAGE_SIZE: usize = 50;
@@ -118,6 +120,8 @@ pub(crate) struct State {
     delete_confirmation: Option<DeleteConfirmation>,
     pending_mutation: Option<PendingMutation>,
     drafts: Drafts,
+    sticker_picker: Option<StickerPicker>,
+    sticker_media: VisibleMedia,
     reaction_menu: Option<ReactionMenu>,
     pending_reaction: Option<PendingMutation>,
     reaction_error: Option<String>,
@@ -192,6 +196,15 @@ pub(crate) struct EmojiPicker {
     pub query: String,
     pub active: Option<usize>,
     pub opened: Instant,
+}
+
+/// Request state for the installed sticker selector.
+#[derive(Default)]
+pub(crate) struct StickerPicker {
+    pub packs: Option<Result<Box<[StickerPack]>, &'static str>>,
+    pub selected: Option<i64>,
+    pub stickers: Option<Result<Box<[StickerChoice]>, &'static str>>,
+    request_id: u64,
 }
 
 struct SidebarDrag {
@@ -301,6 +314,7 @@ pub(crate) struct ChatListViewport {
 enum VisibleImageScope {
     History(i64),
     ChatAvatars,
+    Stickers,
 }
 
 impl VisibleImageScope {
@@ -308,6 +322,7 @@ impl VisibleImageScope {
         match self {
             Self::History(_) => &mut state.media,
             Self::ChatAvatars => &mut state.avatars,
+            Self::Stickers => &mut state.sticker_media,
         }
     }
 }
@@ -448,6 +463,16 @@ pub(crate) enum Message {
     CloseAccountMenu,
     ToggleReduceMotion,
     ToggleEmoji,
+    ShowEmojiTab,
+    ShowStickersTab,
+    SelectStickerPack(i64),
+    StickersVisible {
+        set_id: i64,
+        start: usize,
+        end: usize,
+    },
+    SendSticker(i32),
+    StickerRequestFailed(u64),
     CloseEmoji,
     EmojiSearchChanged(String),
     SelectEmojiCategory(EmojiCategory),
@@ -707,6 +732,8 @@ pub(crate) fn boot(
         delete_confirmation: None,
         pending_mutation: None,
         drafts: Drafts::default(),
+        sticker_picker: None,
+        sticker_media: VisibleMedia::default(),
         reaction_menu: None,
         pending_reaction: None,
         reaction_error: None,
@@ -920,6 +947,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return update(state, Message::CloseEmoji);
             }
             if state.emoji_available() {
+                state.sticker_picker = None;
+                state.sticker_media.reset();
                 state.message_menu = None;
                 state.account_menu = false;
                 state.emoji_picker = Some(EmojiPicker {
@@ -936,8 +965,159 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::CloseEmoji => {
+            state.sticker_picker = None;
+            state.sticker_media.reset();
             state.emoji_picker = None;
             return focus_conversation(state);
+        }
+        Message::ShowEmojiTab => {
+            state.sticker_picker = None;
+            state.sticker_media.reset();
+            return iced::widget::operation::focus("emoji-search");
+        }
+        Message::ShowStickersTab
+        | Message::BackendEvent(BackendEvent::InstalledStickersChanged) => {
+            let recovering = matches!(message, Message::ShowStickersTab);
+            if state.emoji_picker.is_some()
+                && state.can_send_stickers()
+                && (recovering || state.sticker_picker.is_some())
+            {
+                let request_id = state.action_request_id();
+                state.sticker_media.reset();
+                state.sticker_picker = Some(StickerPicker {
+                    request_id,
+                    ..StickerPicker::default()
+                });
+                let backend = state.backend.clone();
+                return Task::perform(
+                    async move { backend.load_sticker_packs(request_id).await },
+                    move |result| {
+                        if result.is_err() {
+                            Message::StickerRequestFailed(request_id)
+                        } else {
+                            Message::DraftCommandQueued
+                        }
+                    },
+                );
+            }
+        }
+        Message::BackendEvent(BackendEvent::StickerPacks { request_id, result }) => {
+            if let Some(picker) = &mut state.sticker_picker
+                && picker.request_id == request_id
+            {
+                let first = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|packs| packs.first())
+                    .map(|pack| pack.id);
+                picker.packs = Some(result);
+                if let Some(first) = first {
+                    return update(state, Message::SelectStickerPack(first));
+                }
+            }
+        }
+        Message::SelectStickerPack(set_id) => {
+            let request_id = state.action_request_id();
+            if let Some(picker) = &mut state.sticker_picker
+                && picker.packs.as_ref().is_some_and(|result| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|packs| packs.iter().any(|pack| pack.id == set_id))
+                })
+            {
+                picker.request_id = request_id;
+                picker.selected = Some(set_id);
+                picker.stickers = None;
+                state.sticker_media.reset();
+                let backend = state.backend.clone();
+                return Task::batch([
+                    iced::widget::operation::snap_to(
+                        "sticker-grid",
+                        iced::widget::scrollable::RelativeOffset::START,
+                    ),
+                    Task::perform(
+                        async move { backend.load_sticker_pack(set_id, request_id).await },
+                        move |result| {
+                            if result.is_err() {
+                                Message::StickerRequestFailed(request_id)
+                            } else {
+                                Message::DraftCommandQueued
+                            }
+                        },
+                    ),
+                ]);
+            }
+        }
+        Message::BackendEvent(BackendEvent::StickerPackLoaded { request_id, result }) => {
+            if let Some(picker) = &mut state.sticker_picker
+                && picker.request_id == request_id
+            {
+                picker.stickers = Some(result);
+                if let Some(set_id) = picker.selected {
+                    return update(
+                        state,
+                        Message::StickersVisible {
+                            set_id,
+                            start: 0,
+                            end: 20,
+                        },
+                    );
+                }
+            }
+        }
+        Message::StickerRequestFailed(request_id) => {
+            if let Some(picker) = &mut state.sticker_picker
+                && picker.request_id == request_id
+            {
+                if picker.selected.is_some() {
+                    picker.stickers = Some(Err("Couldn't load this sticker pack."));
+                } else {
+                    picker.packs = Some(Err("Couldn't load installed sticker packs."));
+                }
+            }
+        }
+        Message::StickersVisible { set_id, start, end } => {
+            if let Some(stickers) = state
+                .sticker_picker
+                .as_ref()
+                .filter(|picker| picker.selected == Some(set_id))
+                .and_then(|picker| picker.stickers.as_ref())
+                .and_then(|result| result.as_ref().ok())
+            {
+                let cache = &mut state.sticker_media;
+                cache.wanted = stickers
+                    .iter()
+                    .take(end)
+                    .skip(start)
+                    .filter_map(|sticker| sticker.preview.clone())
+                    .take(STICKER_PREVIEW_LIMIT)
+                    .collect();
+                cache
+                    .images
+                    .retain(|source, _| cache.wanted.contains(source));
+                return request_visible_images(state, VisibleImageScope::Stickers);
+            }
+        }
+        Message::SendSticker(file_id) => {
+            if state.can_send_stickers()
+                && let Some(chat_id) = state.open_chat_id
+                && let Some(sticker) = state
+                    .sticker_picker
+                    .as_ref()
+                    .and_then(|picker| picker.stickers.as_ref())
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|stickers| stickers.iter().find(|sticker| sticker.file_id == file_id))
+                    .cloned()
+            {
+                if state.pending_sends.len() >= MAX_PENDING_SENDS {
+                    state.send_error = Some("Wait for earlier messages to finish sending.".into());
+                    return Task::none();
+                }
+                state.sticker_picker = None;
+                state.sticker_media.reset();
+                state.emoji_picker = None;
+                return send_composer_media(state, chat_id, sticker);
+            }
         }
         Message::EmojiSearchChanged(query) => {
             if let Some(picker) = &mut state.emoji_picker {
@@ -2885,25 +3065,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state
                 .pending_sends
                 .extend(message_ids.iter().map(|&id| (id, reply_to)));
-            let reload_history = state.has_newer_messages;
-            if reload_history {
-                let selected = history_pin_ids(state);
-                state.history_pins.retain(|pin| selected.contains(&pin.id));
-                for message in std::mem::take(&mut state.messages) {
-                    if state.pending_sends.contains_key(&message.id) {
-                        state.messages.push(message);
-                    } else if selected.contains(&message.id) {
-                        state.history_pins.push(message);
-                    }
-                }
-                state.history_loading = true;
-                state.history_error = None;
-                state.has_older_messages = false;
-                state.has_newer_messages = false;
-                state.history_request = None;
-                state.history_failed = None;
-            }
-            state.history_viewport = None;
+            let reload_history = prepare_history_for_send(state);
             let mut outgoing = Vec::with_capacity(count);
             let mut attachments = std::mem::take(&mut state.attachments).into_iter();
             let mut text = if has_attachments && text.trim().is_empty() {
@@ -2968,6 +3130,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     text: std::mem::take(&mut text),
                     document,
                     photo_dimensions,
+                    sticker: None,
                 });
             }
             state.history_highlight = None;
@@ -3025,6 +3188,107 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AuthorizationCommandSent(..) => {}
     }
     Task::none()
+}
+
+fn prepare_history_for_send(state: &mut State) -> bool {
+    let reload_history = state.has_newer_messages;
+    if reload_history {
+        let selected = history_pin_ids(state);
+        state.history_pins.retain(|pin| selected.contains(&pin.id));
+        for message in std::mem::take(&mut state.messages) {
+            if state.pending_sends.contains_key(&message.id) {
+                state.messages.push(message);
+            } else if selected.contains(&message.id) {
+                state.history_pins.push(message);
+            }
+        }
+        state.history_loading = true;
+        state.history_error = None;
+        state.has_older_messages = false;
+        state.has_newer_messages = false;
+        state.history_request = None;
+        state.history_failed = None;
+    }
+    state.history_viewport = None;
+    reload_history
+}
+
+fn send_composer_media(state: &mut State, chat_id: i64, sticker: StickerChoice) -> Task<Message> {
+    let id = state.next_temporary_message_id;
+    state.next_temporary_message_id -= 1;
+    let reply = state.reply_message().map(|original| {
+        Box::new(MessageReply {
+            chat_id,
+            message_id: original.id,
+            quote: None,
+            preview: Some(original.reply_preview()),
+        })
+    });
+    let reply_to = reply.as_ref().map(|reply| reply.message_id);
+    state.reply_to = None;
+    state.pending_sends.insert(id, reply_to);
+    let reload_history = prepare_history_for_send(state);
+    insert_live_message(
+        state,
+        ChatMessage {
+            id,
+            date: current_unix_timestamp(),
+            sender_name: "You".into(),
+            sender_id: None,
+            text: String::new(),
+            text_runs: Box::default(),
+            links: Box::default(),
+            is_outgoing: true,
+            send_status: crate::domain::SendStatus::Sending,
+            can_reference: false,
+            is_text: false,
+            media: Some(MediaPreview {
+                kind: crate::domain::MediaKind::Sticker,
+                width: sticker.width.max(1) as u32,
+                height: sticker.height.max(1) as u32,
+                hidden: false,
+                caption_above: false,
+                source: sticker.preview.clone(),
+                video: None,
+                viewer: None,
+                document: None,
+            }),
+            media_protected: false,
+            can_save: true,
+            is_edited: false,
+            spoilers_revealed: false,
+            reply,
+            forwarded_from: None,
+            reactions: Box::default(),
+        },
+    );
+    state.send_error = None;
+    state.history_highlight = None;
+    state.history_end_revision = state.history_end_revision.wrapping_add(1);
+    let backend = state.backend.clone();
+    Task::perform(
+        async move {
+            backend
+                .send_messages(
+                    chat_id,
+                    vec![OutgoingMessage {
+                        local_id: id,
+                        text: String::new(),
+                        document: None,
+                        photo_dimensions: None,
+                        sticker: Some(sticker),
+                    }],
+                    reply_to,
+                )
+                .await
+        },
+        move |result| Message::SendMessageCommandSent {
+            chat_id,
+            message_ids: vec![id],
+            reload_history,
+            result,
+        },
+    )
 }
 
 fn clear_attachments(state: &mut State) {
@@ -3981,6 +4245,8 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         state.send_permissions = SendPermissions::default();
         state.text_permission_known = false;
         state.emoji_picker = None;
+        state.sticker_picker = None;
+        state.sticker_media.reset();
         state.ime_preedit = false;
         state.history_read = HistoryRead::default();
         state.edit = None;
@@ -4414,6 +4680,9 @@ fn request_visible_images(state: &mut State, scope: VisibleImageScope) -> Task<M
                             .load_media_preview(chat_id, request_id, source)
                             .await
                     }
+                    VisibleImageScope::Stickers => {
+                        backend.load_chat_avatar(request_id, source).await
+                    }
                     VisibleImageScope::ChatAvatars => {
                         backend.load_chat_avatar(request_id, source).await
                     }
@@ -4430,7 +4699,9 @@ fn finish_media_request(
     request_id: u64,
     pixels: Option<MediaPixels>,
 ) -> Task<Message> {
-    let scope = if state.avatars.pending.contains_key(&request_id) {
+    let scope = if state.sticker_media.pending.contains_key(&request_id) {
+        VisibleImageScope::Stickers
+    } else if state.avatars.pending.contains_key(&request_id) {
         VisibleImageScope::ChatAvatars
     } else if let Some(chat_id) = state.open_chat_id {
         VisibleImageScope::History(chat_id)
@@ -5066,6 +5337,21 @@ impl State {
         self.emoji_picker.as_ref()
     }
 
+    pub(crate) fn can_send_stickers(&self) -> bool {
+        self.open_chat_id.is_some() && self.send_permissions.stickers && !self.is_editing()
+    }
+
+    pub(crate) fn sticker_picker(&self) -> Option<&StickerPicker> {
+        self.sticker_picker.as_ref()
+    }
+
+    pub(crate) fn sticker_preview(&self, source: &MediaSource) -> Option<&image::Handle> {
+        self.sticker_media
+            .images
+            .get(source)
+            .and_then(Option::as_ref)
+    }
+
     pub(crate) fn recent_emojis(&self) -> &[&'static str] {
         &self.recent_emojis
     }
@@ -5440,6 +5726,7 @@ pub(crate) fn visual_fixture(
         text: true,
         documents: true,
         photos: true,
+        stickers: true,
     };
     state.text_permission_known = true;
     state.reference_timestamp = messages

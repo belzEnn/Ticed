@@ -45,3 +45,8 @@ pause and seek controls.
 Install `mpv` and make it available on `PATH` for voice messages. Select
 **Play** to listen in the conversation. Click the message again to stop
 playback or cancel the download.
+
+The emoji picker displays a subset of Google's Noto 3D emoji PNGs
+from revision [e20cbc2](https://github.com/googlefonts/noto-emoji/tree/e20cbc2/3D/png/72),
+resampled to 36 px and stored as RGBA. See the
+[upstream notice](src/ui/components/noto-3d-emoji.LICENSE).

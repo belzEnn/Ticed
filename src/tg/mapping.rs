@@ -192,11 +192,13 @@ pub(super) fn group_send_permissions(
         text: allowed,
         documents: allowed,
         photos: allowed,
+        stickers: allowed,
     };
     let member = |permissions: &tdlib_rs::types::ChatPermissions| SendPermissions {
         text: permissions.can_send_basic_messages,
         documents: permissions.can_send_documents,
         photos: permissions.can_send_photos,
+        stickers: permissions.can_send_other_messages,
     };
     match status {
         ChatMemberStatus::Creator(owner) => unrestricted(owner.is_member || is_channel),
@@ -283,6 +285,60 @@ pub(super) fn input_text_content(
         },
         link_preview_options: None,
         clear_draft,
+    })
+}
+
+pub(super) fn sticker_packs(
+    sets: tdlib_rs::enums::StickerSets,
+) -> Box<[crate::domain::StickerPack]> {
+    let tdlib_rs::enums::StickerSets::StickerSets(sets) = sets;
+    sets.sets
+        .into_iter()
+        .map(|set| crate::domain::StickerPack {
+            id: set.id,
+            title: set.title.into_boxed_str(),
+        })
+        .collect()
+}
+
+pub(super) fn stickers(set: tdlib_rs::enums::StickerSet) -> Box<[crate::domain::StickerChoice]> {
+    let tdlib_rs::enums::StickerSet::StickerSet(set) = set;
+    set.stickers
+        .into_iter()
+        .filter(|sticker| sticker.sticker.id > 0)
+        .map(|sticker| {
+            let preview = sticker_preview(&sticker);
+            crate::domain::StickerChoice {
+                file_id: sticker.sticker.id,
+                width: sticker.width,
+                height: sticker.height,
+                emoji: sticker.emoji.into_boxed_str(),
+                preview,
+            }
+        })
+        .collect()
+}
+
+fn sticker_preview(sticker: &tdlib_rs::types::Sticker) -> Option<MediaSource> {
+    static_thumbnail(sticker.thumbnail.as_ref()).or_else(|| {
+        matches!(sticker.format, tdlib_rs::enums::StickerFormat::Webp)
+            .then(|| thumbnail_file(&sticker.sticker, MediaFormat::Webp))
+            .flatten()
+    })
+}
+
+pub(super) fn input_sticker(
+    sticker: crate::domain::StickerChoice,
+) -> tdlib_rs::enums::InputMessageContent {
+    use tdlib_rs::{enums, types};
+    enums::InputMessageContent::InputMessageSticker(types::InputMessageSticker {
+        sticker: enums::InputFile::Id(types::InputFileId {
+            id: sticker.file_id,
+        }),
+        thumbnail: None,
+        width: sticker.width,
+        height: sticker.height,
+        emoji: sticker.emoji.into(),
     })
 }
 
@@ -629,7 +685,7 @@ fn display_content(content: MessageContent, media_protected: bool) -> MessageBod
         MessageContent::MessageSticker(message) => {
             let sticker = message.sticker;
             let source = (!media_protected)
-                .then(|| static_thumbnail(sticker.thumbnail.as_ref()))
+                .then(|| sticker_preview(&sticker))
                 .flatten();
             (
                 FormattedText::default(),
@@ -1036,6 +1092,11 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
         }),
         Update::ChatAvailableReactions(update) => {
             Some(BackendEvent::ChatReactionChoicesChanged(update.chat_id))
+        }
+        Update::InstalledStickerSets(update)
+            if update.sticker_type == tdlib_rs::enums::StickerType::Regular =>
+        {
+            Some(BackendEvent::InstalledStickersChanged)
         }
         Update::MessageInteractionInfo(update) => Some(BackendEvent::MessageReactionsChanged {
             address: MessageAddress {

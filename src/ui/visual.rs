@@ -782,6 +782,7 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
                                 text: true,
                                 documents: true,
                                 photos: true,
+                                stickers: true,
                             },
                         }),
                     ));
