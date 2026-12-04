@@ -48,10 +48,16 @@ async fn main() -> anyhow::Result<()> {
     let credentials = config
         .api_credentials()
         .context("invalid Telegram API credentials")?;
+    let draft_store = app::DraftStore::start(data_dir.join(if config.use_test_dc() {
+        "drafts-test"
+    } else {
+        "drafts"
+    }))
+    .context("failed to start the draft journal")?;
     let backend = tg::Adapter::new(config.use_test_dc(), credentials, data_dir)
         .context("failed to start Telegram backend")?;
 
-    let result = ui::run(backend, config.color_scheme());
+    let result = ui::run(backend, config.color_scheme(), draft_store);
     domain::flush_clipboard_cleanup();
     result?;
     Ok(())

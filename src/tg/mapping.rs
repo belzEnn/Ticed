@@ -248,6 +248,30 @@ pub(super) fn input_reply(message_id: i64) -> tdlib_rs::enums::InputMessageReply
     })
 }
 
+pub(super) fn remote_draft(
+    draft: Option<tdlib_rs::types::DraftMessage>,
+) -> Option<crate::domain::ChatDraft> {
+    let draft = draft?;
+    let tdlib_rs::enums::InputMessageContent::InputMessageText(content) = draft.input_message_text
+    else {
+        return None;
+    };
+    Some(crate::domain::ChatDraft {
+        text: content.text.text,
+        date: draft.date,
+    })
+}
+
+pub(super) fn td_draft(text: String, date: i32) -> Option<tdlib_rs::types::DraftMessage> {
+    (!text.is_empty()).then(|| tdlib_rs::types::DraftMessage {
+        date,
+        input_message_text: input_text_content(text, false),
+        reply_to: None,
+        effect_id: 0,
+        suggested_post_info: None,
+    })
+}
+
 pub(super) fn input_text_content(
     text: String,
     clear_draft: bool,
@@ -270,7 +294,7 @@ pub(super) fn outgoing_content(
     use tdlib_rs::{enums, types};
 
     let Some(document) = document else {
-        return input_text_content(text, true);
+        return input_text_content(text, false);
     };
     let file = enums::InputFile::Local(types::InputFileLocal {
         path: document.path().into(),

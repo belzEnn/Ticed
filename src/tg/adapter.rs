@@ -142,6 +142,15 @@ enum BackendCommand {
         messages: Vec<OutgoingMessage>,
         reply_to: Option<i64>,
     },
+    ReadDraft {
+        chat_id: i64,
+        request: u64,
+    },
+    SyncDraft {
+        chat_id: i64,
+        revision: u64,
+        text: String,
+    },
     ResolveReplies {
         chat_id: i64,
         message_ids: Vec<i64>,
@@ -439,6 +448,29 @@ impl Adapter {
         .await
     }
 
+    pub(crate) async fn read_draft(
+        &self,
+        chat_id: i64,
+        request: u64,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::ReadDraft { chat_id, request })
+            .await
+    }
+
+    pub(crate) async fn sync_draft(
+        &self,
+        chat_id: i64,
+        revision: u64,
+        text: String,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::SyncDraft {
+            chat_id,
+            revision,
+            text,
+        })
+        .await
+    }
+
     /// Queues a thumbnail request for the active chat.
     pub(crate) async fn load_media_preview(
         &self,
@@ -678,6 +710,7 @@ async fn run_supervisor(
     let mut open_chat_id = None;
     let mut open_chat_type = None;
     let mut pending_message_ids = HashMap::new();
+    let mut draft_revisions = std::collections::VecDeque::new();
     let mut pending_forward = None;
     let mut background_requests = JoinSet::new();
     let mut notification_lookups = JoinSet::new();
@@ -804,6 +837,9 @@ async fn run_supervisor(
                             INITIALIZATION_TIMEOUT, tdlib_rs::functions::get_me(client_id),
                         ).await.ok().and_then(Result::ok).map(mapping::user_id);
                     }
+                    if let Some(id) = account_user_id {
+                        let _ = events.send(BackendEvent::AccountIdentified(id)).await;
+                    }
                     active_chat_list = query.list;
                     chat_page_job = Some(background_requests.spawn(
                         load_chat_page(query, client_id, account_user_id),
@@ -851,7 +887,6 @@ async fn run_supervisor(
                             let _ = tokio::time::timeout(
                                 INITIALIZATION_TIMEOUT, tdlib_rs::functions::close_chat(previous, client_id),
                             ).await;
-                            pending_message_ids.clear();
                         }
                         let opened = tokio::time::timeout(
                             INITIALIZATION_TIMEOUT, tdlib_rs::functions::open_chat(chat_id, client_id),
@@ -997,7 +1032,7 @@ async fn run_supervisor(
                 Some(BackendCommand::SendMessages { chat_id, messages, reply_to }) => {
                     for outgoing in messages {
                         let message_id = outgoing.local_id;
-                        if open_chat_id == Some(chat_id) && pending_message_ids.len() >= MAX_PENDING_SENDS {
+                        if pending_message_ids.len() >= MAX_PENDING_SENDS {
                             let _ = events.send(BackendEvent::MessageSendRejected {
                                 chat_id, message_id, reason: crate::domain::SendFailure::QueueFull,
                             }).await;
@@ -1020,10 +1055,8 @@ async fn run_supervisor(
                                     if let Some(staged) = staged {
                                         staged_uploads.insert(key, staged);
                                     }
-                                    if open_chat_id == Some(chat_id) {
-                                        pending_message_ids.insert(key, message_id);
-                                    }
-                                } else if open_chat_id == Some(chat_id) {
+                                    pending_message_ids.insert(key, message_id);
+                                } else {
                                     let old_message_id = message.id;
                                     let message = map_message(message, client_id).await;
                                     let _ = events.send(BackendEvent::MessageSendResolved {
@@ -1041,6 +1074,29 @@ async fn run_supervisor(
                             }
                         }
                     }
+                }
+                Some(BackendCommand::ReadDraft { chat_id, request }) => {
+                    background_requests.spawn(async move {
+                        let draft = tokio::time::timeout(HISTORY_TIMEOUT, tdlib_rs::functions::get_chat(chat_id, client_id))
+                            .await.ok().and_then(Result::ok)
+                            .and_then(|tdlib_rs::enums::Chat::Chat(chat)| mapping::remote_draft(chat.draft_message));
+                        BackendEvent::ChatDraft { chat_id, request: Some(request), draft }
+                    });
+                }
+                Some(BackendCommand::SyncDraft { chat_id, revision, text }) => {
+                    if let Some(index) = draft_revisions.iter().position(|&(id, _)| id == chat_id) {
+                        if draft_revisions[index].1 > revision {
+                            continue;
+                        }
+                        draft_revisions.remove(index);
+                    }
+                    draft_revisions.push_front((chat_id, revision));
+                    draft_revisions.truncate(150);
+                    let date = (revision / 1000).min(i32::MAX as u64) as i32;
+                    let accepted = tokio::time::timeout(INITIALIZATION_TIMEOUT,
+                        tdlib_rs::functions::set_chat_draft_message(chat_id, None, mapping::td_draft(text, date), client_id),
+                    ).await.is_ok_and(|result| result.is_ok());
+                    let _ = events.send(BackendEvent::DraftSynced { chat_id, revision, accepted }).await;
                 }
                 Some(BackendCommand::ResolveReplies { chat_id, message_ids }) => {
                     background_requests.spawn(resolve_replies(chat_id, message_ids, client_id));
@@ -1098,6 +1154,7 @@ async fn run_supervisor(
                             open_chat_id = None;
                             open_chat_type = None;
                             pending_message_ids.clear();
+                            draft_revisions.clear();
                             staged_uploads.clear();
                             pending_forward = None;
                         }
@@ -1171,6 +1228,10 @@ async fn run_supervisor(
                         }
                     }
                     match update {
+                        tdlib_rs::enums::Update::ChatDraftMessage(update) if open_chat_id == Some(update.chat_id) => {
+                            let _ = events.send(BackendEvent::ChatDraft { chat_id: update.chat_id, request: None,
+                                draft: mapping::remote_draft(update.draft_message) }).await;
+                        }
                         tdlib_rs::enums::Update::NewMessage(update) => {
                             let chat_id = update.message.chat_id;
                             if cfg!(target_os = "linux")
@@ -1199,7 +1260,7 @@ async fn run_supervisor(
                             let key = (chat_id, old_message_id);
                             staged_uploads.remove(&key);
                             let local_message_id = pending_message_ids.remove(&key);
-                            if open_chat_id == Some(chat_id) {
+                            if open_chat_id == Some(chat_id) || local_message_id.is_some() {
                                 let message = map_message(update.message, client_id).await;
                                 if events.send(BackendEvent::MessageSendResolved {
                                     chat_id, old_message_id, local_message_id, message: Box::new(message),
@@ -1224,7 +1285,7 @@ async fn run_supervisor(
                                     result: Err("Telegram couldn't forward the message.".into()),
                                     discarded_message: Some(key),
                                 }).await;
-                            } else if open_chat_id == Some(chat_id) {
+                            } else if open_chat_id == Some(chat_id) || local_message_id.is_some() {
                                 let message = map_message(update.message, client_id).await;
                                 if events.send(BackendEvent::MessageSendResolved {
                                     chat_id, old_message_id, local_message_id, message: Box::new(message),
@@ -1279,6 +1340,7 @@ async fn run_supervisor(
                                 open_chat_id = None;
                                 open_chat_type = None;
                                 pending_message_ids.clear();
+                            draft_revisions.clear();
                                 staged_uploads.clear();
                                 pending_forward = None;
                             }

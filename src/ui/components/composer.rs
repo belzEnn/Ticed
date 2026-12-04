@@ -106,6 +106,17 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
     {
         conversation = conversation.push(text(error).style(appearance::error_text));
     }
+    if state.can_restore_draft() {
+        conversation = conversation.push(
+            iced::widget::button("Restore unsent text")
+                .style(appearance::toolbar_action)
+                .on_press(app::Message::RestoreDraft),
+        );
+    }
+    if state.draft_save_failed() {
+        conversation = conversation
+            .push(text("Couldn't save the draft locally.").style(appearance::error_text));
+    }
     if editing {
         conversation = conversation.push(
             row![
