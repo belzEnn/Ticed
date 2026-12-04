@@ -104,6 +104,11 @@ enum BackendCommand {
         cancel: watch::Receiver<()>,
     },
     LoadChatPage(ChatPageQuery),
+    LoadPinned {
+        chat_id: i64,
+        request_id: u64,
+        from: Option<i64>,
+    },
     ChatAction {
         chat_id: i64,
         request_id: u64,
@@ -487,6 +492,20 @@ impl Adapter {
             chat_id,
             revision,
             text,
+        })
+        .await
+    }
+
+    pub(crate) async fn load_pinned(
+        &self,
+        chat_id: i64,
+        request_id: u64,
+        from: Option<i64>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadPinned {
+            chat_id,
+            request_id,
+            from,
         })
         .await
     }
@@ -980,6 +999,9 @@ async fn run_supervisor(
                         load_chat_page(query, client_id, account_user_id),
                     ));
                 }
+                Some(BackendCommand::LoadPinned { chat_id, request_id, from }) => {
+                    background_requests.spawn(load_pinned(chat_id, request_id, from, client_id));
+                }
                 Some(BackendCommand::ChatAction { chat_id, request_id, action }) => {
                     background_requests.spawn(async move {
                         let result = tokio::time::timeout(HISTORY_TIMEOUT,
@@ -1095,6 +1117,7 @@ async fn run_supervisor(
                     if events.send(BackendEvent::ChatSendPermissions { chat_id, permissions }).await.is_err() {
                         break;
                     }
+                    background_requests.spawn(load_pinned(chat_id, request_id, None, client_id));
                     open_history_job = Some(if let Some(location) = location {
                         background_requests.spawn(load_located_history(location, client_id))
                     } else {
@@ -2059,6 +2082,55 @@ async fn resolve_sender_name(sender: mapping::MessageSenderReference, client_id:
     }
 }
 
+async fn load_pinned(
+    chat_id: i64,
+    request_id: u64,
+    from: Option<i64>,
+    client_id: i32,
+) -> BackendEvent {
+    use tdlib_rs::{enums, functions};
+    if let Some(from) = from {
+        let result = tokio::time::timeout(
+            HISTORY_TIMEOUT,
+            functions::search_chat_messages(
+                chat_id,
+                None,
+                String::new(),
+                None,
+                from,
+                0,
+                24,
+                Some(enums::SearchMessagesFilter::Pinned),
+                client_id,
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(mapping::pinned_page)
+        .ok_or("Couldn't load pinned messages.");
+        BackendEvent::PinnedPageLoaded {
+            chat_id,
+            request_id,
+            result,
+        }
+    } else {
+        let message = tokio::time::timeout(
+            HISTORY_TIMEOUT,
+            functions::get_chat_pinned_message(chat_id, client_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|enums::Message::Message(message)| mapping::pinned_entry(message));
+        BackendEvent::PinnedBannerLoaded {
+            chat_id,
+            request_id,
+            message,
+        }
+    }
+}
+
 async fn perform_message_action(
     address: MessageAddress,
     request_id: u64,
@@ -2077,6 +2149,24 @@ async fn perform_message_action(
                     .map(mapping::message_actions)
                     .map_err(|_| "Couldn't load message actions.".into());
             return BackendEvent::MessageActionsLoaded { request_id, result };
+        }
+        MessageAction::Pin(pinned) => {
+            let change = async {
+                if pinned {
+                    tdlib_rs::functions::pin_chat_message(
+                        chat_id, message_id, true, false, client_id,
+                    )
+                    .await
+                } else {
+                    tdlib_rs::functions::unpin_chat_message(chat_id, message_id, client_id).await
+                }
+            };
+            let result = tokio::time::timeout(HISTORY_TIMEOUT, change)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| "Telegram couldn't change the pinned message.".into());
+            return BackendEvent::MessagePinFinished { request_id, result };
         }
         MessageAction::InspectReactions => {
             let result = tokio::time::timeout(HISTORY_TIMEOUT, async {

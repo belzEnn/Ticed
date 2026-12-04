@@ -1315,6 +1315,7 @@ mod tests {
             reply: None,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         };
         let mut prepared = Tree::empty();
         prepared.state = tree::State::new(4_i64);
@@ -1381,6 +1382,7 @@ mod tests {
             reply: None,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         };
         let mut app = app::visual_fixture(
             crate::config::ColorScheme::Light,
@@ -1578,6 +1580,7 @@ mod tests {
             reply: None,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         }
     }
 
@@ -1748,6 +1751,7 @@ mod tests {
             reply: None,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         });
         let mut column: Element<'_, HistoryEvent> = Column::from_vec(
             messages
@@ -1874,6 +1878,7 @@ mod tests {
             reply: None,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         });
         let thumbnail = |height| {
             container(container(iced::widget::column![

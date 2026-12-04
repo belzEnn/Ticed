@@ -696,6 +696,7 @@ fn message(id: i64, sender: &str, content: &str, outgoing: bool) -> ChatMessage 
         reply: None,
         forwarded_from: None,
         reactions: Box::default(),
+        is_pinned: false,
     }
 }
 fn latin_only() -> bool {
