@@ -115,6 +115,12 @@ pub enum BackendEvent {
     },
     /// Metadata for the opened chat, including chats outside the current sidebar.
     OpenChatSummary(ChatSummary),
+    /// Information requested for the open conversation header.
+    PeerDetailsLoaded {
+        address: i64,
+        request_id: u64,
+        result: Result<PeerDetails, &'static str>,
+    },
     /// Identity of the authorized account for account-local preferences.
     AccountIdentified(i64),
     /// A snapshot from TDLib or a change from another Telegram client.
@@ -1202,6 +1208,15 @@ impl ChatKind {
             Self::Channel => "Channel",
         }
     }
+}
+
+/// Display data for a conversation's profile panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerDetails {
+    pub name: String,
+    pub username: Option<String>,
+    pub description: Option<String>,
+    pub avatar_file_id: Option<i32>,
 }
 
 /// The small amount of chat data needed to render one main-list row.

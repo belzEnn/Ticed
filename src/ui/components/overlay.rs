@@ -13,6 +13,66 @@ use iced::{
     },
 };
 
+pub(in crate::ui) fn peer_panel<'a>(
+    state: &'a app::State,
+    panel: &'a app::PeerPanel,
+    chat_id: Option<i64>,
+) -> Element<'a, app::Message> {
+    responsive(move |bounds| {
+        let close = icon_button(
+            Icon::Close,
+            "Close profile (Esc)",
+            32,
+            Some(app::Message::ClosePeerPanel),
+            appearance::toolbar_action,
+        );
+        let mut body = column![
+            row![text("Profile").font(ty::HEADING_FONT).width(Fill), close,]
+                .align_y(iced::Alignment::Center)
+        ]
+        .spacing(12);
+        body = match panel.data.as_ref() {
+            None => body.push(text("Loading profile…")),
+            Some(Err(error)) => body.push(text(*error).style(appearance::error_text)).push(
+                button("Retry")
+                    .style(appearance::toolbar_action)
+                    .on_press_maybe(chat_id.map(app::Message::OpenPeerPanel)),
+            ),
+            Some(Ok(peer)) => {
+                let mut identity = row![].spacing(14).align_y(iced::Alignment::Center);
+                if let Some(handle) = peer.avatar_file_id.and_then(|id| state.peer_avatar(id)) {
+                    identity = identity.push(image(handle.clone()).width(58).height(58));
+                }
+                let mut name = column![text(&peer.name).font(ty::HEADING_FONT).size(19)].spacing(4);
+                if let Some(username) = &peer.username {
+                    name = name.push(text(format!("@{username}")).style(appearance::muted_text));
+                }
+                let mut body = body.push(identity.push(name));
+                if let Some(description) = &peer.description {
+                    body = body.push(text(description));
+                }
+                body
+            }
+        };
+        stack![
+            container(space()).width(Fill).height(Fill).style(|_| {
+                container::Style::default().background(Color::BLACK.scale_alpha(0.4))
+            }),
+            center(opaque(
+                container(scrollable(body))
+                    .width(420.0_f32.min(bounds.width - 24.0))
+                    .max_height(520.0_f32.min(bounds.height - 24.0))
+                    .padding(16)
+                    .style(appearance::popup)
+            )),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    })
+    .into()
+}
+
 pub(in crate::ui) fn attachment_review<'a>(
     state: &'a app::State,
     review: &'a app::AttachmentReview,
