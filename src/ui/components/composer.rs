@@ -7,7 +7,7 @@ use crate::ui::theme::{appearance, metrics as m, typography as ty};
 use iced::{
     Element, Fill,
     keyboard::{Key, key::Named},
-    widget::{button, column, container, row, text, text_editor},
+    widget::{button, column, container, row, scrollable, text, text_editor},
 };
 
 pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Message> {
@@ -16,12 +16,18 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
     let editing_pending = editing && state.mutation_pending();
     let ime_preedit = state.ime_preedit();
     let can_submit = state.composer_can_submit();
+    let can_paste_attachments = state.can_paste_attachments();
+    let attachments = state.attachments();
     let composer = text_editor(state.composer())
         .id(app::CHAT_COMPOSER_ID)
         .size(ty::MESSAGE_SIZE)
         .line_height(ty::MESSAGE_LINE_HEIGHT)
         .style(appearance::composer)
-        .placeholder("Write a message")
+        .placeholder(if editing || attachments.is_empty() {
+            "Write a message"
+        } else {
+            "Add a caption"
+        })
         .padding(m::EDITOR_PADDING)
         .min_height(m::COMPOSER_MIN_HEIGHT)
         .max_height(m::COMPOSER_MAX_HEIGHT)
@@ -41,7 +47,14 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
             } else if matches!(press.modified_key, Key::Named(Named::Escape | Named::Enter)) {
                 None
             } else {
-                text_editor::Binding::from_key_press(press)
+                match text_editor::Binding::from_key_press(press) {
+                    Some(text_editor::Binding::Paste) if can_paste_attachments && !ime_preedit => {
+                        Some(text_editor::Binding::Custom(
+                            app::Message::PasteIntoComposer,
+                        ))
+                    }
+                    binding => binding,
+                }
             }
         });
     let mut conversation = column![];
@@ -125,22 +138,54 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
             .spacing(m::GAP),
         );
     }
-    if state.open_chat_can_send_text() || state.is_editing() {
-        conversation = conversation.push(
+    if !editing && !attachments.is_empty() {
+        let files = column(attachments.iter().enumerate().map(|(index, attachment)| {
             row![
+                text(attachment.name())
+                    .size(ty::CAPTION)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .width(Fill),
                 icon_button(
-                    Icon::Emoji,
-                    "Emoji",
-                    40,
-                    state.emoji_available().then_some(app::Message::ToggleEmoji),
-                    if state.emoji_picker().is_some() {
-                        appearance::active_toolbar_action
-                    } else {
-                        appearance::toolbar_action
-                    }
+                    Icon::Close,
+                    "Remove attachment",
+                    28,
+                    Some(app::Message::RemoveAttachment(index)),
+                    appearance::toolbar_action,
                 ),
-                composer,
-                icon_button(
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(m::GAP)
+            .into()
+        }));
+        conversation = conversation.push(container(scrollable(files)).max_height(112));
+    }
+    if state.composer_visible() {
+        let mut controls = row![icon_button(
+            Icon::Emoji,
+            "Emoji",
+            40,
+            state.emoji_available().then_some(app::Message::ToggleEmoji),
+            if state.emoji_picker().is_some() {
+                appearance::active_toolbar_action
+            } else {
+                appearance::toolbar_action
+            }
+        ),];
+        if state.attachment_button_visible() {
+            controls = controls.push(icon_button(
+                Icon::Attach,
+                "Attach files",
+                40,
+                state
+                    .can_choose_attachments()
+                    .then_some(app::Message::ChooseAttachments),
+                appearance::toolbar_action,
+            ));
+        }
+        conversation = conversation.push(
+            controls
+                .push(composer)
+                .push(icon_button(
                     if editing { Icon::Save } else { Icon::Send },
                     if editing {
                         "Save changes (Enter)"
@@ -149,11 +194,10 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
                     },
                     40,
                     can_submit.then_some(app::Message::Submit),
-                    appearance::primary_action
-                ),
-            ]
-            .spacing(m::GAP)
-            .align_y(iced::alignment::Vertical::Bottom),
+                    appearance::primary_action,
+                ))
+                .spacing(m::GAP)
+                .align_y(iced::alignment::Vertical::Bottom),
         );
     }
     let content = container(conversation.spacing(m::GAP))

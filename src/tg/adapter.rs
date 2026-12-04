@@ -26,11 +26,11 @@ use tracing::{error, info, warn};
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage, ChatPageAnchor,
     ChatPageQuery, ConversationTarget, DeleteScope, DownloadProgress, HistoryEdge, HistoryLocation,
-    HistoryWindow, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MediaFormat,
-    MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageAddress,
-    SearchCursor, SearchPage, SearchRequest, SearchScope, VIDEO_PREVIEW_FPS,
-    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
-    VIEW_PHOTO_MAX_EDGE, VideoControls, VideoPreviewSource, VideoUpdate,
+    HistoryWindow, LocalAttachment, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES,
+    MediaFormat, MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
+    MessageAddress, OutgoingMessage, SearchCursor, SearchPage, SearchRequest, SearchScope,
+    SendPermissions, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES,
+    VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoControls, VideoPreviewSource, VideoUpdate,
 };
 
 use super::{mapping, player};
@@ -137,10 +137,9 @@ enum BackendCommand {
         edge: HistoryEdge,
         request_id: u64,
     },
-    SendText {
+    SendMessages {
         chat_id: i64,
-        message_id: i64,
-        text: String,
+        messages: Vec<OutgoingMessage>,
         reply_to: Option<i64>,
     },
     ResolveReplies {
@@ -237,6 +236,7 @@ impl Adapter {
                 let _ = runtime_result_sender.send(Ok(()));
                 let (reply, result) = runtime.block_on(async {
                     let mut active_client_id = client_id;
+                    let mut staged_uploads = HashMap::new();
                     // Closing the window can interrupt an outstanding network
                     // request or a stalled event consumer.
                     let reply = tokio::select! {
@@ -244,6 +244,7 @@ impl Adapter {
                         request = shutdown_requests.recv() => request,
                         () = run_supervisor(
                             &mut active_client_id,
+                            &mut staged_uploads,
                             use_test_dc,
                             credentials,
                             data_dir,
@@ -255,6 +256,7 @@ impl Adapter {
                         ) => None,
                     };
                     let result = close_tdlib(active_client_id, &mut closed_receiver).await;
+                    drop(staged_uploads);
                     (reply, result)
                 });
                 receiver_running.store(false, Ordering::Release);
@@ -422,18 +424,16 @@ impl Adapter {
         .await
     }
 
-    /// Sends text with an optional reply to a message in the same chat.
-    pub(crate) async fn send_text(
+    /// Queues messages with an optional reply to a message in the same chat.
+    pub(crate) async fn send_messages(
         &self,
         chat_id: i64,
-        message_id: i64,
-        text: String,
+        messages: Vec<OutgoingMessage>,
         reply_to: Option<i64>,
     ) -> Result<(), AdapterCommandError> {
-        self.send_command(BackendCommand::SendText {
+        self.send_command(BackendCommand::SendMessages {
             chat_id,
-            message_id,
-            text,
+            messages,
             reply_to,
         })
         .await
@@ -660,6 +660,7 @@ async fn close_tdlib(
 #[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     active_client_id: &mut i32,
+    staged_uploads: &mut HashMap<(i64, i64), LocalAttachment>,
     use_test_dc: bool,
     credentials: Option<(i32, String)>,
     data_dir: PathBuf,
@@ -874,14 +875,14 @@ async fn run_supervisor(
                         }
                         open_chat_id = Some(chat_id);
                     }
-                    let (peer, allowed, summary) = refresh_text_permission(chat_id, client_id, account_user_id).await;
+                    let (peer, permissions, summary) = refresh_send_permissions(chat_id, client_id, account_user_id).await;
                     open_chat_type = peer;
                     if let Some(summary) = summary
                         && events.send(BackendEvent::OpenChatSummary(summary)).await.is_err()
                     {
                         break;
                     }
-                    if events.send(BackendEvent::ChatTextPermission { chat_id, allowed }).await.is_err() {
+                    if events.send(BackendEvent::ChatSendPermissions { chat_id, permissions }).await.is_err() {
                         break;
                     }
                     open_history_job = Some(if let Some(location) = location {
@@ -993,38 +994,51 @@ async fn run_supervisor(
                     );
                     history_page_job = Some((request_id, job));
                 }
-                Some(BackendCommand::SendText { chat_id, message_id, text, reply_to }) => {
-                    if open_chat_id == Some(chat_id) && pending_message_ids.len() >= MAX_PENDING_SENDS {
-                        let _ = events.send(BackendEvent::MessageSendRejected {
-                            chat_id, message_id, reason: crate::domain::SendFailure::QueueFull,
-                        }).await;
-                        continue;
-                    }
-                    let content = mapping::input_text_content(text, true);
-                    match tdlib_rs::functions::send_message(
-                        chat_id, None, reply_to.map(mapping::input_reply), None, content, client_id,
-                    ).await {
-                        Ok(tdlib_rs::enums::Message::Message(message)) => {
-                            if open_chat_id != Some(chat_id) {
-                                continue;
+                Some(BackendCommand::SendMessages { chat_id, messages, reply_to }) => {
+                    for outgoing in messages {
+                        let message_id = outgoing.local_id;
+                        if open_chat_id == Some(chat_id) && pending_message_ids.len() >= MAX_PENDING_SENDS {
+                            let _ = events.send(BackendEvent::MessageSendRejected {
+                                chat_id, message_id, reason: crate::domain::SendFailure::QueueFull,
+                            }).await;
+                            continue;
+                        }
+                        let content = mapping::outgoing_content(outgoing.text, outgoing.document.as_ref());
+                        let submission_key = (chat_id, message_id);
+                        if let Some(document) = outgoing.document.filter(LocalAttachment::is_staged) {
+                            // Hold the path even if shutdown interrupts the TDLib request.
+                            staged_uploads.insert(submission_key, document);
+                        }
+                        let sent = tdlib_rs::functions::send_message(
+                            chat_id, None, reply_to.map(mapping::input_reply), None, content, client_id,
+                        ).await;
+                        let staged = staged_uploads.remove(&submission_key);
+                        match sent {
+                            Ok(tdlib_rs::enums::Message::Message(message)) => {
+                                if matches!(message.sending_state, Some(tdlib_rs::enums::MessageSendingState::Pending(_))) {
+                                    let key = (chat_id, message.id);
+                                    if let Some(staged) = staged {
+                                        staged_uploads.insert(key, staged);
+                                    }
+                                    if open_chat_id == Some(chat_id) {
+                                        pending_message_ids.insert(key, message_id);
+                                    }
+                                } else if open_chat_id == Some(chat_id) {
+                                    let old_message_id = message.id;
+                                    let message = map_message(message, client_id).await;
+                                    let _ = events.send(BackendEvent::MessageSendResolved {
+                                        chat_id, old_message_id, local_message_id: Some(message_id), message: Box::new(message),
+                                    }).await;
+                                }
                             }
-                            if matches!(message.sending_state, Some(tdlib_rs::enums::MessageSendingState::Pending(_))) {
-                                pending_message_ids.insert((chat_id, message.id), message_id);
-                            } else {
-                                let old_message_id = message.id;
-                                let message = map_message(message, client_id).await;
-                                let _ = events.send(BackendEvent::MessageSendResolved {
-                                    chat_id, old_message_id, local_message_id: Some(message_id), message: Box::new(message),
+                            Err(error) => {
+                                warn!(code = error.code, "Telegram rejected an outgoing message");
+                                let _ = events.send(BackendEvent::MessageSendRejected {
+                                    chat_id,
+                                    message_id,
+                                    reason: mapping::send_failure_reason(&error),
                                 }).await;
                             }
-                        }
-                        Err(error) => {
-                            warn!(code = error.code, "Telegram rejected a text message");
-                            let _ = events.send(BackendEvent::MessageSendRejected {
-                                chat_id,
-                                message_id,
-                                reason: mapping::send_failure_reason(&error),
-                            }).await;
                         }
                     }
                 }
@@ -1084,6 +1098,7 @@ async fn run_supervisor(
                             open_chat_id = None;
                             open_chat_type = None;
                             pending_message_ids.clear();
+                            staged_uploads.clear();
                             pending_forward = None;
                         }
                         if events.send(BackendEvent::AuthorizationChanged(state)).await.is_err() {
@@ -1102,13 +1117,13 @@ async fn run_supervisor(
                         }
                     }
                     if let (Some(chat_id), Some(peer)) = (open_chat_id, &open_chat_type)
-                        && mapping::text_permission_changed(&update, chat_id, peer)
+                        && mapping::send_permissions_changed(&update, chat_id, peer)
                     {
-                        let (peer, allowed, _) = refresh_text_permission(chat_id, client_id, account_user_id).await;
+                        let (peer, permissions, _) = refresh_send_permissions(chat_id, client_id, account_user_id).await;
                         if peer.is_some() {
                             open_chat_type = peer;
                         }
-                        if events.send(BackendEvent::ChatTextPermission { chat_id, allowed }).await.is_err() {
+                        if events.send(BackendEvent::ChatSendPermissions { chat_id, permissions }).await.is_err() {
                             break;
                         }
                     }
@@ -1144,7 +1159,9 @@ async fn run_supervisor(
                         && !deletion.from_cache
                     {
                         for id in &deletion.message_ids {
-                            if let Some(message_id) = pending_message_ids.remove(&(deletion.chat_id, *id)) {
+                            let key = (deletion.chat_id, *id);
+                            staged_uploads.remove(&key);
+                            if let Some(message_id) = pending_message_ids.remove(&key) {
                                 let _ = events.send(BackendEvent::MessageSendRejected {
                                     chat_id: deletion.chat_id,
                                     message_id,
@@ -1180,6 +1197,7 @@ async fn run_supervisor(
                             let chat_id = update.message.chat_id;
                             let old_message_id = update.old_message_id;
                             let key = (chat_id, old_message_id);
+                            staged_uploads.remove(&key);
                             let local_message_id = pending_message_ids.remove(&key);
                             if open_chat_id == Some(chat_id) {
                                 let message = map_message(update.message, client_id).await;
@@ -1198,6 +1216,7 @@ async fn run_supervisor(
                             let chat_id = update.message.chat_id;
                             let old_message_id = update.old_message_id;
                             let key = (chat_id, old_message_id);
+                            staged_uploads.remove(&key);
                             let local_message_id = pending_message_ids.remove(&key);
                             if pending_forward == Some(key) {
                                 pending_forward = None;
@@ -1260,12 +1279,14 @@ async fn run_supervisor(
                                 open_chat_id = None;
                                 open_chat_type = None;
                                 pending_message_ids.clear();
+                                staged_uploads.clear();
                                 pending_forward = None;
                             }
                             if events.send(BackendEvent::AuthorizationChanged(state)).await.is_err() {
                                 break;
                             }
                             if state == AuthorizationState::Ready {
+                                prune_staged_uploads(staged_uploads, client_id).await;
                                 let _ = events.send(BackendEvent::ChatListInvalidated).await;
                             } else if state == AuthorizationState::WaitTdlibParameters
                                 && let Some(error) = configure_tdlib(
@@ -1287,6 +1308,36 @@ async fn run_supervisor(
                 }
                 None => break,
             },
+        }
+    }
+}
+
+async fn prune_staged_uploads(
+    staged_uploads: &mut HashMap<(i64, i64), LocalAttachment>,
+    client_id: i32,
+) {
+    use tdlib_rs::{enums, functions};
+
+    // Reconcile leases if the terminal update was dropped by the update queue.
+    let checks = staged_uploads
+        .keys()
+        .copied()
+        .map(|(chat_id, message_id)| async move {
+            let finished = match functions::get_message(chat_id, message_id, client_id).await {
+                Ok(enums::Message::Message(message)) => !matches!(
+                    message.sending_state,
+                    Some(enums::MessageSendingState::Pending(_))
+                ),
+                Err(error) => error.code == 404,
+            };
+            ((chat_id, message_id), finished)
+        });
+    let checks = iced::futures::future::join_all(checks);
+    if let Ok(results) = tokio::time::timeout(Duration::from_secs(1), checks).await {
+        for (key, finished) in results {
+            if finished {
+                staged_uploads.remove(&key);
+            }
         }
     }
 }
@@ -1911,47 +1962,58 @@ fn use_local_message_ids(
     }
 }
 
-async fn refresh_text_permission(
+async fn refresh_send_permissions(
     chat_id: i64,
     client_id: i32,
     account_user_id: Option<i64>,
 ) -> (
     Option<tdlib_rs::enums::ChatType>,
-    bool,
+    SendPermissions,
     Option<crate::domain::ChatSummary>,
 ) {
     use tdlib_rs::{enums, functions};
 
     tokio::time::timeout(INITIALIZATION_TIMEOUT, async {
         let Ok(enums::Chat::Chat(chat)) = functions::get_chat(chat_id, client_id).await else {
-            return (None, false, None);
+            return (None, SendPermissions::default(), None);
         };
         let summary = mapping::chat_summary(&chat, account_user_id, 0);
-        let member_can_send = chat.permissions.can_send_basic_messages;
-        let allowed = match &chat.r#type {
+        let permissions = match &chat.r#type {
             enums::ChatType::Private(peer) => {
-                chat.block_list.is_none()
+                let allowed = chat.block_list.is_none()
                     && matches!(
                         functions::can_send_message_to_user(peer.user_id, true, client_id).await,
                         Ok(enums::CanSendMessageToUserResult::Ok)
-                    )
+                    );
+                SendPermissions {
+                    text: allowed,
+                    documents: allowed,
+                }
             }
-            enums::ChatType::BasicGroup(peer) => matches!(
-                functions::get_basic_group(peer.basic_group_id, client_id).await,
-                Ok(enums::BasicGroup::BasicGroup(group))
-                    if group.is_active && mapping::can_post_text(&group.status, false, member_can_send)
-            ),
-            enums::ChatType::Supergroup(peer) => matches!(
-                functions::get_supergroup(peer.supergroup_id, client_id).await,
-                Ok(enums::Supergroup::Supergroup(group))
-                    if mapping::can_post_text(&group.status, peer.is_channel, member_can_send)
-            ),
-            enums::ChatType::Secret(_) => false,
+            enums::ChatType::BasicGroup(peer) => {
+                match functions::get_basic_group(peer.basic_group_id, client_id).await {
+                    Ok(enums::BasicGroup::BasicGroup(group)) if group.is_active => {
+                        mapping::group_send_permissions(&group.status, false, &chat.permissions)
+                    }
+                    _ => SendPermissions::default(),
+                }
+            }
+            enums::ChatType::Supergroup(peer) => {
+                match functions::get_supergroup(peer.supergroup_id, client_id).await {
+                    Ok(enums::Supergroup::Supergroup(group)) => mapping::group_send_permissions(
+                        &group.status,
+                        peer.is_channel,
+                        &chat.permissions,
+                    ),
+                    _ => SendPermissions::default(),
+                }
+            }
+            enums::ChatType::Secret(_) => SendPermissions::default(),
         };
-        (Some(chat.r#type), allowed, Some(summary))
+        (Some(chat.r#type), permissions, Some(summary))
     })
     .await
-    .unwrap_or((None, false, None))
+    .unwrap_or_default()
 }
 
 fn chat_page_range(query: ChatPageQuery, ids: &[i64]) -> std::ops::Range<usize> {

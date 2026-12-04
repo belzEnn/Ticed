@@ -618,3 +618,24 @@ Login, loading 50 real messages, and one-hour idle RSS require an authenticated
 isolated Test DC environment. The synthetic fixture covers state and layout.
 Test DC is still needed for server latency and live send, edit, delete,
 forwarding, and file-transfer acceptance.
+
+## Outgoing attachments
+
+The composer keeps up to eight local paths. The picker and path validation run
+on a worker thread. TDLib reads the files from disk, so the application does
+not buffer attachment contents. The headless layout test checks that an
+eight-file selection leaves room for history and send controls at the minimum
+window size.
+
+The synthetic typing fixture ended at 17,540 KiB RSS and peaked at
+24,040 KiB. Its p95 frame time was 16.046 ms over 50 frames with 250
+messages. This fixture measures the composer with no selected files.
+Live upload latency and RSS after login, opening a chat, and one hour
+remain unmeasured pending an authenticated Test DC run.
+
+Attachment paste checks clipboard formats on a worker thread. Each helper
+invocation has a deadline. Clipboard metadata and file lists are limited to
+128 KiB, and a PNG is limited to 16 MiB. The worker reads one clipboard
+attachment payload at a time and writes PNGs to private temporary files.
+At most eight such files are staged across drafts and pending uploads.
+Native clipboard latency remains unmeasured.

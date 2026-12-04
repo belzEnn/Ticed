@@ -8,6 +8,7 @@ use iced::{
     mouse, window,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -15,12 +16,12 @@ use crate::{
     domain::{
         AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatFolder, ChatLink, ChatList,
         ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState, DeleteScope,
-        DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, MAX_PENDING_SENDS,
-        MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview, MediaSource,
-        MediaViewProgress, MediaViewSource, MessageAction, MessageActions, MessageAddress,
-        MessageBody, MessagePreview, MessageReply, SearchPage, SearchRequest, SearchScope,
-        TextStyle, VIDEO_PREVIEW_FPS, VideoControls, VideoPreviewSource, VideoTimeline,
-        VideoUpdate,
+        Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, LocalAttachment,
+        MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview,
+        MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageActions,
+        MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage, SearchPage,
+        SearchRequest, SearchScope, SendPermissions, TextStyle, VIDEO_PREVIEW_FPS, VideoControls,
+        VideoPreviewSource, VideoTimeline, VideoUpdate,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -31,6 +32,7 @@ const VIDEO_FRAME_INTERVAL: Duration = Duration::from_millis(1000 / VIDEO_PREVIE
 const REPLY_LOOKUP_BATCH_SIZE: usize = 4;
 const CHAT_PAGE_SIZE: usize = 50;
 const CHAT_CACHE_LIMIT: usize = 150;
+const MAX_ATTACHMENTS: usize = 8;
 pub(crate) const HISTORY_CACHE_LIMIT: usize = 250;
 pub(crate) const CHAT_LIST_SCROLL_ID: &str = "main-chats";
 pub(crate) const CHAT_HISTORY_SCROLL_ID: &str = "chat-history";
@@ -72,7 +74,7 @@ pub(crate) struct State {
     jump_to_latest: bool,
     reference_timestamp: i32,
     open_chat_id: Option<i64>,
-    open_chat_can_send_text: bool,
+    send_permissions: SendPermissions,
     open_chat_summary: Option<ChatSummary>,
     forward_chat_summary: Option<ChatSummary>,
     window_focused: bool,
@@ -100,6 +102,9 @@ pub(crate) struct State {
     history_end_revision: u64,
     pending_sends: HashMap<i64, Option<i64>>,
     composer: text_editor::Content,
+    attachments: Vec<LocalAttachment>,
+    attachment_picker: AttachmentPicker,
+    clipboard_paste: Option<u64>,
     next_temporary_message_id: i64,
     send_error: Option<String>,
     message_menu: Option<MessageMenu>,
@@ -113,6 +118,37 @@ pub(crate) struct State {
     forward_selection: Option<ForwardSelection>,
     forward_pending: bool,
     forward_status: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum AttachmentPicker {
+    Closed,
+    Open(i64),
+    DiscardResult,
+}
+
+/// A file dialog or selected path could not be used.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub(crate) enum AttachmentPickerError {
+    #[error("Install Zenity to choose attachments.")]
+    MissingProgram,
+    #[error("Could not open the file picker.")]
+    Unavailable,
+    #[error("Only local files with UTF-8 paths can be attached.")]
+    InvalidFile,
+    #[error("Select at most {MAX_ATTACHMENTS} files at a time.")]
+    TooManyFiles,
+    #[error("The clipboard image exceeds 16 MiB.")]
+    ImageTooLarge,
+    #[cfg(target_os = "linux")]
+    #[error("Could not read a PNG image from the clipboard.")]
+    InvalidImage,
+    #[cfg(target_os = "linux")]
+    #[error("Could not stage the clipboard image for sending.")]
+    ImageUnavailable,
+    #[cfg(target_os = "linux")]
+    #[error("Wait for earlier clipboard images to finish sending or remove them.")]
+    TooManyImages,
 }
 
 /// Unicode groups available in the local emoji picker.
@@ -510,10 +546,19 @@ pub(crate) enum Message {
     ConfirmForward,
     CancelForward,
     ForwardQueued(Result<(), AdapterCommandError>),
+    ChooseAttachments,
+    AttachmentsChosen(Result<Vec<String>, AttachmentPickerError>),
+    PasteIntoComposer,
+    ClipboardPasteReady {
+        request_id: u64,
+        files: Result<Vec<LocalAttachment>, AttachmentPickerError>,
+        text: Option<String>,
+    },
+    RemoveAttachment(usize),
     Submit,
     SendMessageCommandSent {
         chat_id: i64,
-        message_id: i64,
+        message_ids: Vec<i64>,
         reload_history: bool,
         result: Result<(), AdapterCommandError>,
     },
@@ -559,7 +604,7 @@ pub(crate) fn boot(
         jump_to_latest: false,
         reference_timestamp: current_unix_timestamp(),
         open_chat_id: None,
-        open_chat_can_send_text: false,
+        send_permissions: SendPermissions::default(),
         open_chat_summary: None,
         forward_chat_summary: None,
         window_focused: false,
@@ -586,6 +631,9 @@ pub(crate) fn boot(
         history_viewport: None,
         history_end_revision: 0,
         pending_sends: HashMap::new(),
+        attachments: Vec::new(),
+        attachment_picker: AttachmentPicker::Closed,
+        clipboard_paste: None,
         composer: text_editor::Content::new(),
         next_temporary_message_id: -1,
         send_error: None,
@@ -898,6 +946,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 close_media_view(state);
                 state.history_pins.clear();
                 state.pending_sends.clear();
+                clear_attachments(state);
                 state.has_older_messages = false;
                 state.has_newer_messages = false;
                 state.history_request = None;
@@ -971,12 +1020,20 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.password.clear();
             state.logout_pending = false;
         }
-        Message::BackendEvent(BackendEvent::ChatTextPermission { chat_id, allowed }) => {
+        Message::BackendEvent(BackendEvent::ChatSendPermissions {
+            chat_id,
+            permissions,
+        }) => {
             if state.open_chat_id == Some(chat_id) {
-                state.open_chat_can_send_text = allowed;
+                state.send_permissions = permissions;
                 state.text_permission_known = true;
-                if !allowed && !state.is_editing() {
+                if !state.composer_visible() {
                     state.emoji_picker = None;
+                }
+                if !permissions.documents
+                    && state.attachment_picker == AttachmentPicker::Open(chat_id)
+                {
+                    state.attachment_picker = AttachmentPicker::DiscardResult;
                 }
             }
         }
@@ -2142,6 +2199,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 && message.is_text
             {
                 let edit_content = text_editor::Content::with_text(&message.text);
+                state.clipboard_paste = None;
                 state.edit = Some(EditSession {
                     message_id,
                     draft: std::mem::replace(&mut state.composer, edit_content),
@@ -2280,19 +2338,101 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.forward_status = Some(error.to_string());
             }
         }
+        Message::ChooseAttachments => {
+            if state.can_choose_attachments()
+                && let Some(chat_id) = state.open_chat_id
+            {
+                state.attachment_picker = AttachmentPicker::Open(chat_id);
+                state.emoji_picker = None;
+                return Task::perform(choose_attachments(), Message::AttachmentsChosen);
+            }
+        }
+        Message::AttachmentsChosen(result) => {
+            let picker = std::mem::replace(&mut state.attachment_picker, AttachmentPicker::Closed);
+            if !matches!(picker, AttachmentPicker::Open(chat_id) if state.open_chat_id == Some(chat_id))
+                || !state.send_permissions.documents
+            {
+                return Task::none();
+            }
+            match result {
+                Ok(paths) if !paths.is_empty() => {
+                    add_attachments(state, paths.into_iter().map(LocalAttachment::from));
+                    if state.delete_confirmation.is_none() && state.media_viewer.is_none() {
+                        return focus_conversation(state);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => state.send_error = Some(error.to_string()),
+            }
+        }
+        Message::PasteIntoComposer => {
+            if state.can_paste_attachments() && state.clipboard_paste.is_none() {
+                let request_id = state.action_request_id();
+                state.clipboard_paste = Some(request_id);
+                return iced::clipboard::read().then(move |text| {
+                    Task::perform(read_clipboard_attachments(), move |files| {
+                        Message::ClipboardPasteReady {
+                            request_id,
+                            files,
+                            text,
+                        }
+                    })
+                });
+            }
+        }
+        Message::ClipboardPasteReady {
+            request_id,
+            files,
+            text,
+        } => {
+            if state.clipboard_paste != Some(request_id) {
+                return Task::none();
+            }
+            state.clipboard_paste = None;
+            if state.is_editing()
+                || state.delete_confirmation.is_some()
+                || state.media_viewer.is_some()
+            {
+                return Task::none();
+            }
+            match files {
+                Ok(paths) if paths.is_empty() => {
+                    if let Some(text) = text {
+                        let paste = text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(text),
+                        ));
+                        return update(state, Message::ComposerAction(paste));
+                    }
+                }
+                Ok(paths) if state.can_paste_attachments() => add_attachments(state, paths),
+                Err(error) if state.can_paste_attachments() => {
+                    state.send_error = Some(error.to_string());
+                }
+                _ => {}
+            }
+        }
+        Message::RemoveAttachment(index) => {
+            if !state.is_editing() && index < state.attachments.len() {
+                state.attachments.remove(index);
+                state.send_error = None;
+            }
+        }
         Message::Submit => {
-            if state.delete_confirmation.is_some() {
+            if state.delete_confirmation.is_some()
+                || state.clipboard_paste.is_some()
+                || matches!(state.attachment_picker, AttachmentPicker::Open(_))
+            {
                 return Task::none();
             }
             let Some(chat_id) = state.open_chat_id else {
                 return Task::none();
             };
             let text = state.composer.text();
-            if state.ime_preedit || text.trim().is_empty() {
+            if state.ime_preedit {
                 return Task::none();
             }
             if let Some(edit) = &state.edit {
-                if state.mutation_pending() {
+                if state.mutation_pending() || text.trim().is_empty() {
                     return Task::none();
                 }
                 let Some(original) = state.referenceable_message(edit.message_id) else {
@@ -2310,10 +2450,14 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 };
                 return start_message_mutation(state, address, MessageAction::Edit(text));
             }
-            if !state.open_chat_can_send_text() {
+            let has_attachments = !state.attachments.is_empty();
+            if has_attachments && !state.send_permissions.documents
+                || !has_attachments && (!state.open_chat_can_send_text() || text.trim().is_empty())
+            {
                 return Task::none();
             }
-            if state.pending_sends.len() >= MAX_PENDING_SENDS {
+            let count = state.attachments.len().max(1);
+            if state.pending_sends.len() + count > MAX_PENDING_SENDS {
                 state.send_error = Some("Wait for earlier messages to finish sending.".into());
                 return Task::none();
             }
@@ -2327,9 +2471,12 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             });
             let reply_to = reply.as_ref().map(|reply| reply.message_id);
             state.reply_to = None;
-            let message_id = state.next_temporary_message_id;
-            state.next_temporary_message_id = state.next_temporary_message_id.saturating_sub(1);
-            state.pending_sends.insert(message_id, reply_to);
+            let last_id = state.next_temporary_message_id;
+            state.next_temporary_message_id -= count as i64;
+            let message_ids: Vec<_> = (state.next_temporary_message_id + 1..=last_id).collect();
+            state
+                .pending_sends
+                .extend(message_ids.iter().map(|&id| (id, reply_to)));
             let reload_history = state.has_newer_messages;
             if reload_history {
                 let selected = history_pin_ids(state);
@@ -2349,29 +2496,52 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.history_failed = None;
             }
             state.history_viewport = None;
-            insert_live_message(
-                state,
-                ChatMessage {
-                    id: message_id,
-                    date: current_unix_timestamp(),
-                    sender_name: "You".into(),
-                    sender_id: None,
-                    text: text.clone(),
-                    links: Box::default(),
-                    text_runs: Box::default(),
-                    is_outgoing: true,
-                    send_status: crate::domain::SendStatus::Sending,
-                    can_reference: false,
-                    is_text: true,
-                    media: None,
-                    media_protected: false,
-                    can_save: true,
-                    is_edited: false,
-                    spoilers_revealed: false,
-                    reply,
-                    forwarded_from: None,
-                },
-            );
+            let mut outgoing = Vec::with_capacity(count);
+            let mut attachments = std::mem::take(&mut state.attachments).into_iter();
+            let mut text = if has_attachments && text.trim().is_empty() {
+                String::new()
+            } else {
+                text
+            };
+            let date = current_unix_timestamp();
+            for &message_id in &message_ids {
+                let document = attachments.next();
+                let media = document.as_ref().map(|document| {
+                    MediaPreview::document(Document {
+                        file_id: None,
+                        name: document.name().into(),
+                        size: None,
+                    })
+                });
+                insert_live_message(
+                    state,
+                    ChatMessage {
+                        id: message_id,
+                        date,
+                        sender_name: "You".into(),
+                        sender_id: None,
+                        text: text.clone(),
+                        links: Box::default(),
+                        text_runs: Box::default(),
+                        is_outgoing: true,
+                        send_status: crate::domain::SendStatus::Sending,
+                        can_reference: false,
+                        is_text: media.is_none(),
+                        media,
+                        media_protected: false,
+                        can_save: true,
+                        is_edited: false,
+                        spoilers_revealed: false,
+                        reply: reply.clone(),
+                        forwarded_from: None,
+                    },
+                );
+                outgoing.push(OutgoingMessage {
+                    local_id: message_id,
+                    text: std::mem::take(&mut text),
+                    document,
+                });
+            }
             state.history_highlight = None;
             state.history_end_revision = state.history_end_revision.wrapping_add(1);
             state.composer = text_editor::Content::new();
@@ -2379,10 +2549,10 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.send_error = None;
             let backend = state.backend.clone();
             return Task::perform(
-                async move { backend.send_text(chat_id, message_id, text, reply_to).await },
+                async move { backend.send_messages(chat_id, outgoing, reply_to).await },
                 move |result| Message::SendMessageCommandSent {
                     chat_id,
-                    message_id,
+                    message_ids,
                     reload_history,
                     result,
                 },
@@ -2390,17 +2560,19 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::SendMessageCommandSent {
             chat_id,
-            message_id,
+            message_ids,
             reload_history,
             result,
         } => {
             if state.open_chat_id == Some(chat_id) {
                 if result.is_err() {
-                    mark_send_failed(
-                        state,
-                        message_id,
-                        crate::domain::SendFailure::WorkerUnavailable,
-                    );
+                    for message_id in message_ids {
+                        mark_send_failed(
+                            state,
+                            message_id,
+                            crate::domain::SendFailure::WorkerUnavailable,
+                        );
+                    }
                 }
                 if reload_history && state.history_loading {
                     return queue_open_history(state, chat_id);
@@ -2416,6 +2588,272 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::AuthorizationCommandSent(..) => {}
     }
     Task::none()
+}
+
+fn clear_attachments(state: &mut State) {
+    state.attachments.clear();
+    state.clipboard_paste = None;
+    if state.attachment_picker != AttachmentPicker::Closed {
+        state.attachment_picker = AttachmentPicker::DiscardResult;
+    }
+}
+
+fn add_attachments(state: &mut State, attachments: impl IntoIterator<Item = LocalAttachment>) {
+    let mut added = Vec::<LocalAttachment>::new();
+    for file in attachments {
+        if !state
+            .attachments
+            .iter()
+            .chain(&added)
+            .any(|existing| existing.path() == file.path())
+        {
+            added.push(file);
+        }
+    }
+    if state.attachments.len() + added.len() > MAX_ATTACHMENTS {
+        state.send_error = Some(AttachmentPickerError::TooManyFiles.to_string());
+    } else {
+        state.attachments.extend(added);
+        state.send_error = None;
+    }
+}
+
+async fn choose_attachments() -> Result<Vec<String>, AttachmentPickerError> {
+    let (finished, wait) = iced::futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("attachment-picker".into())
+        .spawn(move || {
+            let _ = finished.send(run_attachment_picker());
+        })
+        .map_err(|_| AttachmentPickerError::Unavailable)?;
+    wait.await.map_err(|_| AttachmentPickerError::Unavailable)?
+}
+
+fn run_attachment_picker() -> Result<Vec<String>, AttachmentPickerError> {
+    use std::{
+        hash::{BuildHasher, RandomState},
+        io::ErrorKind,
+        process::{Command, Stdio},
+    };
+
+    // Each dialog uses a fresh separator so ordinary path characters remain valid.
+    let separator = format!("{}-ticed-file-selection", RandomState::new().hash_one(()));
+    let output = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--multiple",
+            "--title=Attach files",
+            "--separator",
+            &separator,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => AttachmentPickerError::MissingProgram,
+            _ => AttachmentPickerError::Unavailable,
+        })?;
+    match output.status.code() {
+        Some(0) => parse_attachment_paths(&output.stdout, &separator),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(AttachmentPickerError::Unavailable),
+    }
+}
+
+fn parse_attachment_paths(
+    output: &[u8],
+    separator: &str,
+) -> Result<Vec<String>, AttachmentPickerError> {
+    let output = std::str::from_utf8(output).map_err(|_| AttachmentPickerError::InvalidFile)?;
+    let output = output.strip_suffix('\n').unwrap_or(output);
+    let paths = output.split(separator);
+    if paths.clone().take(MAX_ATTACHMENTS + 1).count() > MAX_ATTACHMENTS {
+        return Err(AttachmentPickerError::TooManyFiles);
+    }
+    paths
+        .map(|path| {
+            validate_attachment_path(path)?;
+            Ok(path.to_owned())
+        })
+        .collect()
+}
+
+fn validate_attachment_path(path: &str) -> Result<(), AttachmentPickerError> {
+    let local = Path::new(path);
+    if !local.is_absolute() || !local.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(AttachmentPickerError::InvalidFile);
+    }
+    Ok(())
+}
+
+async fn read_clipboard_attachments() -> Result<Vec<LocalAttachment>, AttachmentPickerError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static READING: AtomicBool = AtomicBool::new(false);
+    if READING.swap(true, Ordering::AcqRel) {
+        return Ok(Vec::new());
+    }
+    let (finished, wait) = iced::futures::channel::oneshot::channel();
+    let worker = std::thread::Builder::new()
+        .name("clipboard-attachments".into())
+        .spawn(move || {
+            let result = read_clipboard_selection();
+            READING.store(false, Ordering::Release);
+            let _ = finished.send(result);
+        });
+    if worker.is_err() {
+        READING.store(false, Ordering::Release);
+        return Ok(Vec::new());
+    }
+    wait.await.unwrap_or_else(|_| Ok(Vec::new()))
+}
+
+fn read_clipboard_selection() -> Result<Vec<LocalAttachment>, AttachmentPickerError> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    read_attachment_formats(|mime| clipboard_output(wayland, mime))
+}
+
+fn read_attachment_formats(
+    mut read: impl FnMut(Option<&str>) -> Result<Option<Vec<u8>>, AttachmentPickerError>,
+) -> Result<Vec<LocalAttachment>, AttachmentPickerError> {
+    const FILE_LIST_TYPES: [&str; 2] = ["x-special/gnome-copied-files", "text/uri-list"];
+    let Some(types) = read(None)? else {
+        return Ok(Vec::new());
+    };
+    let types = String::from_utf8_lossy(&types);
+    let offered = |mime| types.lines().any(|line| line.trim() == mime);
+    for mime in FILE_LIST_TYPES.into_iter().filter(|mime| offered(*mime)) {
+        if let Some(selection) = read(Some(mime))? {
+            let paths = parse_clipboard_file_list(&selection)?;
+            if !paths.is_empty() {
+                return Ok(paths.into_iter().map(LocalAttachment::from).collect());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if offered("image/png") {
+        let bytes = read(Some("image/png"))?.ok_or(AttachmentPickerError::InvalidImage)?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.get(12..16) != Some(b"IHDR") {
+            return Err(AttachmentPickerError::InvalidImage);
+        }
+        let image = LocalAttachment::stage_png(&bytes).map_err(|error| match error.kind() {
+            std::io::ErrorKind::WouldBlock => AttachmentPickerError::TooManyImages,
+            _ => AttachmentPickerError::ImageUnavailable,
+        })?;
+        return Ok(vec![image]);
+    }
+    Ok(Vec::new())
+}
+
+fn clipboard_output(
+    wayland: bool,
+    mime: Option<&str>,
+) -> Result<Option<Vec<u8>>, AttachmentPickerError> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+
+    let is_png = mime == Some("image/png");
+    let output_limit = if is_png { 16 * 1024 * 1024 } else { 128 * 1024 };
+    // The clipboard owner can stall or supply an arbitrarily large payload.
+    let mut command = Command::new("timeout");
+    command.args(["--kill-after=0.1s", if is_png { "2s" } else { "0.3s" }]);
+    if wayland {
+        command.args(["wl-paste", "--no-newline"]);
+        if let Some(mime) = mime {
+            command.args(["--type", mime]);
+        } else {
+            command.arg("--list-types");
+        }
+    } else {
+        command.args([
+            "xclip",
+            "-selection",
+            "clipboard",
+            "-out",
+            "-target",
+            mime.unwrap_or("TARGETS"),
+        ]);
+    }
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    let read_ok = child.stdout.take().is_some_and(|stdout| {
+        stdout
+            .take(output_limit + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+    });
+    let success = child.wait().is_ok_and(|status| status.success());
+    if bytes.len() as u64 > output_limit {
+        return Err(if is_png {
+            AttachmentPickerError::ImageTooLarge
+        } else {
+            AttachmentPickerError::TooManyFiles
+        });
+    }
+    Ok((read_ok && success).then_some(bytes))
+}
+
+fn parse_clipboard_file_list(output: &[u8]) -> Result<Vec<String>, AttachmentPickerError> {
+    let output = std::str::from_utf8(output).map_err(|_| AttachmentPickerError::InvalidFile)?;
+    let mut files = Vec::new();
+    // URI lists may have comments or non-file URLs, and GNOME adds a copy/cut line.
+    for line in output.lines() {
+        let Some((scheme, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        let uri_path = if let Some(authority_and_path) = rest.strip_prefix("//") {
+            let Some(slash) = authority_and_path.find('/') else {
+                continue;
+            };
+            let authority = &authority_and_path[..slash];
+            if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
+                continue;
+            }
+            &authority_and_path[slash..]
+        } else {
+            rest
+        };
+        let path = decode_clipboard_file_path(uri_path)?;
+        if !files.contains(&path) {
+            if files.len() == MAX_ATTACHMENTS {
+                return Err(AttachmentPickerError::TooManyFiles);
+            }
+            validate_attachment_path(&path)?;
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn decode_clipboard_file_path(uri_path: &str) -> Result<String, AttachmentPickerError> {
+    let mut decoded = Vec::with_capacity(uri_path.len());
+    let mut bytes = uri_path.bytes();
+    let read_hex = |byte: Option<u8>| {
+        byte.and_then(|byte| char::from(byte).to_digit(16))
+            .map(|digit| digit as u8)
+            .ok_or(AttachmentPickerError::InvalidFile)
+    };
+    while let Some(byte) = bytes.next() {
+        let byte = match byte {
+            b'%' => read_hex(bytes.next())? * 16 + read_hex(bytes.next())?,
+            b'?' | b'#' => return Err(AttachmentPickerError::InvalidFile),
+            _ => byte,
+        };
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).map_err(|_| AttachmentPickerError::InvalidFile)
 }
 
 fn should_notify(
@@ -2755,7 +3193,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
             .map(|chat| chat.last_read_inbox_message_id);
         state.jump_to_latest = false;
         state.retry_history_on_failure = false;
-        state.open_chat_can_send_text = false;
+        state.send_permissions = SendPermissions::default();
         state.text_permission_known = false;
         state.emoji_picker = None;
         state.ime_preedit = false;
@@ -2774,6 +3212,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         close_media_view(state);
         state.history_pins.clear();
         state.pending_sends.clear();
+        clear_attachments(state);
         state.has_older_messages = false;
         state.has_newer_messages = false;
         state.history_request = None;
@@ -3064,7 +3503,7 @@ fn finish_message_mutation(state: &mut State, request_id: u64, result: Result<()
 }
 
 fn focus_conversation(state: &State) -> Task<Message> {
-    let target = if state.open_chat_can_send_text() || state.is_editing() {
+    let target = if state.composer_visible() {
         CHAT_COMPOSER_ID
     } else {
         "sidebar-search"
@@ -3690,7 +4129,7 @@ impl State {
     }
 
     pub(crate) fn open_chat_can_send_text(&self) -> bool {
-        self.open_chat_id.is_some() && self.open_chat_can_send_text
+        self.open_chat_id.is_some() && self.send_permissions.text
     }
 
     fn refresh_composer_has_text(&mut self) {
@@ -3700,14 +4139,50 @@ impl State {
             .any(|line| !line.text.trim().is_empty());
     }
 
-    pub(crate) fn composer_can_submit(&self) -> bool {
-        self.composer_has_text
-            && !self.ime_preedit
+    pub(crate) fn composer_visible(&self) -> bool {
+        self.open_chat_id.is_some()
+            && (self.send_permissions.text
+                || self.attachment_button_visible()
+                || self.is_editing()
+                || !self.attachments.is_empty())
+    }
+
+    pub(crate) fn can_choose_attachments(&self) -> bool {
+        self.can_paste_attachments()
+            && self.clipboard_paste.is_none()
+            && self.attachments.len() < MAX_ATTACHMENTS
+    }
+
+    pub(crate) fn can_paste_attachments(&self) -> bool {
+        self.attachment_button_visible()
+            && self.open_chat_id.is_some()
             && self.delete_confirmation.is_none()
+            && self.media_viewer.is_none()
+            && self.attachment_picker == AttachmentPicker::Closed
+    }
+
+    pub(crate) fn attachment_button_visible(&self) -> bool {
+        cfg!(target_os = "linux") && !self.is_editing() && self.send_permissions.documents
+    }
+
+    pub(crate) fn attachments(&self) -> &[LocalAttachment] {
+        &self.attachments
+    }
+
+    pub(crate) fn composer_can_submit(&self) -> bool {
+        !self.ime_preedit
+            && self.delete_confirmation.is_none()
+            && self.clipboard_paste.is_none()
+            && !matches!(self.attachment_picker, AttachmentPicker::Open(_))
             && if self.is_editing() {
-                !self.mutation_pending()
+                self.composer_has_text && !self.mutation_pending()
+            } else if self.attachments.is_empty() {
+                self.composer_has_text
+                    && self.open_chat_can_send_text()
+                    && self.pending_sends.len() < MAX_PENDING_SENDS
             } else {
-                self.open_chat_can_send_text() && self.pending_sends.len() < MAX_PENDING_SENDS
+                self.send_permissions.documents
+                    && self.pending_sends.len() + self.attachments.len() <= MAX_PENDING_SENDS
             }
     }
 
@@ -3720,7 +4195,7 @@ impl State {
     }
 
     pub(crate) fn emoji_available(&self) -> bool {
-        (self.open_chat_can_send_text() || self.is_editing())
+        self.composer_visible()
             && self.media_viewer.is_none()
             && self.delete_confirmation.is_none()
             && !(self.is_editing() && self.mutation_pending())
@@ -4056,7 +4531,10 @@ pub(crate) fn visual_fixture(
     let (mut state, _) = boot(Adapter::fixture(), scheme);
     state.authorization_state = Some(AuthorizationState::Ready);
     state.open_chat_id = chats.first().map(|chat| chat.id);
-    state.open_chat_can_send_text = true;
+    state.send_permissions = SendPermissions {
+        text: true,
+        documents: true,
+    };
     state.text_permission_known = true;
     state.reference_timestamp = messages
         .iter()
@@ -4378,9 +4856,9 @@ mod tests {
         for (chat_id, expected) in [(11, true), (10, false)] {
             drop(update(
                 &mut state,
-                Message::BackendEvent(BackendEvent::ChatTextPermission {
+                Message::BackendEvent(BackendEvent::ChatSendPermissions {
                     chat_id,
-                    allowed: false,
+                    permissions: SendPermissions::default(),
                 }),
             ));
             assert_eq!(state.open_chat_can_send_text(), expected);
@@ -4388,6 +4866,232 @@ mod tests {
         assert_eq!(update(&mut state, Message::Submit).units(), 0);
         assert_eq!(state.composer().text(), "Draft");
         assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn attachment_picker_cancellation_keeps_the_draft_and_switching_discards_it() {
+        let mut state = visual_fixture(
+            Default::default(),
+            vec![unread_chat(1), unread_chat(2)],
+            vec![],
+        );
+        state
+            .attachments
+            .push("/tmp/existing.txt".to_owned().into());
+        state.attachment_picker = AttachmentPicker::Open(1);
+        drop(update(&mut state, Message::AttachmentsChosen(Ok(vec![]))));
+        assert_eq!(state.attachments()[0].path(), "/tmp/existing.txt");
+
+        state.attachment_picker = AttachmentPicker::Open(1);
+        drop(update(&mut state, Message::OpenChat(2)));
+        drop(update(&mut state, Message::OpenChat(1)));
+        state.send_permissions.documents = true;
+        drop(update(
+            &mut state,
+            Message::AttachmentsChosen(Ok(vec!["/tmp/stale.txt".into()])),
+        ));
+        assert!(state.attachments().is_empty());
+        assert!(state.attachment_picker == AttachmentPicker::Closed);
+    }
+
+    #[test]
+    fn picker_output_handles_multiple_paths_and_rejects_oversized_selections() {
+        let separator = "-ticed-selection-";
+        let root = env!("CARGO_MANIFEST_DIR");
+        let files = [format!("{root}/Cargo.toml"), format!("{root}/README.md")];
+        let selection = format!("{}\n", files.join(separator));
+        assert_eq!(
+            parse_attachment_paths(selection.as_bytes(), separator).unwrap(),
+            files
+        );
+        let oversized = vec![files[0].as_str(); MAX_ATTACHMENTS + 1].join(separator);
+        assert!(matches!(
+            parse_attachment_paths(oversized.as_bytes(), separator),
+            Err(AttachmentPickerError::TooManyFiles)
+        ));
+    }
+
+    #[test]
+    fn clipboard_uri_lists_use_only_local_files_and_decode_escaped_names() {
+        let root = env!("CARGO_MANIFEST_DIR")
+            .replace('%', "%25")
+            .replace(' ', "%20");
+        let copied = format!(
+            "cut\r\n# copied from a file manager\r\nfile://{root}/Cargo.toml\r\nhttps://example.com/a\r\nfile://remote{root}/Cargo.toml\r\nfile://localhost{root}/README.md\r\nfile://{root}/Cargo.toml\r\n"
+        );
+        let root = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(
+            parse_clipboard_file_list(copied.as_bytes()).unwrap(),
+            [format!("{root}/Cargo.toml"), format!("{root}/README.md")]
+        );
+        assert_eq!(
+            decode_clipboard_file_path("/tmp/%D1%84%D0%B0%D0%B9%D0%BB%20%23%25.txt").unwrap(),
+            "/tmp/файл #%.txt"
+        );
+        assert!(decode_clipboard_file_path("/tmp/bad%2").is_err());
+        assert!(
+            parse_clipboard_file_list(b"https://example.com/a\r\n")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_uses_copied_files_or_stages_png_until_the_last_owner_releases_it() {
+        use base64::prelude::*;
+
+        let file_uri = format!("file://{}/Cargo.toml\r\n", env!("CARGO_MANIFEST_DIR"));
+        let files = read_attachment_formats(|mime| match mime {
+            None => Ok(Some(b"image/png\ntext/uri-list".to_vec())),
+            Some("text/uri-list") => Ok(Some(file_uri.as_bytes().to_vec())),
+            _ => panic!("file list should take precedence"),
+        })
+        .unwrap();
+        assert_eq!(files[0].name(), "Cargo.toml");
+        assert!(!files[0].is_staged());
+
+        let png = BASE64_STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p1sAAAAASUVORK5CYII=").unwrap();
+        let files = read_attachment_formats(|mime| match mime {
+            None => Ok(Some(b"image/png".to_vec())),
+            Some("image/png") => Ok(Some(png.clone())),
+            _ => panic!("expected a PNG request"),
+        })
+        .unwrap();
+        let file = files[0].clone();
+        let path = std::path::PathBuf::from(file.path());
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], vec![]);
+        state.clipboard_paste = Some(1);
+        drop(update(
+            &mut state,
+            Message::ClipboardPasteReady {
+                request_id: 1,
+                files: Ok(files),
+                text: None,
+            },
+        ));
+        assert_eq!(state.attachments()[0].name(), "clipboard.png");
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        drop(update(&mut state, Message::RemoveAttachment(0)));
+        assert!(path.is_file());
+        drop(file);
+        crate::domain::flush_clipboard_cleanup();
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn clipboard_files_and_plain_text_go_to_the_correct_composer() {
+        let mut state = visual_fixture(
+            Default::default(),
+            vec![unread_chat(1), unread_chat(2)],
+            vec![],
+        );
+        state.composer = text_editor::Content::with_text("Draft");
+        state.clipboard_paste = Some(1);
+        drop(update(
+            &mut state,
+            Message::ClipboardPasteReady {
+                request_id: 1,
+                files: Ok(vec![
+                    "/tmp/a.txt".to_owned().into(),
+                    "/tmp/b.txt".to_owned().into(),
+                ]),
+                text: Some("file:///tmp/a.txt\nfile:///tmp/b.txt".into()),
+            },
+        ));
+        assert!(
+            state
+                .attachments()
+                .iter()
+                .map(LocalAttachment::path)
+                .eq(["/tmp/a.txt", "/tmp/b.txt"])
+        );
+        assert_eq!(state.composer().text(), "Draft");
+
+        drop(update(
+            &mut state,
+            Message::ComposerAction(text_editor::Action::SelectAll),
+        ));
+        state.clipboard_paste = Some(2);
+        drop(update(
+            &mut state,
+            Message::ClipboardPasteReady {
+                request_id: 2,
+                files: Ok(vec![]),
+                text: Some("Plain text".into()),
+            },
+        ));
+        assert_eq!(state.composer().text(), "Plain text");
+
+        state.clipboard_paste = Some(3);
+        drop(update(&mut state, Message::OpenChat(2)));
+        drop(update(&mut state, Message::OpenChat(1)));
+        state.send_permissions.documents = true;
+        drop(update(
+            &mut state,
+            Message::ClipboardPasteReady {
+                request_id: 3,
+                files: Ok(vec!["/tmp/stale.txt".to_owned().into()]),
+                text: None,
+            },
+        ));
+        assert!(state.attachments().is_empty());
+    }
+
+    #[test]
+    fn attachments_send_in_order_with_one_caption_and_keep_the_reply() {
+        use crate::domain::{SendFailure, SendStatus};
+
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], vec![message(42)]);
+        state.send_permissions.text = false;
+        state.composer = text_editor::Content::with_text("Caption");
+        state.reply_to = Some(42);
+        state.attachments = vec![
+            "/tmp/first.pdf".to_owned().into(),
+            "/tmp/second.txt".to_owned().into(),
+        ];
+
+        assert!(state.composer_can_submit());
+        assert_eq!(update(&mut state, Message::Submit).units(), 1);
+        assert!(state.attachments().is_empty());
+        let documents: Vec<_> = state
+            .messages
+            .iter()
+            .filter(|message| message.id < 0)
+            .collect();
+        assert_eq!(documents.len(), 2);
+        let ids: Vec<_> = documents.iter().map(|message| message.id).collect();
+        for (document, (name, caption)) in documents
+            .iter()
+            .zip([("first.pdf", "Caption"), ("second.txt", "")])
+        {
+            let media = document.media.as_ref().unwrap();
+            assert_eq!(&*media.document.as_ref().unwrap().name, name);
+            assert_eq!(document.text, caption);
+            assert_eq!(document.reply.as_ref().unwrap().message_id, 42);
+            assert_eq!(document.send_status, SendStatus::Sending);
+        }
+
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::MessageSendRejected {
+                chat_id: 1,
+                message_id: ids[0],
+                reason: SendFailure::Rejected,
+            }),
+        ));
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .find(|message| message.id == ids[0])
+                .unwrap()
+                .send_status,
+            SendStatus::Failed(SendFailure::Rejected)
+        );
+        assert!(!state.pending_sends.contains_key(&ids[0]));
+        assert!(state.pending_sends.contains_key(&ids[1]));
     }
 
     #[test]

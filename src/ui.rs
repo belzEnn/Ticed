@@ -81,10 +81,7 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 .padding(m::ACTION_PADDING),
             );
         }
-        if state.open_chat_can_send_text()
-            || state.is_editing()
-            || state.forward_selection().is_some()
-        {
+        if state.composer_visible() || state.forward_selection().is_some() {
             conversation = conversation.push(composer::view(state, inset));
         } else if state.open_chat_id().is_some() {
             conversation = conversation.push(

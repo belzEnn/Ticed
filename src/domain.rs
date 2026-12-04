@@ -2,6 +2,17 @@
 
 use std::{borrow::Cow, sync::Arc};
 
+#[cfg(target_os = "linux")]
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+};
+
 /// Telegram authorization progress, independent of the selected backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationState {
@@ -51,10 +62,10 @@ pub enum BackendEvent {
     ChatUpdated(ChatList, ChatSummary),
     /// Folder tabs in account order, including the main list.
     ChatFoldersUpdated(Vec<ChatFolder>),
-    /// Permission to compose text in the currently open chat.
-    ChatTextPermission {
+    /// What the account can send to the currently open chat.
+    ChatSendPermissions {
         chat_id: i64,
-        allowed: bool,
+        permissions: SendPermissions,
     },
     /// Telegram replaced or removed a chat's small avatar.
     ChatAvatarChanged {
@@ -323,6 +334,168 @@ pub(crate) enum HistoryEdge {
 
 pub(crate) const MAX_PENDING_SENDS: usize = 32;
 
+/// Whether the account can post text messages and documents in a chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SendPermissions {
+    pub text: bool,
+    pub documents: bool,
+}
+
+/// An outgoing message with a temporary ID and an optional local document path.
+pub(crate) struct OutgoingMessage {
+    pub local_id: i64,
+    pub text: String,
+    pub document: Option<LocalAttachment>,
+}
+
+/// A selected document and, for clipboard images, a lease on its private file.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalAttachment {
+    path: String,
+    #[cfg(target_os = "linux")]
+    staged: Option<Arc<StagedImage>>,
+}
+
+impl From<String> for LocalAttachment {
+    fn from(path: String) -> Self {
+        Self {
+            path,
+            #[cfg(target_os = "linux")]
+            staged: None,
+        }
+    }
+}
+
+impl LocalAttachment {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        std::path::Path::new(&self.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Document")
+    }
+
+    pub(crate) fn is_staged(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.staged.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_png(bytes: &[u8]) -> io::Result<Self> {
+        use std::{
+            fs::{DirBuilder, OpenOptions},
+            hash::{BuildHasher, RandomState},
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+
+        const MAX_STAGED_IMAGES: usize = 8;
+        let cleanup = image_cleanup_worker()?;
+        let temp_dir = std::path::absolute(std::env::temp_dir())?;
+        STAGED_IMAGES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_STAGED_IMAGES).then_some(count + 1)
+            })
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let directory = temp_dir.join(format!(
+            "ticed-clipboard-{:016x}",
+            RandomState::new().hash_one(())
+        ));
+        if let Err(error) = DirBuilder::new().mode(0o700).create(&directory) {
+            STAGED_IMAGES.fetch_sub(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        let file = Arc::new(StagedImage { directory, cleanup });
+        let path = file.directory.join("clipboard.png");
+        let path_string = path
+            .to_str()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+            .to_owned();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(bytes)?;
+        Ok(Self {
+            path: path_string,
+            staged: Some(file),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+static STAGED_IMAGES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+static IMAGE_CLEANUP: OnceLock<Option<mpsc::Sender<ImageCleanup>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+enum ImageCleanup {
+    Remove(PathBuf),
+    Flush(mpsc::Sender<()>),
+}
+
+#[derive(Debug)]
+#[cfg(target_os = "linux")]
+struct StagedImage {
+    directory: PathBuf,
+    cleanup: &'static mpsc::Sender<ImageCleanup>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StagedImage {
+    fn drop(&mut self) {
+        let _ = self
+            .cleanup
+            .send(ImageCleanup::Remove(std::mem::take(&mut self.directory)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn image_cleanup_worker() -> io::Result<&'static mpsc::Sender<ImageCleanup>> {
+    IMAGE_CLEANUP
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("clipboard-cleanup".into())
+                .spawn(move || {
+                    for job in receiver {
+                        match job {
+                            ImageCleanup::Remove(directory) => {
+                                let _ = std::fs::remove_file(directory.join("clipboard.png"));
+                                let _ = std::fs::remove_dir(directory);
+                                STAGED_IMAGES.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            ImageCleanup::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        })
+        .as_ref()
+        .ok_or_else(|| io::Error::other("could not start clipboard cleanup"))
+}
+
+pub(crate) fn flush_clipboard_cleanup() {
+    #[cfg(target_os = "linux")]
+    if let Some(Some(worker)) = IMAGE_CLEANUP.get() {
+        let (done, wait) = mpsc::channel();
+        if worker.send(ImageCleanup::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
 /// Identifies a message within its chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageAddress {
@@ -509,6 +682,22 @@ pub struct Document {
     pub file_id: Option<i32>,
     pub name: Box<str>,
     pub size: Option<u64>,
+}
+
+impl MediaPreview {
+    pub(crate) fn document(document: Document) -> Self {
+        Self {
+            kind: MediaKind::Document,
+            width: 4,
+            height: 3,
+            hidden: false,
+            caption_above: false,
+            source: None,
+            video: None,
+            viewer: None,
+            document: Some(Box::new(document)),
+        }
+    }
 }
 
 /// The byte count reported for a file transfer.

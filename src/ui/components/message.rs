@@ -389,13 +389,7 @@ fn document_row(
     };
     let info = detail
         .or_else(|| document.size.map(download_size))
-        .unwrap_or_else(|| {
-            if allowed {
-                "Document".into()
-            } else {
-                "Download unavailable".into()
-            }
-        });
+        .unwrap_or_else(|| "Document".into());
     let name = tooltip(
         labels::line(document.name.as_ref(), ty::HEADING_FONT, 14, 18.0, false),
         text(document.name.as_ref()).size(ty::PREVIEW),

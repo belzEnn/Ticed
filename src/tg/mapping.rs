@@ -15,11 +15,11 @@ use tdlib_rs::{
 
 use crate::domain::{
     AuthorizationState, BackendEvent, ChatFolder, ChatKind, ChatLink, ChatList, ChatMessage,
-    ChatSummary, ConnectionState, ConversationTarget, Document, DownloadProgress, MEDIA_MAX_EDGE,
-    MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind, MediaPreview,
-    MediaSource, MediaViewSource, MessageActions, MessageAddress, MessageBody, MessageLink,
-    MessagePreview, MessageReply, SearchHit, SenderId, TextRun, TextStyle,
-    VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
+    ChatSummary, ConnectionState, ConversationTarget, Document, DownloadProgress, LocalAttachment,
+    MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES, MEDIA_MAX_INLINE_BYTES, MediaFormat, MediaKind,
+    MediaPreview, MediaSource, MediaViewSource, MessageActions, MessageAddress, MessageBody,
+    MessageLink, MessagePreview, MessageReply, SearchHit, SendPermissions, SenderId, TextRun,
+    TextStyle, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES,
     VIEW_PHOTO_MAX_EDGE, VideoPreviewSource, conceal_spoilers,
 };
 
@@ -167,7 +167,7 @@ pub(super) fn notification_candidate(
     }
 }
 
-pub(super) fn text_permission_changed(update: &Update, chat_id: i64, peer: &ChatType) -> bool {
+pub(super) fn send_permissions_changed(update: &Update, chat_id: i64, peer: &ChatType) -> bool {
     match (update, peer) {
         (Update::ChatPermissions(update), _) => update.chat_id == chat_id,
         (Update::ChatBlockList(update), _) => update.chat_id == chat_id,
@@ -182,19 +182,29 @@ pub(super) fn text_permission_changed(update: &Update, chat_id: i64, peer: &Chat
     }
 }
 
-pub(super) fn can_post_text(
+pub(super) fn group_send_permissions(
     status: &ChatMemberStatus,
     is_channel: bool,
-    member_can_send: bool,
-) -> bool {
+    permissions: &tdlib_rs::types::ChatPermissions,
+) -> SendPermissions {
+    let unrestricted = |allowed| SendPermissions {
+        text: allowed,
+        documents: allowed,
+    };
+    let member = |permissions: &tdlib_rs::types::ChatPermissions| SendPermissions {
+        text: permissions.can_send_basic_messages,
+        documents: permissions.can_send_documents,
+    };
     match status {
-        ChatMemberStatus::Creator(owner) => owner.is_member || is_channel,
-        ChatMemberStatus::Administrator(admin) => !is_channel || admin.rights.can_post_messages,
-        ChatMemberStatus::Member(_) => !is_channel && member_can_send,
-        ChatMemberStatus::Restricted(member) => {
-            !is_channel && member.is_member && member.permissions.can_send_basic_messages
+        ChatMemberStatus::Creator(owner) => unrestricted(owner.is_member || is_channel),
+        ChatMemberStatus::Administrator(admin) => {
+            unrestricted(!is_channel || admin.rights.can_post_messages)
         }
-        ChatMemberStatus::Left | ChatMemberStatus::Banned(_) => false,
+        ChatMemberStatus::Member(_) if !is_channel => member(permissions),
+        ChatMemberStatus::Restricted(restricted) if !is_channel && restricted.is_member => {
+            member(&restricted.permissions)
+        }
+        _ => SendPermissions::default(),
     }
 }
 
@@ -247,6 +257,31 @@ pub(super) fn input_text_content(
         link_preview_options: None,
         clear_draft,
     })
+}
+
+pub(super) fn outgoing_content(
+    text: String,
+    document: Option<&LocalAttachment>,
+) -> tdlib_rs::enums::InputMessageContent {
+    use tdlib_rs::{enums, types};
+
+    match document {
+        Some(document) => {
+            enums::InputMessageContent::InputMessageDocument(types::InputMessageDocument {
+                document: enums::InputFile::Local(types::InputFileLocal {
+                    path: document.path().into(),
+                }),
+                thumbnail: None,
+                disable_content_type_detection: true,
+                caption: Some(FormattedText {
+                    text,
+                    entities: Vec::new(),
+                })
+                .filter(|caption| !caption.text.is_empty()),
+            })
+        }
+        None => input_text_content(text, true),
+    }
 }
 
 fn formatted_preview(formatted: &FormattedText) -> Cow<'_, str> {
@@ -488,8 +523,8 @@ fn display_content(content: MessageContent, media_protected: bool) -> MessageBod
         }
         MessageContent::MessageDocument(message) => {
             let mut preview =
-                media_preview(MediaKind::Document, None, media_protected, false, None);
-            preview.document = Some(Box::new(document_info(message.document, !media_protected)));
+                MediaPreview::document(document_info(message.document, !media_protected));
+            preview.hidden = media_protected;
             (message.caption, Some(preview))
         }
         MessageContent::MessageSticker(message) => {
@@ -1071,6 +1106,22 @@ pub(super) fn authorization_error(message: String) -> String {
 mod tests {
     use super::*;
     use tdlib_rs::types::UpdateDeleteMessages;
+
+    #[test]
+    fn outgoing_document_uses_a_local_path_and_disables_media_conversion() {
+        use tdlib_rs::enums::{InputFile, InputMessageContent};
+
+        let InputMessageContent::InputMessageDocument(document) =
+            outgoing_content("Caption".into(), Some(&"/tmp/photo.jpg".to_owned().into()))
+        else {
+            panic!("expected a document");
+        };
+        assert!(
+            matches!(document.document, InputFile::Local(file) if file.path == "/tmp/photo.jpg")
+        );
+        assert!(document.disable_content_type_detection);
+        assert_eq!(document.caption.unwrap().text, "Caption");
+    }
 
     #[test]
     fn voice_notes_expose_only_playable_file_ids_and_keep_the_caption() {

@@ -103,6 +103,87 @@ fn workspace_fits_supported_sizes_and_keeps_history_and_composer_visible() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn control_v_routes_through_the_focused_composer() {
+    use iced::{advanced::widget::operation::focusable, keyboard};
+
+    let state = fixture(ColorScheme::Light);
+    let renderer = renderer();
+    let mut scene = view(&state);
+    let mut tree = Tree::new(&scene);
+    let node = scene.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &Limits::new(Size::ZERO, m::WINDOW_SIZE),
+    );
+    let layout = Layout::new(&node);
+    scene.as_widget_mut().operate(
+        &mut tree,
+        layout,
+        &renderer,
+        &mut focusable::focus(app::CHAT_COMPOSER_ID.into()),
+    );
+    for character in ["v", "м"] {
+        let key = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(character.into()),
+            modified_key: keyboard::Key::Character(character.into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyV),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        scene.as_widget_mut().update(
+            &mut tree,
+            &key,
+            layout,
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Rectangle::with_size(m::WINDOW_SIZE),
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, app::Message::PasteIntoComposer))
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_attachment_list_keeps_the_history_and_send_controls_in_view() {
+    let mut state = fixture(ColorScheme::Light);
+    drop(app::update(&mut state, app::Message::ChooseAttachments));
+    drop(app::update(
+        &mut state,
+        app::Message::AttachmentsChosen(Ok((1..=8)
+            .map(|index| format!("/tmp/report-{index}.pdf"))
+            .collect())),
+    ));
+    assert_eq!(state.attachments().len(), 8);
+    assert!(state.composer_can_submit());
+
+    let mut scene = view(&state);
+    let mut tree = Tree::new(&scene);
+    let node = scene.as_widget_mut().layout(
+        &mut tree,
+        &renderer(),
+        &Limits::new(Size::ZERO, m::MIN_WINDOW_SIZE),
+    );
+    let conversation = Layout::new(&node).child(0).child(0).child(2);
+    let history = conversation.child(1).bounds();
+    let composer = conversation.child(2).child(0).child(0);
+    let attachment_list = composer.child(0).bounds();
+    let controls = composer.child(1).bounds();
+    assert!(history.height > 0.0);
+    assert!(attachment_list.height > 0.0 && attachment_list.height < 8.0 * 28.0);
+    assert!(controls.height > 0.0 && controls.y + controls.height <= m::MIN_WINDOW_SIZE.height);
+}
+
 #[test]
 fn emoji_traps_background_click_and_docks_at_wide_size() {
     let mut state = media_fixture(ColorScheme::Light, false);
@@ -682,9 +763,12 @@ pub(crate) fn run_perf_fixture() -> iced::Result {
                     drop(app::update(state, app::Message::OpenChat(chat_id)));
                     drop(app::update(
                         state,
-                        app::Message::BackendEvent(BackendEvent::ChatTextPermission {
+                        app::Message::BackendEvent(BackendEvent::ChatSendPermissions {
                             chat_id,
-                            allowed: true,
+                            permissions: crate::domain::SendPermissions {
+                                text: true,
+                                documents: true,
+                            },
                         }),
                     ));
                     app::visual_open_history(state, chat_id, entries, false)
