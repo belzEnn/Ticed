@@ -60,7 +60,8 @@ fn run_window(
 
 fn workspace(state: &app::State) -> Element<'_, app::Message> {
     let open_chat = state.open_chat_id().and_then(|id| state.chat(id));
-    let modal = state.attachment_review().is_some()
+    let modal = state.peer_panel().is_some()
+        || state.attachment_review().is_some()
         || state.media_viewer().is_some()
         || state.delete_confirmation().is_some()
         || state.message_menu().is_some()
@@ -132,7 +133,13 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
         )
     });
     let mut layers = stack![main].width(Fill).height(Fill);
-    if let Some(review) = state.attachment_review() {
+    if let Some(panel) = state.peer_panel() {
+        layers = layers.push(overlay::peer_panel(
+            state,
+            panel,
+            open_chat.map(|chat| chat.id),
+        ));
+    } else if let Some(review) = state.attachment_review() {
         layers = layers.push(overlay::attachment_review(state, review));
     } else if let Some(viewer) = state.media_viewer() {
         layers = layers.push(overlay::media_viewer(

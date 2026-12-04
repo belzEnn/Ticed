@@ -123,6 +123,8 @@ pub(crate) struct State {
     drafts: Drafts,
     sticker_picker: Option<StickerPicker>,
     voice: Option<VoiceSession>,
+    peer_panel: Option<PeerPanel>,
+    peer_image: VisibleMedia,
     sticker_media: VisibleMedia,
     reaction_menu: Option<ReactionMenu>,
     pending_reaction: Option<PendingMutation>,
@@ -207,6 +209,13 @@ pub(crate) struct StickerPicker {
     pub selected: Option<i64>,
     pub stickers: Option<Result<Box<[StickerChoice]>, &'static str>>,
     request_id: u64,
+}
+
+/// Loading state for the profile opened from the conversation header.
+pub(crate) struct PeerPanel {
+    chat_id: i64,
+    request_id: u64,
+    pub data: Option<Result<crate::domain::PeerDetails, &'static str>>,
 }
 
 struct VoiceSession {
@@ -354,6 +363,7 @@ enum VisibleImageScope {
     History(i64),
     ChatAvatars,
     Stickers,
+    PeerAvatar,
 }
 
 impl VisibleImageScope {
@@ -362,6 +372,7 @@ impl VisibleImageScope {
             Self::History(_) => &mut state.media,
             Self::ChatAvatars => &mut state.avatars,
             Self::Stickers => &mut state.sticker_media,
+            Self::PeerAvatar => &mut state.peer_image,
         }
     }
 }
@@ -552,6 +563,12 @@ pub(crate) enum Message {
     LogOut,
     LogoutCommandSent(Result<(), AdapterCommandError>),
     OpenChat(i64),
+    OpenPeerPanel(i64),
+    ClosePeerPanel,
+    PeerRequestFailed {
+        chat_id: i64,
+        request_id: u64,
+    },
     ChatsScrolled(ChatListViewport),
     RetryChatPage,
     ChatPageQueued {
@@ -780,6 +797,8 @@ pub(crate) fn boot(
         drafts: Drafts::default(),
         sticker_picker: None,
         voice: None,
+        peer_panel: None,
+        peer_image: VisibleMedia::default(),
         sticker_media: VisibleMedia::default(),
         reaction_menu: None,
         pending_reaction: None,
@@ -1358,6 +1377,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.message_menu = None;
                 state.edit = None;
                 state.delete_confirmation = None;
+                state.peer_panel = None;
+                state.peer_image.reset();
                 drop(cancel_voice(state));
                 state.pending_mutation = None;
                 let store = state.drafts.store.take();
@@ -1812,6 +1833,74 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 set_draft_text(state, &text);
                 state.drafts.recovery = false;
                 return focus_conversation(state);
+            }
+        }
+        Message::OpenPeerPanel(chat_id) => {
+            if state.open_chat_id == Some(chat_id)
+                && state
+                    .chat(chat_id)
+                    .is_some_and(|chat| chat.kind == crate::domain::ChatKind::Private)
+            {
+                let request_id = state.action_request_id();
+                state.peer_panel = Some(PeerPanel {
+                    chat_id,
+                    request_id,
+                    data: None,
+                });
+                state.peer_image.reset();
+                let backend = state.backend.clone();
+                return Task::perform(
+                    async move { backend.load_peer_details(chat_id, request_id).await },
+                    move |result| {
+                        if result.is_err() {
+                            Message::PeerRequestFailed {
+                                chat_id,
+                                request_id,
+                            }
+                        } else {
+                            Message::DraftCommandQueued
+                        }
+                    },
+                );
+            }
+        }
+        Message::ClosePeerPanel => {
+            state.peer_panel = None;
+            state.peer_image.reset();
+            return focus_conversation(state);
+        }
+        Message::PeerRequestFailed {
+            chat_id,
+            request_id,
+        } => {
+            return update(
+                state,
+                Message::BackendEvent(BackendEvent::PeerDetailsLoaded {
+                    address: chat_id,
+                    request_id,
+                    result: Err("Telegram is unavailable."),
+                }),
+            );
+        }
+        Message::BackendEvent(BackendEvent::PeerDetailsLoaded {
+            address,
+            request_id,
+            result,
+        }) => {
+            if state.open_chat_id == Some(address)
+                && let Some(panel) = &mut state.peer_panel
+                && panel.chat_id == address
+                && panel.request_id == request_id
+            {
+                state.peer_image.wanted = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|peer| peer.avatar_file_id)
+                    .map(avatar_source)
+                    .into_iter()
+                    .collect();
+                panel.data = Some(result);
+                return request_visible_images(state, VisibleImageScope::PeerAvatar);
             }
         }
         Message::BackendEvent(BackendEvent::OpenChatSummary(summary)) => {
@@ -2833,6 +2922,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             if state.attachment_review.is_some() || state.attachments_preparing() {
                 return update(state, Message::CancelAttachmentReview);
+            } else if state.peer_panel.is_some() {
+                return update(state, Message::ClosePeerPanel);
             } else if state.media_viewer.is_some() {
                 close_media_view(state);
                 return focus_conversation(state);
@@ -4439,6 +4530,8 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         Task::none()
     };
     if switched {
+        state.peer_panel = None;
+        state.peer_image.reset();
         drop(cancel_voice(state));
         state.drafts.active = None;
         state.drafts.remote = None;
@@ -4896,7 +4989,7 @@ fn request_visible_images(state: &mut State, scope: VisibleImageScope) -> Task<M
                             .load_media_preview(chat_id, request_id, source)
                             .await
                     }
-                    VisibleImageScope::Stickers => {
+                    VisibleImageScope::PeerAvatar | VisibleImageScope::Stickers => {
                         backend.load_chat_avatar(request_id, source).await
                     }
                     VisibleImageScope::ChatAvatars => {
@@ -4915,7 +5008,9 @@ fn finish_media_request(
     request_id: u64,
     pixels: Option<MediaPixels>,
 ) -> Task<Message> {
-    let scope = if state.sticker_media.pending.contains_key(&request_id) {
+    let scope = if state.peer_image.pending.contains_key(&request_id) {
+        VisibleImageScope::PeerAvatar
+    } else if state.sticker_media.pending.contains_key(&request_id) {
         VisibleImageScope::Stickers
     } else if state.avatars.pending.contains_key(&request_id) {
         VisibleImageScope::ChatAvatars
@@ -5773,6 +5868,19 @@ impl State {
 
     pub(crate) fn video_frame_deadline(&self) -> Option<Instant> {
         self.video.next_frame
+    }
+
+    pub(crate) fn peer_panel(&self) -> Option<&PeerPanel> {
+        self.peer_panel.as_ref()
+    }
+
+    pub(crate) fn peer_avatar(&self, file_id: i32) -> Option<&image::Handle> {
+        let source = avatar_source(file_id);
+        self.peer_image
+            .images
+            .get(&source)
+            .and_then(Option::as_ref)
+            .or_else(|| self.avatars.images.get(&source).and_then(Option::as_ref))
     }
 
     pub(crate) fn chat_avatar(&self, chat: &ChatSummary) -> Option<&image::Handle> {
@@ -7541,6 +7649,27 @@ mod tests {
             messages[1].reply.as_ref().unwrap().display_text(),
             "Original message unavailable"
         );
+    }
+
+    #[test]
+    fn a_late_profile_response_does_not_replace_the_current_chat_profile() {
+        let chats = vec![unread_chat(10), unread_chat(11)];
+        let mut state = visual_fixture(Default::default(), chats, Vec::new());
+        drop(update(&mut state, Message::OpenPeerPanel(10)));
+        let first = state.peer_panel.as_ref().unwrap().request_id;
+        drop(update(&mut state, Message::OpenChat(11)));
+        drop(update(&mut state, Message::OpenPeerPanel(11)));
+        let current = state.peer_panel.as_ref().unwrap().request_id;
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::PeerDetailsLoaded {
+                address: 10,
+                request_id: first,
+                result: Err("Late profile"),
+            }),
+        ));
+        assert_eq!(state.peer_panel.as_ref().unwrap().request_id, current);
+        assert!(state.peer_panel.as_ref().unwrap().data.is_none());
     }
 
     #[test]

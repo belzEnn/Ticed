@@ -104,6 +104,10 @@ enum BackendCommand {
     },
     LoadChatPage(ChatPageQuery),
     LoadStickerPacks(u64),
+    LoadPeerDetails {
+        chat_id: i64,
+        request_id: u64,
+    },
     LoadStickerPack {
         set_id: i64,
         request_id: u64,
@@ -472,6 +476,18 @@ impl Adapter {
             chat_id,
             revision,
             text,
+        })
+        .await
+    }
+
+    pub(crate) async fn load_peer_details(
+        &self,
+        chat_id: i64,
+        request_id: u64,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::LoadPeerDetails {
+            chat_id,
+            request_id,
         })
         .await
     }
@@ -924,6 +940,13 @@ async fn run_supervisor(
                     chat_page_job = Some(background_requests.spawn(
                         load_chat_page(query, client_id, account_user_id),
                     ));
+                }
+                Some(BackendCommand::LoadPeerDetails { chat_id, request_id }) => {
+                    background_requests.spawn(async move {
+                        let result = tokio::time::timeout(HISTORY_TIMEOUT, load_peer_details(chat_id, client_id))
+                            .await.unwrap_or(Err("Loading the profile timed out."));
+                        BackendEvent::PeerDetailsLoaded { address: chat_id, request_id, result }
+                    });
                 }
                 Some(BackendCommand::LoadStickerPacks(request_id)) => {
                     background_requests.spawn(async move {
@@ -1507,6 +1530,29 @@ async fn prune_staged_uploads(
             }
         }
     }
+}
+
+async fn load_peer_details(
+    chat_id: i64,
+    client_id: i32,
+) -> Result<crate::domain::PeerDetails, &'static str> {
+    use tdlib_rs::{enums, functions};
+
+    let error = "Couldn't load this profile.";
+    let enums::Chat::Chat(chat) = functions::get_chat(chat_id, client_id)
+        .await
+        .map_err(|_| error)?;
+    let user_id = match &chat.r#type {
+        enums::ChatType::Private(peer) => peer.user_id,
+        enums::ChatType::Secret(peer) => peer.user_id,
+        _ => return Err(error),
+    };
+    let (user, full) = tokio::try_join!(
+        functions::get_user(user_id, client_id),
+        functions::get_user_full_info(user_id, client_id),
+    )
+    .map_err(|_| error)?;
+    Ok(mapping::profile_details(&chat, user, full))
 }
 
 async fn notification_candidate(address: MessageAddress, client_id: i32) -> Option<BackendEvent> {

@@ -18,7 +18,7 @@ use crate::{app, domain::ChatSummary};
 use super::theme::{appearance, metrics as m, typography as ty};
 
 pub(super) fn chat_header<'a>(
-    state: &app::State,
+    state: &'a app::State,
     chat: Option<&'a ChatSummary>,
     inset: f32,
 ) -> Element<'a, app::Message> {
@@ -35,6 +35,19 @@ pub(super) fn chat_header<'a>(
         .align_y(iced::Alignment::Center)
         .spacing(m::GAP)
         .width(Fill);
+    let title: Element<'_, app::Message> =
+        if let Some(chat) = chat.filter(|chat| chat.kind == crate::domain::ChatKind::Private) {
+            controls::focus_button(
+                iced::widget::button(title)
+                    .width(Fill)
+                    .padding(0)
+                    .style(appearance::toolbar_action),
+                Some(app::Message::OpenPeerPanel(chat.id)),
+                None,
+            )
+        } else {
+            title.into()
+        };
     let search = chat.map(|_| {
         controls::icon_button(
             controls::Icon::Search,

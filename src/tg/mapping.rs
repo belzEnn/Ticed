@@ -1182,6 +1182,47 @@ pub(super) fn link_invite(link: tdlib_rs::enums::ChatInviteLinkInfo) -> Option<C
     })
 }
 
+pub(super) fn profile_details(
+    chat: &Chat,
+    user: tdlib_rs::enums::User,
+    full: tdlib_rs::enums::UserFullInfo,
+) -> crate::domain::PeerDetails {
+    let tdlib_rs::enums::User::User(user) = user;
+    let tdlib_rs::enums::UserFullInfo::UserFullInfo(full) = full;
+    let name = [user.first_name.trim(), user.last_name.trim()]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let avatar = user
+        .profile_photo
+        .and_then(|photo| (photo.small.id > 0).then_some(photo.small.id));
+    let description = full
+        .bio
+        .map(|bio| bio.text)
+        .filter(|bio| !bio.trim().is_empty())
+        .or_else(|| {
+            full.bot_info
+                .map(|info| info.short_description)
+                .filter(|bio| !bio.trim().is_empty())
+        });
+    crate::domain::PeerDetails {
+        name: if name.is_empty() {
+            chat_title(chat)
+        } else {
+            name
+        },
+        username: user.usernames.and_then(|names| {
+            names
+                .active_usernames
+                .into_iter()
+                .find(|name| !name.is_empty())
+        }),
+        description,
+        avatar_file_id: avatar.or_else(|| avatar_file_id(chat.photo.as_ref())),
+    }
+}
+
 pub(super) fn user_id(user: tdlib_rs::enums::User) -> i64 {
     let tdlib_rs::enums::User::User(user) = user;
     user.id
