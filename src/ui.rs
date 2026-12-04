@@ -60,7 +60,8 @@ fn run_window(
 
 fn workspace(state: &app::State) -> Element<'_, app::Message> {
     let open_chat = state.open_chat_id().and_then(|id| state.chat(id));
-    let modal = state.peer_panel().is_some()
+    let modal = state.chat_menu().is_some()
+        || state.peer_panel().is_some()
         || state.attachment_review().is_some()
         || state.media_viewer().is_some()
         || state.delete_confirmation().is_some()
@@ -172,6 +173,14 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 !state.forward_pending(),
                 !state.is_editing() && !state.mutation_pending(),
             ));
+    } else if let Some((menu, chat)) = state.chat_menu() {
+        layers = layers
+            .push(
+                mouse_area(space().width(Fill).height(Fill))
+                    .on_press(app::Message::CloseChatMenu)
+                    .on_right_press(app::Message::CloseChatMenu),
+            )
+            .push(overlay::chat_menu(menu, chat, state.chat_action_pending()));
     } else if state.account_menu() {
         layers = layers
             .push(opaque(

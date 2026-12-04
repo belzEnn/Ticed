@@ -24,13 +24,14 @@ use tokio::{
 use tracing::{error, info, warn};
 
 use crate::domain::{
-    AuthorizationState, BackendEvent, ChatFolder, ChatList, ChatMessage, ChatPageAnchor,
-    ChatPageQuery, ConversationTarget, DeleteScope, DownloadProgress, HistoryEdge, HistoryLocation,
-    HistoryWindow, LocalAttachment, MAX_PENDING_SENDS, MEDIA_MAX_EDGE, MEDIA_MAX_FILE_BYTES,
-    MediaFormat, MediaPixels, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
-    MessageAddress, OutgoingMessage, SearchCursor, SearchPage, SearchRequest, SearchScope,
-    SendPermissions, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES, VIDEO_PREVIEW_THUMBNAIL_BYTES,
-    VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoControls, VideoPreviewSource, VideoUpdate,
+    AuthorizationState, BackendEvent, ChatAction, ChatFolder, ChatList, ChatMessage,
+    ChatPageAnchor, ChatPageQuery, ConversationTarget, DeleteScope, DownloadProgress, HistoryEdge,
+    HistoryLocation, HistoryWindow, LocalAttachment, MAX_PENDING_SENDS, MEDIA_MAX_EDGE,
+    MEDIA_MAX_FILE_BYTES, MediaFormat, MediaPixels, MediaSource, MediaViewProgress,
+    MediaViewSource, MessageAction, MessageAddress, OutgoingMessage, SearchCursor, SearchPage,
+    SearchRequest, SearchScope, SendPermissions, VIDEO_PREVIEW_FPS, VIDEO_PREVIEW_PREFIX_BYTES,
+    VIDEO_PREVIEW_THUMBNAIL_BYTES, VIEW_PHOTO_MAX_BYTES, VIEW_PHOTO_MAX_EDGE, VideoControls,
+    VideoPreviewSource, VideoUpdate,
 };
 
 use super::{mapping, player};
@@ -103,6 +104,11 @@ enum BackendCommand {
         cancel: watch::Receiver<()>,
     },
     LoadChatPage(ChatPageQuery),
+    ChatAction {
+        chat_id: i64,
+        request_id: u64,
+        action: ChatAction,
+    },
     LoadStickerPacks(u64),
     LoadPeerDetails {
         chat_id: i64,
@@ -481,6 +487,20 @@ impl Adapter {
             chat_id,
             revision,
             text,
+        })
+        .await
+    }
+
+    pub(crate) async fn chat_action(
+        &self,
+        chat_id: i64,
+        request_id: u64,
+        action: ChatAction,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::ChatAction {
+            chat_id,
+            request_id,
+            action,
         })
         .await
     }
@@ -959,6 +979,14 @@ async fn run_supervisor(
                     chat_page_job = Some(background_requests.spawn(
                         load_chat_page(query, client_id, account_user_id),
                     ));
+                }
+                Some(BackendCommand::ChatAction { chat_id, request_id, action }) => {
+                    background_requests.spawn(async move {
+                        let result = tokio::time::timeout(HISTORY_TIMEOUT,
+                            perform_chat_action(chat_id, action, client_id)
+                        ).await.unwrap_or(Err("Telegram did not confirm the chat action."));
+                        BackendEvent::ChatActionFinished { chat_id, request_id, result }
+                    });
                 }
                 Some(BackendCommand::LoadPeerDetails { chat_id, request_id }) => {
                     background_requests.spawn(async move {
@@ -1555,6 +1583,29 @@ async fn prune_staged_uploads(
                 staged_uploads.remove(&key);
             }
         }
+    }
+}
+
+async fn perform_chat_action(
+    chat_id: i64,
+    action: ChatAction,
+    client_id: i32,
+) -> Result<(), &'static str> {
+    match action {
+        ChatAction::Pin { list, pinned } => tdlib_rs::functions::toggle_chat_is_pinned(
+            mapping::td_chat_list(list),
+            chat_id,
+            pinned,
+            client_id,
+        )
+        .await
+        .map_err(|error| {
+            if error.message.contains("PINNED_TOO_MUCH") {
+                "Telegram's pin limit for this list has been reached."
+            } else {
+                "Telegram couldn't change the chat pin."
+            }
+        }),
     }
 }
 

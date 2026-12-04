@@ -1352,6 +1352,7 @@ mod tests {
             last_read_inbox_message_id: 0,
             last_read_outbox_message_id: Some(0),
             position: 1,
+            is_pinned: false,
             can_receive_forwards: true,
         };
         let message = |id| ChatMessage {
@@ -1703,6 +1704,7 @@ mod tests {
             last_read_inbox_message_id: 0,
             last_read_outbox_message_id: None,
             position: 1,
+            is_pinned: false,
             can_receive_forwards: true,
         };
         let messages = [1, 2].map(|id| ChatMessage {

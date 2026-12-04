@@ -73,7 +73,9 @@ pub(super) fn chat(
         .positions
         .iter()
         .find(|position| position.list == *list && position.order != 0)?;
-    Some(chat_summary(chat, account_user_id, position.order))
+    let mut summary = chat_summary(chat, account_user_id, position.order);
+    summary.is_pinned = position.is_pinned;
+    Some(summary)
 }
 
 pub(super) fn chat_summary(
@@ -113,6 +115,7 @@ pub(super) fn chat_summary(
         last_read_inbox_message_id: chat.last_read_inbox_message_id,
         last_read_outbox_message_id,
         position,
+        is_pinned: false,
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
     }
 }
