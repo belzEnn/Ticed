@@ -115,6 +115,20 @@ pub enum BackendEvent {
     },
     /// Metadata for the opened chat, including chats outside the current sidebar.
     OpenChatSummary(ChatSummary),
+    /// Identity of the authorized account for account-local preferences.
+    AccountIdentified(i64),
+    /// A snapshot from TDLib or a change from another Telegram client.
+    ChatDraft {
+        chat_id: i64,
+        request: Option<u64>,
+        draft: Option<ChatDraft>,
+    },
+    /// Whether TDLib accepted the submitted text draft.
+    DraftSynced {
+        chat_id: i64,
+        revision: u64,
+        accepted: bool,
+    },
     /// A bounded history window ending at a message selected for navigation.
     LocatedHistory {
         request: HistoryLocation,
@@ -357,6 +371,13 @@ pub(crate) struct SendPermissions {
     pub text: bool,
     pub documents: bool,
     pub photos: bool,
+}
+
+/// Text from TDLib's saved composer draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatDraft {
+    pub text: String,
+    pub date: i32,
 }
 
 /// An outgoing message with a temporary ID and an optional local document path.

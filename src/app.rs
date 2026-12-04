@@ -1,5 +1,8 @@
 // Application state and update logic.
 
+mod drafts;
+pub(crate) use drafts::Store as DraftStore;
+
 use iced::widget::{image, text_editor};
 use iced::{
     Event, Point, Subscription, Task, event,
@@ -14,14 +17,14 @@ use tokio::sync::watch;
 
 use crate::{
     domain::{
-        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatFolder, ChatLink, ChatList,
-        ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState, DeleteScope,
-        Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, LocalAttachment,
-        MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview,
-        MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageActions,
-        MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage, ReactionKind,
-        SearchPage, SearchRequest, SearchScope, SendPermissions, TextStyle, VIDEO_PREVIEW_FPS,
-        VideoControls, VideoPreviewSource, VideoTimeline, VideoUpdate,
+        AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatDraft, ChatFolder, ChatLink,
+        ChatList, ChatMessage, ChatPageAnchor, ChatPageQuery, ChatSummary, ConnectionState,
+        DeleteScope, Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow,
+        LocalAttachment, MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels,
+        MediaPreview, MediaSource, MediaViewProgress, MediaViewSource, MessageAction,
+        MessageActions, MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage,
+        ReactionKind, SearchPage, SearchRequest, SearchScope, SendPermissions, TextStyle,
+        VIDEO_PREVIEW_FPS, VideoControls, VideoPreviewSource, VideoTimeline, VideoUpdate,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -114,6 +117,7 @@ pub(crate) struct State {
     edit: Option<EditSession>,
     delete_confirmation: Option<DeleteConfirmation>,
     pending_mutation: Option<PendingMutation>,
+    drafts: Drafts,
     reaction_menu: Option<ReactionMenu>,
     pending_reaction: Option<PendingMutation>,
     reaction_error: Option<String>,
@@ -224,6 +228,20 @@ pub(crate) struct MessageMenu {
     pub position: Point,
     pub actions: MessageActions,
     pub request_id: Option<u64>,
+}
+
+#[derive(Default)]
+struct Drafts {
+    store: Option<DraftStore>,
+    account: Option<i64>,
+    read_request: Option<u64>,
+    local_loading: bool,
+    remote: Option<Option<ChatDraft>>,
+    active: Option<drafts::Record>,
+    revision: u64,
+    submissions: HashMap<i64, (i64, u64)>,
+    recovery: bool,
+    error: bool,
 }
 
 /// Available reactions tied to the message menu that requested them.
@@ -547,6 +565,16 @@ pub(crate) enum Message {
         result: Result<(), AdapterCommandError>,
     },
     ComposerAction(text_editor::Action),
+    DraftRead(u64, Result<Option<drafts::Record>, ()>),
+    DraftStored(i64, u64, bool),
+    DraftCommandQueued,
+    DraftCleared {
+        chat_id: i64,
+        revision: u64,
+        record: drafts::Record,
+        cleared: bool,
+    },
+    RestoreDraft,
     OpenMessageMenu {
         chat_id: i64,
         message_id: i64,
@@ -678,6 +706,7 @@ pub(crate) fn boot(
         edit: None,
         delete_confirmation: None,
         pending_mutation: None,
+        drafts: Drafts::default(),
         reaction_menu: None,
         pending_reaction: None,
         reaction_error: None,
@@ -786,6 +815,16 @@ fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Opt
     }
 }
 
+pub(crate) fn boot_with_drafts(
+    backend: Adapter,
+    scheme: crate::config::ColorScheme,
+    store: DraftStore,
+) -> (State, Task<Message>) {
+    let (mut state, task) = boot(backend, scheme);
+    state.drafts.store = Some(store);
+    (state, task)
+}
+
 /// Applies backend events and command results to application state.
 pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
     if state.closing_window.is_some() && !matches!(message, Message::BackendShutdownFinished(_)) {
@@ -797,7 +836,15 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             close_media_view(state);
             let backend = state.backend.clone();
             return Task::perform(
-                async move { backend.shutdown().await },
+                {
+                    let flush = state.drafts.store.as_ref().map(DraftStore::flush);
+                    async move {
+                        if let Some(flush) = flush {
+                            let _ = flush.await;
+                        }
+                        backend.shutdown().await
+                    }
+                },
                 Message::BackendShutdownFinished,
             );
         }
@@ -925,6 +972,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.recent_emojis.insert(0, glyph);
                 state.recent_emojis.truncate(24);
                 state.send_error = None;
+                return save_composer_draft(state);
             }
         }
         Message::FocusEmoji { index, row } => {
@@ -979,6 +1027,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.edit = None;
                 state.delete_confirmation = None;
                 state.pending_mutation = None;
+                let store = state.drafts.store.take();
+                state.drafts = Drafts {
+                    store,
+                    ..Drafts::default()
+                };
                 state.reaction_menu = None;
                 state.pending_reaction = None;
                 state.reaction_error = None;
@@ -1058,7 +1111,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 } else {
                     Task::none()
                 };
-                return Task::batch([dialog_task, retry_open_history(state)]);
+                let draft_task = sync_active_draft(state);
+                return Task::batch([dialog_task, retry_open_history(state), draft_task]);
             }
         }
         Message::BackendEvent(BackendEvent::AuthorizationError(error)) => {
@@ -1314,6 +1368,119 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::BackendEvent(BackendEvent::ChatUpdated(..) | BackendEvent::ChatRemoved(..)) => {}
+        Message::BackendEvent(BackendEvent::AccountIdentified(account)) => {
+            if state.drafts.account != Some(account) {
+                state.drafts.account = Some(account);
+                if let (Some(chat_id), Some(record), Some(store)) = (
+                    state.open_chat_id,
+                    &state.drafts.active,
+                    &state.drafts.store,
+                ) {
+                    let revision = record.revision;
+                    let write = store.write((account, chat_id), record.clone());
+                    return Task::perform(
+                        async move { write.await.is_ok_and(|result| result.is_ok()) },
+                        move |saved| Message::DraftStored(chat_id, revision, saved),
+                    );
+                }
+                return begin_draft_read(state);
+            }
+        }
+        Message::BackendEvent(BackendEvent::ChatDraft {
+            chat_id,
+            request,
+            draft,
+        }) => {
+            if state.open_chat_id == Some(chat_id)
+                && (request.is_none() || request == state.drafts.read_request)
+            {
+                state.drafts.remote = Some(draft);
+                apply_remote_draft(state);
+            }
+        }
+        Message::BackendEvent(BackendEvent::DraftSynced {
+            chat_id,
+            revision,
+            accepted,
+        }) => {
+            if accepted
+                && state.open_chat_id == Some(chat_id)
+                && let Some(active) = state.drafts.active.as_mut()
+                && active.revision == revision
+                && active.dirty
+            {
+                active.dirty = false;
+                if let Some(key) = draft_key(state, chat_id)
+                    && let (Some(store), Some(active)) = (&state.drafts.store, &state.drafts.active)
+                {
+                    drop(store.replace(key, revision, active.clone()));
+                }
+            }
+        }
+        Message::DraftRead(request, result) => {
+            if state.drafts.read_request == Some(request) {
+                state.drafts.local_loading = false;
+                match result {
+                    Ok(record) => {
+                        if state.drafts.active.is_none() {
+                            if let Some(record) = record {
+                                state.drafts.revision = state.drafts.revision.max(record.revision);
+                                set_draft_text(state, &record.text);
+                                state.drafts.active = Some(record);
+                            }
+                            apply_remote_draft(state);
+                            return sync_active_draft(state);
+                        }
+                    }
+                    Err(()) => state.drafts.error = true,
+                }
+            }
+        }
+        Message::DraftCommandQueued => {}
+        Message::DraftStored(chat_id, revision, saved) => {
+            if state.open_chat_id == Some(chat_id)
+                && state
+                    .drafts
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.revision == revision)
+            {
+                state.drafts.error = !saved;
+                return sync_active_draft(state);
+            }
+        }
+        Message::DraftCleared {
+            chat_id,
+            revision,
+            record,
+            cleared,
+        } => {
+            if cleared {
+                if state.open_chat_id == Some(chat_id)
+                    && state
+                        .drafts
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.revision == revision)
+                {
+                    state.drafts.active = Some(record.clone());
+                    state.drafts.recovery = false;
+                }
+                return sync_draft(state, chat_id, record);
+            }
+        }
+        Message::RestoreDraft => {
+            if state.drafts.recovery
+                && state.edit.is_none()
+                && state.composer.text().is_empty()
+                && let Some(record) = state.drafts.active.as_ref()
+            {
+                let text = record.text.clone();
+                set_draft_text(state, &text);
+                state.drafts.recovery = false;
+                return focus_conversation(state);
+            }
+        }
         Message::BackendEvent(BackendEvent::OpenChatSummary(summary)) => {
             if state.open_chat_id == Some(summary.id) {
                 if let Some(existing) = &mut state.open_chat_summary {
@@ -1458,6 +1625,14 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             local_message_id,
             message,
         }) => {
+            let draft_task = local_message_id.map_or_else(Task::none, |id| {
+                finish_draft_send(
+                    state,
+                    chat_id,
+                    id,
+                    message.send_status == crate::domain::SendStatus::Sent,
+                )
+            });
             if state.open_chat_id == Some(chat_id) {
                 if let Some(local_id) = local_message_id {
                     state.pending_sends.remove(&local_id);
@@ -1466,8 +1641,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     existing.id != old_message_id && Some(existing.id) != local_message_id
                 });
                 insert_live_message(state, *message);
-                return refresh_reply_previews(state);
+                return Task::batch([draft_task, refresh_reply_previews(state)]);
             }
+            return draft_task;
         }
         Message::BackendEvent(BackendEvent::MessageSendRejected {
             chat_id,
@@ -1477,6 +1653,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.open_chat_id == Some(chat_id) {
                 mark_send_failed(state, message_id, reason);
             }
+            return finish_draft_send(state, chat_id, message_id, false);
         }
         Message::BackendEvent(BackendEvent::MessageActionsLoaded { request_id, result }) => {
             apply_message_actions(state, request_id, result);
@@ -2194,6 +2371,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.send_error = None;
                 if state.edit.is_some() {
                     state.message_action_error = None;
+                } else if is_edit {
+                    return save_composer_draft(state);
                 }
             }
         }
@@ -2670,7 +2849,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return Task::none();
             }
             let count = state.attachments.len().max(1);
-            if state.pending_sends.len() + count > MAX_PENDING_SENDS {
+            if state.drafts.submissions.len() >= MAX_PENDING_SENDS
+                || state.pending_sends.len() + count > MAX_PENDING_SENDS
+            {
                 state.send_error = Some("Wait for earlier messages to finish sending.".into());
                 return Task::none();
             }
@@ -2687,6 +2868,20 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             let last_id = state.next_temporary_message_id;
             state.next_temporary_message_id -= count as i64;
             let message_ids: Vec<_> = (state.next_temporary_message_id + 1..=last_id).collect();
+            let draft_task = if state.drafts.store.is_some() && !text.is_empty() {
+                let task = save_draft_text(state, text.clone());
+                if let (Some(id), Some(record)) =
+                    (message_ids.first(), state.drafts.active.as_ref())
+                {
+                    state
+                        .drafts
+                        .submissions
+                        .insert(*id, (chat_id, record.revision));
+                }
+                task
+            } else {
+                Task::none()
+            };
             state
                 .pending_sends
                 .extend(message_ids.iter().map(|&id| (id, reply_to)));
@@ -2782,15 +2977,18 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             state.composer_has_text = false;
             state.send_error = None;
             let backend = state.backend.clone();
-            return Task::perform(
-                async move { backend.send_messages(chat_id, outgoing, reply_to).await },
-                move |result| Message::SendMessageCommandSent {
-                    chat_id,
-                    message_ids,
-                    reload_history,
-                    result,
-                },
-            );
+            return Task::batch([
+                draft_task,
+                Task::perform(
+                    async move { backend.send_messages(chat_id, outgoing, reply_to).await },
+                    move |result| Message::SendMessageCommandSent {
+                        chat_id,
+                        message_ids,
+                        reload_history,
+                        result,
+                    },
+                ),
+            ]);
         }
         Message::SendMessageCommandSent {
             chat_id,
@@ -2798,6 +2996,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             reload_history,
             result,
         } => {
+            if result.is_err() {
+                for &message_id in &message_ids {
+                    drop(finish_draft_send(state, chat_id, message_id, false));
+                }
+            }
             if state.open_chat_id == Some(chat_id) {
                 if result.is_err() {
                     for message_id in message_ids {
@@ -3554,13 +3757,215 @@ fn fail_chat_page(state: &mut State, request_id: u64, message: String) -> Task<M
     Task::none()
 }
 
+fn draft_key(state: &State, chat_id: i64) -> Option<(i64, i64)> {
+    Some((state.drafts.account?, chat_id))
+}
+
+fn begin_draft_read(state: &mut State) -> Task<Message> {
+    let Some(chat_id) = state.open_chat_id else {
+        return Task::none();
+    };
+    let Some(key) = draft_key(state, chat_id) else {
+        return Task::none();
+    };
+    let Some(store) = state.drafts.store.as_ref() else {
+        return Task::none();
+    };
+    let read = store.read(key);
+    let request = state.action_request_id();
+    state.drafts.read_request = Some(request);
+    state.drafts.local_loading = true;
+    let backend = state.backend.clone();
+    Task::batch([
+        Task::perform(
+            async move { read.await.ok().and_then(Result::ok).ok_or(()) },
+            move |result| Message::DraftRead(request, result),
+        ),
+        Task::perform(
+            async move { backend.read_draft(chat_id, request).await },
+            |_| Message::DraftCommandQueued,
+        ),
+    ])
+}
+
+fn set_draft_text(state: &mut State, text: &str) {
+    let content = text_editor::Content::with_text(text);
+    if let Some(edit) = &mut state.edit {
+        edit.draft = content;
+    } else {
+        state.composer = content;
+        state.refresh_composer_has_text();
+    }
+}
+
+fn apply_remote_draft(state: &mut State) {
+    if state.drafts.local_loading {
+        return;
+    }
+    let Some(Some(remote)) = state.drafts.remote.take() else {
+        return;
+    };
+    let revision = remote.date.max(0) as u64 * 1000;
+    if state
+        .drafts
+        .active
+        .as_ref()
+        .is_some_and(|active| active.dirty || active.revision / 1000 >= revision / 1000)
+    {
+        return;
+    }
+    state.drafts.revision = state.drafts.revision.max(revision);
+    set_draft_text(state, &remote.text);
+    let record = drafts::Record {
+        text: remote.text,
+        dirty: false,
+        revision,
+    };
+    if let (Some(key), Some(store)) = (
+        state.open_chat_id.and_then(|chat| draft_key(state, chat)),
+        &state.drafts.store,
+    ) {
+        drop(store.write(key, record.clone()));
+    }
+    state.drafts.active = Some(record);
+}
+
+fn draft_revision(state: &mut State) -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64);
+    state.drafts.revision = millis.max(state.drafts.revision.saturating_add(1));
+    state.drafts.revision
+}
+
+fn save_composer_draft(state: &mut State) -> Task<Message> {
+    if state.edit.is_some() {
+        return Task::none();
+    }
+    save_draft_text(state, state.composer.text())
+}
+
+fn save_draft_text(state: &mut State, text: String) -> Task<Message> {
+    let Some(chat_id) = state.open_chat_id else {
+        return Task::none();
+    };
+    if state.drafts.store.is_none() {
+        return Task::none();
+    }
+    state.drafts.recovery = false;
+    if state
+        .drafts
+        .active
+        .as_ref()
+        .is_some_and(|active| active.text == text)
+    {
+        return Task::none();
+    }
+    let revision = draft_revision(state);
+    let record = drafts::Record {
+        text,
+        dirty: true,
+        revision,
+    };
+    state.drafts.active = Some(record.clone());
+    if let (Some(key), Some(store)) = (draft_key(state, chat_id), &state.drafts.store) {
+        let write = store.write(key, record);
+        return Task::perform(
+            async move { write.await.is_ok_and(|result| result.is_ok()) },
+            move |saved| Message::DraftStored(chat_id, revision, saved),
+        );
+    }
+    Task::none()
+}
+
+fn sync_active_draft(state: &State) -> Task<Message> {
+    if let (Some(chat_id), Some(record)) = (state.open_chat_id, &state.drafts.active)
+        && record.dirty
+        && state.drafts.account.is_some()
+    {
+        return sync_draft(state, chat_id, record.clone());
+    }
+    Task::none()
+}
+
+fn sync_draft(state: &State, chat_id: i64, record: drafts::Record) -> Task<Message> {
+    if state.connection_state != Some(ConnectionState::Online) {
+        return Task::none();
+    }
+    let backend = state.backend.clone();
+    Task::perform(
+        async move {
+            backend
+                .sync_draft(chat_id, record.revision, record.text)
+                .await
+        },
+        |_| Message::DraftCommandQueued,
+    )
+}
+
+fn finish_draft_send(state: &mut State, chat_id: i64, id: i64, sent: bool) -> Task<Message> {
+    let Some((_, revision)) = state
+        .drafts
+        .submissions
+        .remove(&id)
+        .filter(|(chat, _)| *chat == chat_id)
+    else {
+        return Task::none();
+    };
+    if !sent {
+        if state.open_chat_id == Some(chat_id)
+            && state
+                .drafts
+                .active
+                .as_ref()
+                .is_some_and(|draft| draft.revision == revision)
+        {
+            state.drafts.recovery = true;
+        }
+        return Task::none();
+    }
+    if let Some(key) = draft_key(state, chat_id) {
+        let new_revision = draft_revision(state);
+        if let Some(store) = &state.drafts.store {
+            let record = drafts::Record {
+                dirty: true,
+                revision: new_revision,
+                text: String::new(),
+            };
+            let replace = store.replace(key, revision, record.clone());
+            return Task::perform(
+                async move { replace.await.is_ok_and(|result| matches!(result, Ok(true))) },
+                move |cleared| Message::DraftCleared {
+                    chat_id,
+                    revision,
+                    record,
+                    cleared,
+                },
+            );
+        }
+    }
+    Task::none()
+}
+
 fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -> Task<Message> {
     state.message_menu = None;
     state.reaction_menu = None;
     state.link_pending = None;
     state.link_error = None;
     let switched = state.open_chat_id != Some(chat_id);
+    let outgoing_draft = if switched {
+        sync_active_draft(state)
+    } else {
+        Task::none()
+    };
     if switched {
+        state.drafts.active = None;
+        state.drafts.remote = None;
+        state.drafts.read_request = None;
+        state.drafts.recovery = false;
+        state.drafts.error = false;
+        state.drafts.local_loading = false;
         state.reaction_error = None;
         tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
         state.open_chat_summary = state.chat(chat_id).cloned();
@@ -3625,7 +4030,13 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
     if message_id.is_some() {
         close_media_view(state);
     }
-    queue_open_history(state, chat_id)
+    let incoming_draft = if switched {
+        begin_draft_read(state)
+    } else {
+        Task::none()
+    };
+    let history = queue_open_history(state, chat_id);
+    Task::batch([outgoing_draft, incoming_draft, history])
 }
 
 fn request_search(state: &mut State, more: bool) -> Task<Message> {
@@ -4920,6 +5331,14 @@ impl State {
     pub(crate) fn message_action_error(&self) -> Option<&str> {
         self.message_action_error.as_deref()
     }
+    pub(crate) fn can_restore_draft(&self) -> bool {
+        self.drafts.recovery && self.edit.is_none() && !self.composer_has_text
+    }
+
+    pub(crate) fn draft_save_failed(&self) -> bool {
+        self.drafts.error
+    }
+
     pub(crate) fn reaction_menu(&self) -> Option<&ReactionMenu> {
         self.reaction_menu.as_ref()
     }

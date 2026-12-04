@@ -24,9 +24,13 @@ use iced::{
 use theme::metrics as m;
 
 /// Runs the application window.
-pub fn run(backend: Adapter, scheme: ColorScheme) -> iced::Result {
+pub(crate) fn run(
+    backend: Adapter,
+    scheme: ColorScheme,
+    draft_store: app::DraftStore,
+) -> iced::Result {
     run_window(
-        move || app::boot(backend.clone(), scheme),
+        move || app::boot_with_drafts(backend.clone(), scheme, draft_store.clone()),
         app::update,
         "Ticed",
         1.0,
