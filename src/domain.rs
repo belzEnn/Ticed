@@ -171,6 +171,23 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<(), String>,
     },
+    /// Available reactions for the message being inspected.
+    ReactionChoicesLoaded {
+        request_id: u64,
+        result: Result<Box<[ReactionKind]>, String>,
+    },
+    /// The result of adding or removing a reaction.
+    ReactionFinished {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    /// The available reactions in a chat changed.
+    ChatReactionChoicesChanged(i64),
+    /// Updated reactions for a message, including changes from another device.
+    MessageReactionsChanged {
+        address: MessageAddress,
+        reactions: Box<[MessageReaction]>,
+    },
     /// The display content of a message changed on Telegram.
     MessageContentChanged {
         address: MessageAddress,
@@ -550,6 +567,34 @@ pub enum MessageAction {
     Inspect,
     Edit(String),
     Delete(DeleteScope),
+    InspectReactions,
+    SetReaction { kind: ReactionKind, add: bool },
+}
+
+/// Telegram's identity for a reaction, independent of its presentation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReactionKind {
+    Emoji(Box<str>),
+    CustomEmoji(i64),
+    Paid,
+}
+
+impl ReactionKind {
+    pub(crate) fn glyph(&self) -> &str {
+        match self {
+            Self::Emoji(emoji) => emoji,
+            Self::CustomEmoji(_) => "✦",
+            Self::Paid => "⭐",
+        }
+    }
+}
+
+/// A reaction displayed on a history row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MessageReaction {
+    pub kind: ReactionKind,
+    pub count: u32,
+    pub chosen: bool,
 }
 
 /// Formatting flags that can apply to the same piece of message text.
@@ -939,6 +984,7 @@ pub struct ChatMessage {
     pub spoilers_revealed: bool,
     pub reply: Option<Box<MessageReply>>,
     pub forwarded_from: Option<Box<str>>,
+    pub reactions: Box<[MessageReaction]>,
 }
 
 impl ChatMessage {

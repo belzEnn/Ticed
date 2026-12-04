@@ -19,9 +19,9 @@ use crate::{
         Document, DownloadProgress, HistoryEdge, HistoryLocation, HistoryWindow, LocalAttachment,
         MAX_PENDING_SENDS, MEDIA_VISIBLE_LIMIT, MediaFormat, MediaPixels, MediaPreview,
         MediaSource, MediaViewProgress, MediaViewSource, MessageAction, MessageActions,
-        MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage, SearchPage,
-        SearchRequest, SearchScope, SendPermissions, TextStyle, VIDEO_PREVIEW_FPS, VideoControls,
-        VideoPreviewSource, VideoTimeline, VideoUpdate,
+        MessageAddress, MessageBody, MessagePreview, MessageReply, OutgoingMessage, ReactionKind,
+        SearchPage, SearchRequest, SearchScope, SendPermissions, TextStyle, VIDEO_PREVIEW_FPS,
+        VideoControls, VideoPreviewSource, VideoTimeline, VideoUpdate,
     },
     tg::{Adapter, AdapterCommandError},
 };
@@ -114,6 +114,9 @@ pub(crate) struct State {
     edit: Option<EditSession>,
     delete_confirmation: Option<DeleteConfirmation>,
     pending_mutation: Option<PendingMutation>,
+    reaction_menu: Option<ReactionMenu>,
+    pending_reaction: Option<PendingMutation>,
+    reaction_error: Option<String>,
     next_action_request_id: u64,
     message_action_error: Option<String>,
     reply_to: Option<i64>,
@@ -221,6 +224,12 @@ pub(crate) struct MessageMenu {
     pub position: Point,
     pub actions: MessageActions,
     pub request_id: Option<u64>,
+}
+
+/// Available reactions tied to the message menu that requested them.
+pub(crate) struct ReactionMenu {
+    request_id: u64,
+    pub choices: Option<Result<Box<[ReactionKind]>, String>>,
 }
 
 /// Current query, visible results, and cancellation for sidebar search.
@@ -544,6 +553,8 @@ pub(crate) enum Message {
         position: Point,
     },
     DismissMessageMenu,
+    OpenReactionMenu,
+    ToggleReaction(MessageAddress, ReactionKind),
     RevealSpoilers(MessageAddress),
     Escape,
     StartEdit(i64),
@@ -667,6 +678,9 @@ pub(crate) fn boot(
         edit: None,
         delete_confirmation: None,
         pending_mutation: None,
+        reaction_menu: None,
+        pending_reaction: None,
+        reaction_error: None,
         next_action_request_id: 0,
         message_action_error: None,
         reply_to: None,
@@ -764,8 +778,10 @@ fn message_menu_event(event: Event, status: event::Status, _: window::Id) -> Opt
         {
             Some(Message::DismissMessageMenu)
         }
-        Event::Mouse(mouse::Event::WheelScrolled { .. })
-        | Event::Window(window::Event::Resized(_)) => Some(Message::DismissMessageMenu),
+        Event::Mouse(mouse::Event::WheelScrolled { .. }) if status == event::Status::Ignored => {
+            Some(Message::DismissMessageMenu)
+        }
+        Event::Window(window::Event::Resized(_)) => Some(Message::DismissMessageMenu),
         _ => None,
     }
 }
@@ -963,6 +979,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.edit = None;
                 state.delete_confirmation = None;
                 state.pending_mutation = None;
+                state.reaction_menu = None;
+                state.pending_reaction = None;
+                state.reaction_error = None;
                 state.message_action_error = None;
                 state.messages.clear();
                 state.document_result = None;
@@ -1464,6 +1483,34 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::BackendEvent(BackendEvent::MessageMutationFinished { request_id, result }) => {
             finish_message_mutation(state, request_id, result);
+        }
+        Message::BackendEvent(BackendEvent::ReactionChoicesLoaded { request_id, result }) => {
+            apply_reaction_choices(state, request_id, result);
+        }
+        Message::BackendEvent(BackendEvent::ReactionFinished { request_id, result }) => {
+            finish_reaction(state, request_id, result);
+        }
+        Message::BackendEvent(BackendEvent::ChatReactionChoicesChanged(chat_id)) => {
+            if state.open_chat_id == Some(chat_id) && state.reaction_menu.is_some() {
+                return update(state, Message::OpenReactionMenu);
+            }
+        }
+        Message::BackendEvent(BackendEvent::MessageReactionsChanged { address, reactions }) => {
+            if state.open_chat_id == Some(address.chat_id) {
+                for message in state.messages.iter_mut().chain(&mut state.history_pins) {
+                    if message.id == address.message_id {
+                        message.reactions = reactions.clone();
+                    }
+                }
+                if state
+                    .message_menu
+                    .is_some_and(|menu| menu.message_id == address.message_id)
+                    && state.reaction_menu.is_some()
+                    && state.pending_reaction.is_none()
+                {
+                    return update(state, Message::OpenReactionMenu);
+                }
+            }
         }
         Message::BackendEvent(BackendEvent::MessageContentChanged { address, body }) => {
             for chat in state
@@ -2165,6 +2212,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 if request_id.is_some() {
                     state.message_action_error = None;
                 }
+                state.reaction_menu = None;
                 state.message_menu = Some(MessageMenu {
                     message_id,
                     position,
@@ -2198,7 +2246,68 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 message.spoilers_revealed = true;
             }
         }
-        Message::DismissMessageMenu => state.message_menu = None,
+        Message::DismissMessageMenu => {
+            state.message_menu = None;
+            state.reaction_menu = None;
+        }
+        Message::OpenReactionMenu => {
+            if let (Some(chat_id), Some(menu)) = (state.open_chat_id, state.message_menu) {
+                let request_id = state.action_request_id();
+                state.reaction_menu = Some(ReactionMenu {
+                    request_id,
+                    choices: None,
+                });
+                return request_message_action(
+                    state,
+                    request_id,
+                    MessageAddress {
+                        chat_id,
+                        message_id: menu.message_id,
+                    },
+                    MessageAction::InspectReactions,
+                );
+            }
+        }
+        Message::ToggleReaction(address, kind) => {
+            if state.pending_reaction.is_none()
+                && state.open_chat_id == Some(address.chat_id)
+                && kind != ReactionKind::Paid
+                && let Some(message) = state.referenceable_message(address.message_id)
+            {
+                let chosen = message
+                    .reactions
+                    .iter()
+                    .any(|reaction| reaction.chosen && reaction.kind == kind);
+                let offered = state
+                    .message_menu
+                    .is_some_and(|menu| menu.message_id == address.message_id)
+                    && state
+                        .reaction_menu
+                        .as_ref()
+                        .and_then(|menu| menu.choices.as_ref())
+                        .is_some_and(|choices| {
+                            choices
+                                .as_ref()
+                                .is_ok_and(|choices| choices.contains(&kind))
+                        });
+                if chosen || offered {
+                    state.message_menu = None;
+                    state.reaction_menu = None;
+                    state.reaction_error = None;
+                    let request_id = state.action_request_id();
+                    state.pending_reaction = Some(PendingMutation {
+                        request_id,
+                        address,
+                    });
+                    return request_message_action(
+                        state,
+                        request_id,
+                        address,
+                        MessageAction::SetReaction { kind, add: !chosen },
+                    );
+                }
+            }
+        }
         Message::Escape => {
             if state.ime_preedit {
                 return Task::none();
@@ -2298,6 +2407,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 {
                     finish_message_mutation(state, request_id, Err(error.to_string()));
                 } else {
+                    finish_reaction(state, request_id, Err(error.to_string()));
+                    apply_reaction_choices(state, request_id, Err(error.to_string()));
                     apply_message_actions(state, request_id, Err(error.to_string()));
                 }
             }
@@ -2654,6 +2765,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         spoilers_revealed: false,
                         reply: reply.clone(),
                         forwarded_from: None,
+                        reactions: Box::default(),
                     },
                 );
                 outgoing.push(OutgoingMessage {
@@ -3444,10 +3556,12 @@ fn fail_chat_page(state: &mut State, request_id: u64, message: String) -> Task<M
 
 fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -> Task<Message> {
     state.message_menu = None;
+    state.reaction_menu = None;
     state.link_pending = None;
     state.link_error = None;
     let switched = state.open_chat_id != Some(chat_id);
     if switched {
+        state.reaction_error = None;
         tracing::debug!(target: "tg_desktop_rs::perf", event = "switch_applied");
         state.open_chat_summary = state.chat(chat_id).cloned();
         state.open_chat_id = Some(chat_id);
@@ -3727,6 +3841,30 @@ fn request_message_action(
         async move { backend.message_action(address, request_id, action).await },
         move |result| Message::ActionQueued { request_id, result },
     )
+}
+
+fn apply_reaction_choices(
+    state: &mut State,
+    request_id: u64,
+    result: Result<Box<[ReactionKind]>, String>,
+) {
+    if state.message_menu.is_some()
+        && let Some(menu) = &mut state.reaction_menu
+        && menu.request_id == request_id
+    {
+        menu.choices = Some(result);
+    }
+}
+
+fn finish_reaction(state: &mut State, request_id: u64, result: Result<(), String>) {
+    if let Some(pending) = &state.pending_reaction
+        && pending.request_id == request_id
+    {
+        if state.open_chat_id == Some(pending.address.chat_id) {
+            state.reaction_error = result.err();
+        }
+        state.pending_reaction = None;
+    }
 }
 
 fn start_message_mutation(
@@ -4782,6 +4920,18 @@ impl State {
     pub(crate) fn message_action_error(&self) -> Option<&str> {
         self.message_action_error.as_deref()
     }
+    pub(crate) fn reaction_menu(&self) -> Option<&ReactionMenu> {
+        self.reaction_menu.as_ref()
+    }
+
+    pub(crate) fn reaction_pending(&self) -> bool {
+        self.pending_reaction.is_some()
+    }
+
+    pub(crate) fn reaction_error(&self) -> Option<&str> {
+        self.reaction_error.as_deref()
+    }
+
     pub(crate) fn message_menu(&self) -> Option<MessageMenu> {
         self.message_menu
             .filter(|menu| self.referenceable_message(menu.message_id).is_some())
@@ -5929,6 +6079,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         }
     }
 
@@ -6445,6 +6596,45 @@ mod tests {
             messages[1].reply.as_ref().unwrap().display_text(),
             "Original message unavailable"
         );
+    }
+
+    #[test]
+    fn rejected_reaction_keeps_the_latest_confirmed_count() {
+        let address = MessageAddress {
+            chat_id: 1,
+            message_id: 42,
+        };
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], vec![message(42)]);
+        let kind = ReactionKind::Emoji("👍".into());
+        let confirmed = crate::domain::MessageReaction {
+            kind: kind.clone(),
+            count: 2,
+            chosen: true,
+        };
+        state.messages[0].reactions = Box::new([confirmed.clone()]);
+        drop(update(&mut state, Message::ToggleReaction(address, kind)));
+        let request_id = state.pending_reaction.as_ref().unwrap().request_id;
+        assert_eq!(state.messages[0].reactions[..], [confirmed.clone()]);
+        let external = crate::domain::MessageReaction {
+            count: 3,
+            ..confirmed
+        };
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::MessageReactionsChanged {
+                address,
+                reactions: Box::new([external.clone()]),
+            }),
+        ));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ReactionFinished {
+                request_id,
+                result: Err("Rejected".into()),
+            }),
+        ));
+        assert_eq!(state.messages[0].reactions[..], [external]);
+        assert_eq!(state.reaction_error(), Some("Rejected"));
     }
 
     fn conversation_with_own_message(actions: MessageActions) -> State {

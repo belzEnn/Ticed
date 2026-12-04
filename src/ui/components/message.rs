@@ -86,6 +86,7 @@ pub(super) fn layout_signature(
     message.is_edited.hash(&mut hash);
     message.date.hash(&mut hash);
     message.forwarded_from.hash(&mut hash);
+    message.reactions.hash(&mut hash);
     outgoing_check_mark(message, chat.last_read_outbox_message_id).hash(&mut hash);
     message.reply.as_deref().map(reply_text).hash(&mut hash);
     hash.finish()
@@ -230,6 +231,25 @@ pub(super) fn view<'a>(
         }
     } else {
         body = body.push(content_with_metadata(content.view(address, link), meta));
+    }
+    if !message.reactions.is_empty() {
+        let mut reactions = row![].spacing(4);
+        for reaction in &message.reactions {
+            let selected = reaction.chosen;
+            let mut chip = iced::widget::button(
+                text(format!("{} {}", reaction.kind.glyph(), reaction.count)).size(ty::CAPTION),
+            )
+            .padding([2, 5])
+            .style(move |theme, status| appearance::chat_button(theme, status, selected));
+            if message.can_reference
+                && selected
+                && reaction.kind != crate::domain::ReactionKind::Paid
+            {
+                chip = chip.on_press(HistoryEvent::ToggleReaction(address, reaction.kind.clone()));
+            }
+            reactions = reactions.push(chip);
+        }
+        body = body.push(reactions.wrap());
     }
     let radius = bubble_radius(style.group, outgoing);
     let bubble = container(body)
@@ -943,6 +963,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         };
         let status = MediaViewerStatus::Transferring(MediaViewProgress::Playing);
         let mut row = view(
@@ -1081,6 +1102,7 @@ mod tests {
             spoilers_revealed: false,
             reply: None,
             forwarded_from: None,
+            reactions: Box::default(),
         };
         assert_eq!(outgoing_check_mark(&message, Some(41)), Some("✓"));
         assert_eq!(outgoing_check_mark(&message, Some(42)), Some("✓✓"));
