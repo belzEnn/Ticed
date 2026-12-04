@@ -128,6 +128,7 @@ pub(crate) struct State {
     voice: Option<VoiceSession>,
     peer_panel: Option<PeerPanel>,
     peer_image: VisibleMedia,
+    pinned: PinnedMessages,
     sticker_media: VisibleMedia,
     reaction_menu: Option<ReactionMenu>,
     pending_reaction: Option<PendingMutation>,
@@ -212,6 +213,19 @@ pub(crate) struct StickerPicker {
     pub selected: Option<i64>,
     pub stickers: Option<Result<Box<[StickerChoice]>, &'static str>>,
     request_id: u64,
+}
+
+/// Bounded view of pinned messages in the open conversation.
+#[derive(Default)]
+pub(crate) struct PinnedMessages {
+    pub banner: Option<crate::domain::PinnedEntry>,
+    pub list_open: bool,
+    pub page: Option<Result<crate::domain::PinnedPage, &'static str>>,
+    pub from: i64,
+    pub error: Option<String>,
+    banner_request: Option<u64>,
+    page_request: Option<u64>,
+    mutation: Option<u64>,
 }
 
 /// Loading state for the profile opened from the conversation header.
@@ -697,6 +711,14 @@ pub(crate) enum Message {
     },
     DismissMessageMenu,
     OpenReactionMenu,
+    ToggleMessagePin,
+    OpenPinnedPage(i64),
+    ClosePinnedPage,
+    JumpToPinned(i64),
+    PinnedRequestFailed {
+        request_id: u64,
+        from: Option<i64>,
+    },
     ToggleReaction(MessageAddress, ReactionKind),
     RevealSpoilers(MessageAddress),
     Escape,
@@ -829,6 +851,7 @@ pub(crate) fn boot(
         voice: None,
         peer_panel: None,
         peer_image: VisibleMedia::default(),
+        pinned: PinnedMessages::default(),
         sticker_media: VisibleMedia::default(),
         reaction_menu: None,
         pending_reaction: None,
@@ -1410,6 +1433,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.peer_panel = None;
                 state.peer_image.reset();
                 drop(cancel_voice(state));
+                state.pinned = PinnedMessages::default();
                 state.chat_menu = None;
                 state.chat_action = None;
                 state.chat_action_error = None;
@@ -2246,6 +2270,105 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             finish_voice_send(state, chat_id, message_id, false);
             return finish_draft_send(state, chat_id, message_id, false);
         }
+        Message::BackendEvent(BackendEvent::MessagePinChanged { address, pinned }) => {
+            if state.open_chat_id == Some(address.chat_id) {
+                for message in state.messages.iter_mut().chain(&mut state.history_pins) {
+                    if message.id == address.message_id {
+                        message.is_pinned = pinned;
+                    }
+                }
+                return refresh_message_pins(state, address.chat_id);
+            }
+        }
+        Message::BackendEvent(BackendEvent::MessagePinFinished { request_id, result }) => {
+            if state.pinned.mutation == Some(request_id) {
+                state.pinned.mutation = None;
+                state.pinned.error = result.err();
+                if state.pinned.error.is_none()
+                    && let Some(chat_id) = state.open_chat_id
+                {
+                    return refresh_message_pins(state, chat_id);
+                }
+            }
+        }
+        Message::BackendEvent(BackendEvent::PinnedBannerLoaded {
+            chat_id,
+            request_id,
+            message,
+        }) => {
+            if state.open_chat_id == Some(chat_id)
+                && state.pinned.banner_request == Some(request_id)
+            {
+                state.pinned.banner = message;
+                state.pinned.banner_request = None;
+            }
+        }
+        Message::BackendEvent(BackendEvent::PinnedPageLoaded {
+            chat_id,
+            request_id,
+            result,
+        }) => {
+            if state.open_chat_id == Some(chat_id) && state.pinned.page_request == Some(request_id)
+            {
+                state.pinned.page = Some(result);
+                state.pinned.page_request = None;
+            }
+        }
+        Message::PinnedRequestFailed { request_id, from } => {
+            if from.is_some() && state.pinned.page_request == Some(request_id) {
+                state.pinned.page = Some(Err("Telegram is unavailable."));
+                state.pinned.page_request = None;
+            }
+        }
+        Message::OpenPinnedPage(from) => {
+            if let Some(chat_id) = state.open_chat_id {
+                state.pinned.list_open = true;
+                state.pinned.page = None;
+                state.pinned.from = from;
+                return request_message_pins(state, chat_id, Some(from));
+            }
+        }
+        Message::ClosePinnedPage => {
+            state.pinned.list_open = false;
+            state.pinned.page_request = None;
+            state.pinned.page = None;
+        }
+        Message::JumpToPinned(message_id) => {
+            if let Some(chat_id) = state.open_chat_id {
+                state.pinned.list_open = false;
+                state.pinned.page_request = None;
+                state.pinned.page = None;
+                return update(
+                    state,
+                    Message::GoToReply(MessageAddress {
+                        chat_id,
+                        message_id,
+                    }),
+                );
+            }
+        }
+        Message::ToggleMessagePin => {
+            if state.pinned.mutation.is_none()
+                && let (Some(chat_id), Some(menu)) = (state.open_chat_id, state.message_menu)
+                && menu.actions.can_pin
+                && let Some(message) = state.referenceable_message(menu.message_id)
+            {
+                let pin = !message.is_pinned;
+                let request_id = state.action_request_id();
+                state.message_menu = None;
+                state.pinned.error = None;
+                state.pinned.mutation = Some(request_id);
+                return request_message_action(
+                    state,
+                    request_id,
+                    MessageAddress {
+                        chat_id,
+                        message_id: menu.message_id,
+                    },
+                    MessageAction::Pin(pin),
+                );
+            }
+        }
         Message::BackendEvent(BackendEvent::MessageActionsLoaded { request_id, result }) => {
             apply_message_actions(state, request_id, result);
         }
@@ -2974,11 +3097,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         } => {
             if state.open_chat_id == Some(chat_id)
                 && state.delete_confirmation.is_none()
-                && let Some(message) = state.referenceable_message(message_id)
+                && state.referenceable_message(message_id).is_some()
             {
-                let request_id =
-                    (message.is_outgoing && state.edit.is_none() && !state.mutation_pending())
-                        .then(|| state.action_request_id());
+                let request_id = Some(state.action_request_id());
                 if request_id.is_some() {
                     state.message_action_error = None;
                 }
@@ -3084,6 +3205,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             if state.attachment_review.is_some() || state.attachments_preparing() {
                 return update(state, Message::CancelAttachmentReview);
+            } else if state.pinned.list_open {
+                return update(state, Message::ClosePinnedPage);
             } else if state.peer_panel.is_some() {
                 return update(state, Message::ClosePeerPanel);
             } else if state.media_viewer.is_some() {
@@ -3182,6 +3305,9 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     .is_some_and(|pending| pending.request_id == request_id)
                 {
                     finish_message_mutation(state, request_id, Err(error.to_string()));
+                } else if state.pinned.mutation == Some(request_id) {
+                    state.pinned.mutation = None;
+                    state.pinned.error = Some(error.to_string());
                 } else {
                     finish_reaction(state, request_id, Err(error.to_string()));
                     apply_reaction_choices(state, request_id, Err(error.to_string()));
@@ -3540,6 +3666,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         reply: reply.clone(),
                         forwarded_from: None,
                         reactions: Box::default(),
+                        is_pinned: false,
                     },
                 );
                 outgoing.push(OutgoingMessage {
@@ -3729,6 +3856,7 @@ fn send_composer_media(state: &mut State, chat_id: i64, media: ComposerMedia) ->
             reply,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         },
     );
     state.send_error = None;
@@ -4721,6 +4849,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         Task::none()
     };
     if switched {
+        state.pinned = PinnedMessages::default();
         state.peer_panel = None;
         state.peer_image.reset();
         drop(cancel_voice(state));
@@ -4859,6 +4988,7 @@ fn queue_open_history(state: &mut State, chat_id: i64) -> Task<Message> {
     let backend = state.backend.clone();
     let request_id = state.action_request_id();
     state.history_open_request = Some(request_id);
+    state.pinned.banner_request = Some(request_id);
     if let Some(location) = &mut state.history_location {
         location.request_id = request_id;
     }
@@ -5007,6 +5137,35 @@ fn finish_read_receipt(state: &mut State, request_id: u64, accepted: bool) -> Ta
     request_read_receipt(state)
 }
 
+fn request_message_pins(state: &mut State, chat_id: i64, from: Option<i64>) -> Task<Message> {
+    let request_id = state.action_request_id();
+    if from.is_some() {
+        state.pinned.page_request = Some(request_id);
+    } else {
+        state.pinned.banner_request = Some(request_id);
+    }
+    let backend = state.backend.clone();
+    Task::perform(
+        async move { backend.load_pinned(chat_id, request_id, from).await },
+        move |result| {
+            if result.is_err() {
+                Message::PinnedRequestFailed { request_id, from }
+            } else {
+                Message::DraftCommandQueued
+            }
+        },
+    )
+}
+
+fn refresh_message_pins(state: &mut State, chat_id: i64) -> Task<Message> {
+    let banner = request_message_pins(state, chat_id, None);
+    if state.pinned.list_open {
+        Task::batch([banner, update(state, Message::OpenPinnedPage(0))])
+    } else {
+        banner
+    }
+}
+
 fn request_message_action(
     state: &State,
     request_id: u64,
@@ -5119,9 +5278,11 @@ fn apply_message_actions(
             MessageActions::default()
         }
     };
-    actions.can_edit &= state
-        .referenceable_message(menu.message_id)
-        .is_some_and(|message| message.is_text);
+    let message = state.referenceable_message(menu.message_id);
+    actions.can_edit &= message.is_some_and(|message| message.is_outgoing && message.is_text);
+    let outgoing = message.is_some_and(|message| message.is_outgoing);
+    actions.can_delete_for_self &= outgoing;
+    actions.can_delete_for_everyone &= outgoing;
     state.message_menu = Some(MessageMenu {
         actions,
         request_id: None,
@@ -6061,6 +6222,14 @@ impl State {
         self.video.next_frame
     }
 
+    pub(crate) fn pinned_messages(&self) -> &PinnedMessages {
+        &self.pinned
+    }
+
+    pub(crate) fn can_change_message_pin(&self) -> bool {
+        self.pinned.mutation.is_none()
+    }
+
     pub(crate) fn peer_panel_is_group(&self) -> bool {
         self.open_chat_id
             .and_then(|chat| self.chat(chat))
@@ -6437,6 +6606,7 @@ pub(crate) fn visual_demo_update(state: &mut State, message: Message) -> Task<Me
                     request_id,
                     Ok(MessageActions {
                         can_edit: true,
+                        can_pin: true,
                         can_delete_for_self: true,
                         can_delete_for_everyone: true,
                     }),
@@ -7346,6 +7516,7 @@ mod tests {
             reply: None,
             forwarded_from: None,
             reactions: Box::default(),
+            is_pinned: false,
         }
     }
 
@@ -7862,6 +8033,20 @@ mod tests {
             messages[1].reply.as_ref().unwrap().display_text(),
             "Original message unavailable"
         );
+    }
+
+    #[test]
+    fn jumping_to_an_unloaded_pin_locates_a_history_window() {
+        let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], vec![message(42)]);
+        drop(update(&mut state, Message::JumpToPinned(7)));
+        assert_eq!(
+            state.history_location.unwrap().address,
+            MessageAddress {
+                chat_id: 1,
+                message_id: 7
+            }
+        );
+        assert!(state.history_loading);
     }
 
     #[test]

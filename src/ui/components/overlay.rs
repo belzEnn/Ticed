@@ -284,14 +284,19 @@ pub(in crate::ui) fn attachment_review<'a>(
 }
 
 pub(in crate::ui) fn message_menu(
+    state: &app::State,
     menu: app::MessageMenu,
-    chat_id: Option<i64>,
-    reaction_menu: Option<&app::ReactionMenu>,
-    reaction_pending: bool,
-    can_reply: bool,
-    can_forward: bool,
-    can_change: bool,
 ) -> Element<'_, app::Message> {
+    let chat_id = state.open_chat_id();
+    let reaction_menu = state.reaction_menu();
+    let reaction_pending = state.reaction_pending();
+    let pinned = state
+        .referenceable_message(menu.message_id)
+        .is_some_and(|message| message.is_pinned);
+    let can_change_pin = state.can_change_message_pin();
+    let can_reply = !state.is_editing();
+    let can_forward = !state.forward_pending();
+    let can_change = !state.is_editing() && !state.mutation_pending();
     responsive(move |available| {
         if let (Some(chat_id), Some(reaction_menu)) = (chat_id, reaction_menu) {
             let mut panel = column![].spacing(4);
@@ -359,6 +364,17 @@ pub(in crate::ui) fn message_menu(
         .spacing(m::MENU_SPACING);
         let mut item_count = 3;
         let mut separator = 0.0;
+        if menu.actions.can_pin {
+            actions = actions.push(menu_button(
+                if pinned {
+                    "Unpin message"
+                } else {
+                    "Pin message"
+                },
+                can_change_pin.then_some(app::Message::ToggleMessagePin),
+            ));
+            item_count += 1;
+        }
         if menu.actions.can_edit {
             actions = actions.push(menu_button(
                 "Edit",
@@ -395,6 +411,109 @@ pub(in crate::ui) fn message_menu(
         pin(opaque(panel))
             .position(menu_position(menu.position, available, height))
             .into()
+    })
+    .into()
+}
+
+pub(in crate::ui) fn pinned_banner(pin: &crate::domain::PinnedEntry) -> Element<'_, app::Message> {
+    let summary = column![
+        text("Pinned message")
+            .size(ty::CAPTION)
+            .font(ty::HEADING_FONT),
+        super::labels::line(pin.text.as_ref(), ty::BODY_FONT, ty::PREVIEW, 18.0, true),
+    ]
+    .width(Fill);
+    container(
+        row![
+            focus_button(
+                button(summary)
+                    .width(Fill)
+                    .style(appearance::toolbar_action),
+                Some(app::Message::JumpToPinned(pin.id)),
+                None
+            ),
+            focus_button(
+                button("All pins").style(appearance::toolbar_action),
+                Some(app::Message::OpenPinnedPage(0)),
+                None
+            ),
+        ]
+        .align_y(iced::Alignment::Center)
+        .spacing(8),
+    )
+    .padding([3, 12])
+    .width(Fill)
+    .style(appearance::surface)
+    .into()
+}
+
+pub(in crate::ui) fn pinned_page(pinned: &app::PinnedMessages) -> Element<'_, app::Message> {
+    responsive(move |bounds| {
+        let mut content = column![
+            row![
+                text("Pinned messages").font(ty::HEADING_FONT).width(Fill),
+                icon_button(
+                    Icon::Close,
+                    "Close pins (Esc)",
+                    32,
+                    Some(app::Message::ClosePinnedPage),
+                    appearance::toolbar_action
+                ),
+            ]
+            .align_y(iced::Alignment::Center)
+        ]
+        .spacing(6);
+        match pinned.page.as_ref() {
+            None => content = content.push(text("Loading pinned messages…")),
+            Some(Err(error)) => {
+                content = content
+                    .push(text(*error).style(appearance::error_text))
+                    .push(
+                        button("Retry")
+                            .style(appearance::toolbar_action)
+                            .on_press(app::Message::OpenPinnedPage(pinned.from)),
+                    );
+            }
+            Some(Ok(page)) => {
+                if page.entries.is_empty() {
+                    content = content.push(text("No pinned messages found."));
+                }
+                for pin in &page.entries {
+                    content = content.push(focus_button(
+                        button(text(pin.text.as_ref()))
+                            .style(appearance::toolbar_action)
+                            .width(Fill),
+                        Some(app::Message::JumpToPinned(pin.id)),
+                        None,
+                    ));
+                }
+                if let Some(next) = page.next.filter(|&next| next != pinned.from) {
+                    content = content.push(
+                        button("More pins")
+                            .style(appearance::toolbar_action)
+                            .on_press(app::Message::OpenPinnedPage(next)),
+                    );
+                }
+            }
+        }
+        stack![
+            opaque(
+                iced::widget::mouse_area(container(space()).width(Fill).height(Fill).style(|_| {
+                    container::Style::default().background(Color::BLACK.scale_alpha(0.4))
+                }))
+                .on_press(app::Message::ClosePinnedPage)
+            ),
+            center(opaque(
+                container(scrollable(content))
+                    .width(420.0_f32.min(bounds.width - 24.0))
+                    .max_height(520.0_f32.min(bounds.height - 24.0))
+                    .padding(16)
+                    .style(appearance::popup)
+            )),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     })
     .into()
 }

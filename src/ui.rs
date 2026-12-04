@@ -60,7 +60,8 @@ fn run_window(
 
 fn workspace(state: &app::State) -> Element<'_, app::Message> {
     let open_chat = state.open_chat_id().and_then(|id| state.chat(id));
-    let modal = state.chat_menu().is_some()
+    let modal = state.pinned_messages().list_open
+        || state.chat_menu().is_some()
         || state.peer_panel().is_some()
         || state.attachment_review().is_some()
         || state.media_viewer().is_some()
@@ -74,10 +75,15 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
             - m::PANE_DIVIDER as f32
             - if dock { 301.0 } else { 0.0 };
         let inset = m::lane_inset(chat_width);
-        let mut conversation = column![
-            components::chat_header(state, open_chat, inset),
-            history::view(state, open_chat),
-        ];
+        let mut conversation = column![components::chat_header(state, open_chat, inset)];
+        if let Some(pin) = &state.pinned_messages().banner {
+            conversation = conversation.push(overlay::pinned_banner(pin));
+        }
+        conversation = conversation.push(history::view(state, open_chat));
+        if let Some(error) = &state.pinned_messages().error {
+            conversation =
+                conversation.push(text(error).size(13).style(theme::appearance::error_text));
+        }
         if let Some(error) = state.link_error() {
             conversation = conversation.push(
                 row![
@@ -134,7 +140,9 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
         )
     });
     let mut layers = stack![main].width(Fill).height(Fill);
-    if let Some(panel) = state.peer_panel() {
+    if state.pinned_messages().list_open {
+        layers = layers.push(overlay::pinned_page(state.pinned_messages()));
+    } else if let Some(panel) = state.peer_panel() {
         layers = layers.push(overlay::peer_panel(
             state,
             panel,
@@ -164,15 +172,7 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                 mouse_area(space().width(Fill).height(Fill))
                     .on_press(app::Message::DismissMessageMenu),
             )
-            .push(overlay::message_menu(
-                menu,
-                state.open_chat_id(),
-                state.reaction_menu(),
-                state.reaction_pending(),
-                !state.is_editing(),
-                !state.forward_pending(),
-                !state.is_editing() && !state.mutation_pending(),
-            ));
+            .push(overlay::message_menu(state, menu));
     } else if let Some((menu, chat)) = state.chat_menu() {
         layers = layers
             .push(

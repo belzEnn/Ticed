@@ -522,6 +522,7 @@ pub(super) fn chat_message(
         reply,
         forwarded_from,
         reactions: message_reactions(message.interaction_info),
+        is_pinned: message.is_pinned,
     }
 }
 
@@ -1088,10 +1089,31 @@ fn append_run(runs: &mut Vec<TextRun>, end: usize, style: TextStyle) {
     }
 }
 
+pub(super) fn pinned_entry(message: tdlib_rs::types::Message) -> crate::domain::PinnedEntry {
+    crate::domain::PinnedEntry {
+        id: message.id,
+        text: MessagePreview::snippet(&preview_text(&message.content)),
+    }
+}
+
+pub(super) fn pinned_page(page: tdlib_rs::enums::FoundChatMessages) -> crate::domain::PinnedPage {
+    let tdlib_rs::enums::FoundChatMessages::FoundChatMessages(page) = page;
+    crate::domain::PinnedPage {
+        entries: page
+            .messages
+            .into_iter()
+            .filter(|entry| entry.is_pinned)
+            .map(pinned_entry)
+            .collect(),
+        next: (page.next_from_message_id > 0).then_some(page.next_from_message_id),
+    }
+}
+
 pub(super) fn message_actions(properties: tdlib_rs::enums::MessageProperties) -> MessageActions {
     let tdlib_rs::enums::MessageProperties::MessageProperties(properties) = properties;
     MessageActions {
         can_edit: properties.can_be_edited,
+        can_pin: properties.can_be_pinned,
         can_delete_for_self: properties.can_be_deleted_only_for_self,
         can_delete_for_everyone: properties.can_be_deleted_for_all_users,
     }
@@ -1120,6 +1142,13 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
         {
             Some(BackendEvent::InstalledStickersChanged)
         }
+        Update::MessageIsPinned(update) => Some(BackendEvent::MessagePinChanged {
+            address: MessageAddress {
+                chat_id: update.chat_id,
+                message_id: update.message_id,
+            },
+            pinned: update.is_pinned,
+        }),
         Update::MessageInteractionInfo(update) => Some(BackendEvent::MessageReactionsChanged {
             address: MessageAddress {
                 chat_id: update.chat_id,

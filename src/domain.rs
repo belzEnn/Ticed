@@ -193,6 +193,28 @@ pub enum BackendEvent {
         message_id: i64,
         reason: SendFailure,
     },
+    /// Current pinned message changed on Telegram.
+    MessagePinChanged {
+        address: MessageAddress,
+        pinned: bool,
+    },
+    /// An operation requested from the message context menu finished.
+    MessagePinFinished {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    /// The newest pinned message for the open conversation.
+    PinnedBannerLoaded {
+        chat_id: i64,
+        request_id: u64,
+        message: Option<PinnedEntry>,
+    },
+    /// A bounded page of pinned messages.
+    PinnedPageLoaded {
+        chat_id: i64,
+        request_id: u64,
+        result: Result<PinnedPage, &'static str>,
+    },
     /// Permissions for the message whose context menu was opened.
     MessageActionsLoaded {
         request_id: u64,
@@ -644,6 +666,7 @@ pub struct MessageAddress {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MessageActions {
     pub can_edit: bool,
+    pub can_pin: bool,
     pub can_delete_for_self: bool,
     pub can_delete_for_everyone: bool,
 }
@@ -661,6 +684,7 @@ pub enum MessageAction {
     Edit(String),
     Delete(DeleteScope),
     InspectReactions,
+    Pin(bool),
     SetReaction { kind: ReactionKind, add: bool },
 }
 
@@ -1055,6 +1079,20 @@ pub enum SenderId {
     Chat(i64),
 }
 
+/// A short pinned message summary suitable for the banner or a selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedEntry {
+    pub id: i64,
+    pub text: Box<str>,
+}
+
+/// One page of confirmed message pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPage {
+    pub entries: Box<[PinnedEntry]>,
+    pub next: Option<i64>,
+}
+
 /// A message row with backend-independent display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -1078,6 +1116,7 @@ pub struct ChatMessage {
     pub reply: Option<Box<MessageReply>>,
     pub forwarded_from: Option<Box<str>>,
     pub reactions: Box<[MessageReaction]>,
+    pub is_pinned: bool,
 }
 
 impl ChatMessage {
