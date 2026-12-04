@@ -175,6 +175,47 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
         }));
         conversation = conversation.push(container(scrollable(files)).max_height(112));
     }
+    if let Some(voice) = state.voice_capture_status() {
+        use app::VoiceStatus;
+        let (seconds, label, action) = match voice {
+            VoiceStatus::Recording {
+                seconds,
+                stopping: false,
+            } => (seconds, "Stop", Some(app::Message::FinishVoiceCapture)),
+            VoiceStatus::Recording {
+                seconds,
+                stopping: true,
+            } => (seconds, "Finishing…", None),
+            VoiceStatus::Ready(seconds) => {
+                (seconds, "Listen", Some(app::Message::PlayVoiceCapture))
+            }
+            VoiceStatus::Preview(seconds) => (
+                seconds,
+                "Stop playback",
+                Some(app::Message::PlayVoiceCapture),
+            ),
+            VoiceStatus::Sending(seconds) => (seconds, "Sending…", None),
+        };
+        let cancel =
+            (!matches!(voice, VoiceStatus::Sending(_))).then_some(app::Message::CancelVoiceCapture);
+        let send = matches!(voice, VoiceStatus::Ready(_)).then_some(app::Message::SendVoiceCapture);
+        conversation = conversation.push(
+            row![
+                text(format!("Voice · {}:{:02}", seconds / 60, seconds % 60)).width(Fill),
+                button(label)
+                    .style(appearance::toolbar_action)
+                    .on_press_maybe(action),
+                button("Cancel")
+                    .style(appearance::toolbar_action)
+                    .on_press_maybe(cancel),
+                button("Send voice")
+                    .style(appearance::primary_action)
+                    .on_press_maybe(send),
+            ]
+            .align_y(iced::Alignment::Center)
+            .spacing(m::GAP),
+        );
+    }
     if state.composer_visible() {
         let mut controls = row![icon_button(
             Icon::Emoji,
@@ -195,6 +236,15 @@ pub(in crate::ui) fn view(state: &app::State, inset: f32) -> Element<'_, app::Me
                 state
                     .can_choose_attachments()
                     .then_some(app::Message::ChooseAttachments),
+                appearance::toolbar_action,
+            ));
+        }
+        if state.can_record_voice() && !can_submit {
+            controls = controls.push(icon_button(
+                Icon::Microphone,
+                "Record voice message",
+                40,
+                Some(app::Message::StartVoiceCapture),
                 appearance::toolbar_action,
             ));
         }

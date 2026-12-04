@@ -493,6 +493,64 @@ impl Adapter {
             .await
     }
 
+    pub(crate) fn record_voice(
+        control: watch::Receiver<bool>,
+        finished: oneshot::Sender<()>,
+    ) -> impl iced::futures::Stream<Item = crate::domain::VoiceCapture> + Send + 'static {
+        stream::channel(
+            4,
+            move |mut events: iced::futures::channel::mpsc::Sender<_>| async move {
+                let output = events.clone();
+                let (reply, result) = oneshot::channel();
+                let worker =
+                    thread::Builder::new()
+                        .name("voice-recorder".into())
+                        .spawn(move || {
+                            let result = super::recorder::capture(control, output);
+                            let _ = finished.send(());
+                            let _ = reply.send(result);
+                        });
+                let result = if worker.is_ok() {
+                    result
+                        .await
+                        .unwrap_or(Err("The recorder stopped unexpectedly."))
+                } else {
+                    Err("Couldn't start the microphone recorder.")
+                };
+                let _ = events
+                    .send(crate::domain::VoiceCapture::Finished(result))
+                    .await;
+            },
+        )
+    }
+
+    pub(crate) async fn preview_voice(
+        clip: crate::domain::VoiceClip,
+        cancel: watch::Receiver<()>,
+        finished: oneshot::Sender<()>,
+    ) -> Result<(), &'static str> {
+        let (reply, result) = oneshot::channel();
+        thread::Builder::new()
+            .name("voice-preview".into())
+            .spawn(move || {
+                let preview = (|| {
+                    let executable =
+                        executable_on_path("mpv").ok_or("Install mpv to listen to a recording.")?;
+                    if cancel.has_changed().is_err() {
+                        return Ok(());
+                    }
+                    let mut child = start_voice_player(&executable, Path::new(clip.file.path()))?;
+                    wait_voice_player(&mut child, || cancel.has_changed().is_err())
+                })();
+                let _ = finished.send(());
+                let _ = reply.send(preview);
+            })
+            .map_err(|_| "Couldn't start the voice preview.")?;
+        result
+            .await
+            .unwrap_or(Err("The voice preview stopped unexpectedly."))
+    }
+
     /// Queues a thumbnail request for the active chat.
     pub(crate) async fn load_media_preview(
         &self,
@@ -1078,13 +1136,16 @@ async fn run_supervisor(
                             }).await;
                             continue;
                         }
-                        let content = if let Some(sticker) = outgoing.sticker {
+                        let content = if let Some(clip) = &outgoing.voice {
+                            mapping::input_voice(clip)
+                        } else if let Some(sticker) = outgoing.sticker {
                             mapping::input_sticker(sticker)
                         } else {
                             mapping::outgoing_content(outgoing.text, outgoing.document.as_ref(), outgoing.photo_dimensions)
                         };
                         let submission_key = (chat_id, message_id);
-                        if let Some(document) = outgoing.document.filter(LocalAttachment::is_staged) {
+                        let upload = outgoing.voice.map(|clip| clip.file).or(outgoing.document);
+                        if let Some(document) = upload.filter(LocalAttachment::is_staged) {
                             // Hold the path even if shutdown interrupts the TDLib request.
                             staged_uploads.insert(submission_key, document);
                         }
@@ -2134,6 +2195,7 @@ async fn refresh_send_permissions(
                     documents: allowed,
                     photos: allowed,
                     stickers: allowed,
+                    voice: allowed,
                 }
             }
             enums::ChatType::BasicGroup(peer) => {
@@ -2421,23 +2483,7 @@ async fn play_voice(
         }
         let mut child = start_voice_player(&executable, &path)?;
         let _ = output_sender.send(child.stdout.take());
-        loop {
-            if player_cancel.has_changed().is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(());
-            }
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(_)) => return Err("mpv could not play this voice message."),
-                Ok(None) => thread::sleep(Duration::from_millis(60)),
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Could not monitor mpv.");
-                }
-            }
-        }
+        wait_voice_player(&mut child, || player_cancel.has_changed().is_err())
     });
     if let Ok(Some(output)) = output.await
         && tokio::task::spawn_blocking(move || voice_playback_started(output))
@@ -2460,6 +2506,29 @@ async fn play_voice(
         .await;
     }
     playback.await.map_err(|_| "Could not monitor mpv.")?
+}
+
+fn wait_voice_player(
+    child: &mut std::process::Child,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("mpv could not play this voice message."),
+            Ok(None) => thread::sleep(Duration::from_millis(60)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Could not monitor mpv.");
+            }
+        }
+    }
 }
 
 const VOICE_PLAYBACK_STARTED: &str = "TG_AUDIO_STARTED";
@@ -2693,7 +2762,7 @@ fn ffmpeg_path() -> Option<&'static Path> {
         .as_deref()
 }
 
-fn executable_on_path(name: &str) -> Option<PathBuf> {
+pub(super) fn executable_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&path)

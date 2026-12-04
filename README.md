@@ -50,3 +50,7 @@ The emoji picker displays a subset of Google's Noto 3D emoji PNGs
 from revision [e20cbc2](https://github.com/googlefonts/noto-emoji/tree/e20cbc2/3D/png/72),
 resampled to 36 px and stored as RGBA. See the
 [upstream notice](src/ui/components/noto-3d-emoji.LICENSE).
+
+On Linux, recording a voice message requires `ffmpeg` with PulseAudio input
+and the `libopus` encoder. The microphone uses the default input of
+PulseAudio or PipeWire's PulseAudio service. Preview playback uses `mpv`.

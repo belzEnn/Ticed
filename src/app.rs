@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+use crate::domain::{VoiceCapture, VoiceClip};
 use crate::{
     domain::{
         AVATAR_VISIBLE_LIMIT, AuthorizationState, BackendEvent, ChatDraft, ChatFolder, ChatLink,
@@ -121,6 +122,7 @@ pub(crate) struct State {
     pending_mutation: Option<PendingMutation>,
     drafts: Drafts,
     sticker_picker: Option<StickerPicker>,
+    voice: Option<VoiceSession>,
     sticker_media: VisibleMedia,
     reaction_menu: Option<ReactionMenu>,
     pending_reaction: Option<PendingMutation>,
@@ -205,6 +207,43 @@ pub(crate) struct StickerPicker {
     pub selected: Option<i64>,
     pub stickers: Option<Result<Box<[StickerChoice]>, &'static str>>,
     request_id: u64,
+}
+
+struct VoiceSession {
+    chat_id: i64,
+    request_id: u64,
+    phase: VoicePhase,
+}
+
+enum VoicePhase {
+    Recording {
+        seconds: u32,
+        stop: watch::Sender<bool>,
+        done: tokio::sync::oneshot::Receiver<()>,
+    },
+    Ready(VoiceClip),
+    Preview {
+        clip: VoiceClip,
+        _cancel: watch::Sender<()>,
+        done: tokio::sync::oneshot::Receiver<()>,
+    },
+    Sending {
+        clip: VoiceClip,
+        id: i64,
+    },
+}
+
+/// Read-only composer state for the active voice note.
+pub(crate) enum VoiceStatus {
+    Recording { seconds: u32, stopping: bool },
+    Ready(u32),
+    Preview(u32),
+    Sending(u32),
+}
+
+enum ComposerMedia {
+    Sticker(StickerChoice),
+    Voice(VoiceClip),
 }
 
 struct SidebarDrag {
@@ -472,6 +511,13 @@ pub(crate) enum Message {
         end: usize,
     },
     SendSticker(i32),
+    StartVoiceCapture,
+    FinishVoiceCapture,
+    CancelVoiceCapture,
+    VoiceCaptureUpdated(u64, VoiceCapture),
+    PlayVoiceCapture,
+    VoiceCapturePlayed(u64, Result<(), &'static str>),
+    SendVoiceCapture,
     StickerRequestFailed(u64),
     CloseEmoji,
     EmojiSearchChanged(String),
@@ -733,6 +779,7 @@ pub(crate) fn boot(
         pending_mutation: None,
         drafts: Drafts::default(),
         sticker_picker: None,
+        voice: None,
         sticker_media: VisibleMedia::default(),
         reaction_menu: None,
         pending_reaction: None,
@@ -861,11 +908,15 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::WindowCloseRequested(id) => {
             state.closing_window = Some(id);
             close_media_view(state);
+            let voice_job = cancel_voice(state);
             let backend = state.backend.clone();
             return Task::perform(
                 {
                     let flush = state.drafts.store.as_ref().map(DraftStore::flush);
                     async move {
+                        if let Some(voice_job) = voice_job {
+                            let _ = voice_job.await;
+                        }
                         if let Some(flush) = flush {
                             let _ = flush.await;
                         }
@@ -1116,7 +1167,108 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.sticker_picker = None;
                 state.sticker_media.reset();
                 state.emoji_picker = None;
-                return send_composer_media(state, chat_id, sticker);
+                return send_composer_media(state, chat_id, ComposerMedia::Sticker(sticker));
+            }
+        }
+        Message::StartVoiceCapture => {
+            if let Some(chat_id) = state.open_chat_id
+                && state.can_record_voice()
+            {
+                state.send_error = None;
+                let request_id = state.action_request_id();
+                let (stop, control) = watch::channel(false);
+                let (finished, done) = tokio::sync::oneshot::channel();
+                state.voice = Some(VoiceSession {
+                    chat_id,
+                    request_id,
+                    phase: VoicePhase::Recording {
+                        seconds: 0,
+                        stop,
+                        done,
+                    },
+                });
+                return Task::run(Adapter::record_voice(control, finished), move |event| {
+                    Message::VoiceCaptureUpdated(request_id, event)
+                });
+            }
+        }
+        Message::FinishVoiceCapture => {
+            if let Some(VoiceSession {
+                phase: VoicePhase::Recording { stop, .. },
+                ..
+            }) = &state.voice
+            {
+                stop.send_replace(true);
+            }
+        }
+        Message::CancelVoiceCapture => {
+            drop(cancel_voice(state));
+        }
+        Message::VoiceCaptureUpdated(request_id, event) => {
+            if let Some(session) = &mut state.voice
+                && session.request_id == request_id
+                && let VoicePhase::Recording { seconds, .. } = &mut session.phase
+            {
+                match event {
+                    VoiceCapture::Elapsed(elapsed) => *seconds = elapsed,
+                    VoiceCapture::Finished(Ok(clip)) => session.phase = VoicePhase::Ready(clip),
+                    VoiceCapture::Finished(Err(error)) => {
+                        state.voice = None;
+                        state.send_error = Some(error.into());
+                    }
+                }
+            }
+        }
+        Message::PlayVoiceCapture => {
+            let request_id = state.action_request_id();
+            if let Some(session) = &mut state.voice
+                && let VoicePhase::Ready(clip) = &session.phase
+            {
+                let clip = clip.clone();
+                let playback = clip.clone();
+                let (cancel, receiver) = watch::channel(());
+                let (finished, done) = tokio::sync::oneshot::channel();
+                session.request_id = request_id;
+                session.phase = VoicePhase::Preview {
+                    clip,
+                    _cancel: cancel,
+                    done,
+                };
+                return Task::perform(
+                    async move { Adapter::preview_voice(playback, receiver, finished).await },
+                    move |result| Message::VoiceCapturePlayed(request_id, result),
+                );
+            } else if let Some(session) = &mut state.voice
+                && let VoicePhase::Preview { clip, .. } = &session.phase
+            {
+                session.phase = VoicePhase::Ready(clip.clone());
+            }
+        }
+        Message::VoiceCapturePlayed(request_id, result) => {
+            if let Some(session) = &mut state.voice
+                && session.request_id == request_id
+                && let VoicePhase::Preview { clip, .. } = &session.phase
+            {
+                session.phase = VoicePhase::Ready(clip.clone());
+                state.send_error = result.err().map(str::to_owned);
+            }
+        }
+        Message::SendVoiceCapture => {
+            if state.send_permissions.voice
+                && let Some(session) = &mut state.voice
+                && state.open_chat_id == Some(session.chat_id)
+                && let VoicePhase::Ready(clip) = &session.phase
+            {
+                if state.pending_sends.len() >= MAX_PENDING_SENDS {
+                    state.send_error = Some("Wait for earlier messages to finish sending.".into());
+                    return Task::none();
+                }
+                let (chat_id, clip) = (session.chat_id, clip.clone());
+                session.phase = VoicePhase::Sending {
+                    clip: clip.clone(),
+                    id: state.next_temporary_message_id,
+                };
+                return send_composer_media(state, chat_id, ComposerMedia::Voice(clip));
             }
         }
         Message::EmojiSearchChanged(query) => {
@@ -1206,6 +1358,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 state.message_menu = None;
                 state.edit = None;
                 state.delete_confirmation = None;
+                drop(cancel_voice(state));
                 state.pending_mutation = None;
                 let store = state.drafts.store.take();
                 state.drafts = Drafts {
@@ -1806,6 +1959,12 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             message,
         }) => {
             let draft_task = local_message_id.map_or_else(Task::none, |id| {
+                finish_voice_send(
+                    state,
+                    chat_id,
+                    id,
+                    message.send_status == crate::domain::SendStatus::Sent,
+                );
                 finish_draft_send(
                     state,
                     chat_id,
@@ -1833,6 +1992,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.open_chat_id == Some(chat_id) {
                 mark_send_failed(state, message_id, reason);
             }
+            finish_voice_send(state, chat_id, message_id, false);
             return finish_draft_send(state, chat_id, message_id, false);
         }
         Message::BackendEvent(BackendEvent::MessageActionsLoaded { request_id, result }) => {
@@ -2685,6 +2845,8 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 return focus_conversation(state);
             } else if state.emoji_picker.is_some() {
                 return update(state, Message::CloseEmoji);
+            } else if state.voice.is_some() {
+                return update(state, Message::CancelVoiceCapture);
             } else if let Some(drag) = state.sidebar_drag.take() {
                 state.sidebar_preferred = drag.preferred;
             } else if state.search.is_some() {
@@ -3131,6 +3293,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     document,
                     photo_dimensions,
                     sticker: None,
+                    voice: None,
                 });
             }
             state.history_highlight = None;
@@ -3161,6 +3324,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         } => {
             if result.is_err() {
                 for &message_id in &message_ids {
+                    finish_voice_send(state, chat_id, message_id, false);
                     drop(finish_draft_send(state, chat_id, message_id, false));
                 }
             }
@@ -3213,7 +3377,31 @@ fn prepare_history_for_send(state: &mut State) -> bool {
     reload_history
 }
 
-fn send_composer_media(state: &mut State, chat_id: i64, sticker: StickerChoice) -> Task<Message> {
+fn cancel_voice(state: &mut State) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let phase = state.voice.take()?.phase;
+    match phase {
+        VoicePhase::Recording { done, .. } | VoicePhase::Preview { done, .. } => Some(done),
+        VoicePhase::Ready(_) | VoicePhase::Sending { .. } => None,
+    }
+}
+
+fn finish_voice_send(state: &mut State, chat_id: i64, id: i64, sent: bool) {
+    if let Some(session) = &mut state.voice
+        && session.chat_id == chat_id
+        && let VoicePhase::Sending { clip, id: sending } = &session.phase
+        && *sending == id
+    {
+        if sent {
+            state.voice = None;
+        } else {
+            session.phase = VoicePhase::Ready(clip.clone());
+            state.send_error =
+                Some("Telegram couldn't send the voice message. You can retry.".into());
+        }
+    }
+}
+
+fn send_composer_media(state: &mut State, chat_id: i64, media: ComposerMedia) -> Task<Message> {
     let id = state.next_temporary_message_id;
     state.next_temporary_message_id -= 1;
     let reply = state.reply_message().map(|original| {
@@ -3228,6 +3416,32 @@ fn send_composer_media(state: &mut State, chat_id: i64, sticker: StickerChoice) 
     state.reply_to = None;
     state.pending_sends.insert(id, reply_to);
     let reload_history = prepare_history_for_send(state);
+    let (sticker, voice, kind, width, height, source) = match media {
+        ComposerMedia::Sticker(sticker) => {
+            let width = sticker.width.max(1) as u32;
+            let height = sticker.height.max(1) as u32;
+            let source = sticker.preview.clone();
+            (
+                Some(sticker),
+                None,
+                crate::domain::MediaKind::Sticker,
+                width,
+                height,
+                source,
+            )
+        }
+        ComposerMedia::Voice(voice) => {
+            let duration_seconds = voice.seconds;
+            (
+                None,
+                Some(voice),
+                crate::domain::MediaKind::Voice { duration_seconds },
+                1,
+                1,
+                None,
+            )
+        }
+    };
     insert_live_message(
         state,
         ChatMessage {
@@ -3243,12 +3457,12 @@ fn send_composer_media(state: &mut State, chat_id: i64, sticker: StickerChoice) 
             can_reference: false,
             is_text: false,
             media: Some(MediaPreview {
-                kind: crate::domain::MediaKind::Sticker,
-                width: sticker.width.max(1) as u32,
-                height: sticker.height.max(1) as u32,
+                kind,
+                width,
+                height,
                 hidden: false,
                 caption_above: false,
-                source: sticker.preview.clone(),
+                source,
                 video: None,
                 viewer: None,
                 document: None,
@@ -3276,7 +3490,8 @@ fn send_composer_media(state: &mut State, chat_id: i64, sticker: StickerChoice) 
                         text: String::new(),
                         document: None,
                         photo_dimensions: None,
-                        sticker: Some(sticker),
+                        sticker,
+                        voice,
                     }],
                     reply_to,
                 )
@@ -4224,6 +4439,7 @@ fn open_conversation(state: &mut State, chat_id: i64, message_id: Option<i64>) -
         Task::none()
     };
     if switched {
+        drop(cancel_voice(state));
         state.drafts.active = None;
         state.drafts.remote = None;
         state.drafts.read_request = None;
@@ -5231,6 +5447,7 @@ impl State {
         self.open_chat_id.is_some()
             && (self.send_permissions.text
                 || self.attachment_button_visible()
+                || self.send_permissions.voice
                 || self.is_editing()
                 || !self.attachments.is_empty())
     }
@@ -5339,6 +5556,27 @@ impl State {
 
     pub(crate) fn can_send_stickers(&self) -> bool {
         self.open_chat_id.is_some() && self.send_permissions.stickers && !self.is_editing()
+    }
+
+    pub(crate) fn can_record_voice(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.send_permissions.voice
+            && self.open_chat_id.is_some()
+            && self.voice.is_none()
+            && self.edit.is_none()
+            && self.attachment_review.is_none()
+    }
+
+    pub(crate) fn voice_capture_status(&self) -> Option<VoiceStatus> {
+        Some(match &self.voice.as_ref()?.phase {
+            VoicePhase::Recording { seconds, stop, .. } => VoiceStatus::Recording {
+                seconds: *seconds,
+                stopping: *stop.borrow(),
+            },
+            VoicePhase::Ready(clip) => VoiceStatus::Ready(clip.seconds),
+            VoicePhase::Preview { clip, .. } => VoiceStatus::Preview(clip.seconds),
+            VoicePhase::Sending { clip, .. } => VoiceStatus::Sending(clip.seconds),
+        })
     }
 
     pub(crate) fn sticker_picker(&self) -> Option<&StickerPicker> {
@@ -5727,6 +5965,7 @@ pub(crate) fn visual_fixture(
         documents: true,
         photos: true,
         stickers: true,
+        voice: true,
     };
     state.text_permission_known = true;
     state.reference_timestamp = messages

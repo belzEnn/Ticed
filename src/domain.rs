@@ -384,6 +384,7 @@ pub(crate) struct SendPermissions {
     pub documents: bool,
     pub photos: bool,
     pub stickers: bool,
+    pub voice: bool,
 }
 
 /// Text from TDLib's saved composer draft.
@@ -400,6 +401,7 @@ pub(crate) struct OutgoingMessage {
     pub document: Option<LocalAttachment>,
     pub photo_dimensions: Option<(u32, u32)>,
     pub sticker: Option<StickerChoice>,
+    pub voice: Option<VoiceClip>,
 }
 
 /// Installed sticker pack summary.
@@ -417,6 +419,20 @@ pub struct StickerChoice {
     pub height: i32,
     pub emoji: Box<str>,
     pub preview: Option<MediaSource>,
+}
+
+/// An encoded voice note and the lease on its private file.
+#[derive(Debug, Clone)]
+pub(crate) struct VoiceClip {
+    pub file: LocalAttachment,
+    pub seconds: u32,
+}
+
+/// Progress and completion of a single microphone capture.
+#[derive(Debug, Clone)]
+pub(crate) enum VoiceCapture {
+    Elapsed(u32),
+    Finished(Result<VoiceClip, &'static str>),
 }
 
 /// A selected document and, for clipboard images, a lease on its private file.
@@ -466,6 +482,11 @@ impl LocalAttachment {
     #[cfg(target_os = "linux")]
     pub(crate) fn stage_jpeg(bytes: &[u8]) -> io::Result<Self> {
         Self::stage_image(bytes, "photo.jpg", &STAGED_PHOTOS)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_voice() -> io::Result<Self> {
+        Self::stage_image(&[], "voice.ogg", &STAGED_VOICE)
     }
 
     #[cfg(target_os = "linux")]
@@ -525,6 +546,8 @@ impl LocalAttachment {
 static STAGED_IMAGES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 static STAGED_PHOTOS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+static STAGED_VOICE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 static IMAGE_CLEANUP: OnceLock<Option<mpsc::Sender<ImageCleanup>>> = OnceLock::new();
 
