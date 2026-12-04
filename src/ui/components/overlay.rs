@@ -522,11 +522,45 @@ pub(in crate::ui) fn chat_menu(
     menu: app::ChatMenu,
     chat: &crate::domain::ChatSummary,
     pending: bool,
+    muted: bool,
 ) -> Element<'static, app::Message> {
     let pinned = chat.is_pinned;
     let archived = chat.is_archived;
     let can_move = !chat.is_saved_messages || archived;
+    let can_mute = !chat.is_saved_messages;
+    let inherited = chat.notifications.mute.is_none();
     responsive(move |available| {
+        if menu.mute_menu {
+            use crate::domain::MuteAction;
+            let choices = [
+                ("Mute for 1 hour", MuteAction::For(3600)),
+                ("Mute for 8 hours", MuteAction::For(28_800)),
+                ("Mute for 1 day", MuteAction::For(86_400)),
+                ("Mute forever", MuteAction::Forever),
+                ("Unmute", MuteAction::Unmute),
+                ("Use default", MuteAction::Inherit),
+            ];
+            let height = m::MENU_PADDING * 2.0
+                + choices.len() as f32 * m::MENU_ITEM_HEIGHT
+                + (choices.len() - 1) as f32 * m::MENU_SPACING;
+            let actions = column(choices.into_iter().map(|(label, action)| {
+                menu_button(
+                    label,
+                    (!pending && (action != MuteAction::Inherit || !inherited))
+                        .then_some(app::Message::SetChatMute(action)),
+                )
+            }))
+            .spacing(m::MENU_SPACING);
+            return pin(opaque(
+                container(actions)
+                    .width(m::MENU_WIDTH)
+                    .height(height)
+                    .padding(m::MENU_PADDING)
+                    .style(appearance::popup),
+            ))
+            .position(menu_position(menu.position, available, height))
+            .into();
+        }
         let label = if pinned { "Unpin chat" } else { "Pin chat" };
         let mut actions = column![menu_button(
             label,
@@ -542,6 +576,17 @@ pub(in crate::ui) fn chat_menu(
                     "Move to archive"
                 },
                 (!pending).then_some(app::Message::ToggleChatArchive),
+            ));
+            height += m::MENU_ITEM_HEIGHT + m::MENU_SPACING;
+        }
+        if can_mute {
+            actions = actions.push(menu_button(
+                if muted {
+                    "Muted · Notification settings"
+                } else {
+                    "Mute notifications"
+                },
+                (!pending).then_some(app::Message::OpenMuteMenu),
             ));
             height += m::MENU_ITEM_HEIGHT + m::MENU_SPACING;
         }

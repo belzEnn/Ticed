@@ -126,6 +126,10 @@ pub(super) fn chat_summary(
         position,
         is_pinned: false,
         is_archived: chat.chat_lists.contains(&TdChatList::Archive),
+        notifications: crate::domain::ChatNotifications {
+            scope: domain_notification_scope(&notification_scope(chat)),
+            mute: chat_mute(&chat.notification_settings),
+        },
         can_receive_forwards: !matches!(chat.r#type, tdlib_rs::enums::ChatType::Secret(_)),
     }
 }
@@ -153,6 +157,62 @@ pub(super) fn search_message_hit(
         chat_title,
         snippet: Some(MessagePreview::snippet(&preview_text(&message.content))),
     }
+}
+
+fn domain_notification_scope(
+    scope: &NotificationSettingsScope,
+) -> crate::domain::NotificationScope {
+    use crate::domain::NotificationScope;
+    match scope {
+        NotificationSettingsScope::PrivateChats => NotificationScope::Private,
+        NotificationSettingsScope::GroupChats => NotificationScope::Group,
+        NotificationSettingsScope::ChannelChats => NotificationScope::Channel,
+    }
+}
+
+pub(super) fn td_notification_scope(
+    scope: crate::domain::NotificationScope,
+) -> NotificationSettingsScope {
+    use crate::domain::NotificationScope;
+    match scope {
+        NotificationScope::Private => NotificationSettingsScope::PrivateChats,
+        NotificationScope::Group => NotificationSettingsScope::GroupChats,
+        NotificationScope::Channel => NotificationSettingsScope::ChannelChats,
+    }
+}
+
+pub(super) fn mute_until(seconds: i32) -> crate::domain::MuteUntil {
+    use crate::domain::MuteUntil;
+    if seconds <= 0 {
+        MuteUntil::Unmuted
+    } else if seconds > 366 * 24 * 60 * 60 {
+        MuteUntil::Forever
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs() as i64);
+        MuteUntil::Until(now + i64::from(seconds))
+    }
+}
+
+fn chat_mute(
+    settings: &tdlib_rs::types::ChatNotificationSettings,
+) -> Option<crate::domain::MuteUntil> {
+    (!settings.use_default_mute_for).then(|| mute_until(settings.mute_for))
+}
+
+pub(super) fn apply_mute(
+    mut settings: tdlib_rs::types::ChatNotificationSettings,
+    action: crate::domain::MuteAction,
+) -> tdlib_rs::types::ChatNotificationSettings {
+    use crate::domain::MuteAction;
+    settings.use_default_mute_for = action == MuteAction::Inherit;
+    settings.mute_for = match action {
+        MuteAction::For(seconds) => seconds,
+        MuteAction::Forever => i32::MAX,
+        MuteAction::Unmute | MuteAction::Inherit => 0,
+    };
+    settings
 }
 
 pub(super) fn notification_scope(chat: &Chat) -> NotificationSettingsScope {
@@ -1152,6 +1212,14 @@ pub(super) fn message_change(update: Update) -> Option<BackendEvent> {
         {
             Some(BackendEvent::InstalledStickersChanged)
         }
+        Update::ChatNotificationSettings(update) => Some(BackendEvent::ChatMuteChanged {
+            chat_id: update.chat_id,
+            mute: chat_mute(&update.notification_settings),
+        }),
+        Update::ScopeNotificationSettings(update) => Some(BackendEvent::ScopeMuteChanged(
+            domain_notification_scope(&update.scope),
+            mute_until(update.notification_settings.mute_for),
+        )),
         Update::MessageIsPinned(update) => Some(BackendEvent::MessagePinChanged {
             address: MessageAddress {
                 chat_id: update.chat_id,

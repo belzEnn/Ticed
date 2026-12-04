@@ -104,6 +104,10 @@ enum BackendCommand {
         cancel: watch::Receiver<()>,
     },
     LoadChatPage(ChatPageQuery),
+    MuteDeadline {
+        deadline: i64,
+        cancel: watch::Receiver<()>,
+    },
     LoadPinned {
         chat_id: i64,
         request_id: u64,
@@ -496,6 +500,15 @@ impl Adapter {
         .await
     }
 
+    pub(crate) async fn schedule_mute_deadline(
+        &self,
+        deadline: i64,
+        cancel: watch::Receiver<()>,
+    ) -> Result<(), AdapterCommandError> {
+        self.send_command(BackendCommand::MuteDeadline { deadline, cancel })
+            .await
+    }
+
     pub(crate) async fn load_pinned(
         &self,
         chat_id: i64,
@@ -861,6 +874,7 @@ async fn run_supervisor(
     let mut active_chat_list = ChatList::Main;
     let mut latest_chat_page_request = 0;
     let mut account_user_id = None;
+    let mut notification_scopes_loaded = false;
     let mut open_chat_id = None;
     let mut open_chat_type = None;
     let mut pending_message_ids = HashMap::new();
@@ -868,6 +882,7 @@ async fn run_supervisor(
     let mut pending_forward = None;
     let mut background_requests = JoinSet::new();
     let mut notification_lookups = JoinSet::new();
+    let mut notification_settings_jobs = JoinSet::new();
     let mut history_page_job: Option<(u64, tokio::task::AbortHandle)> = None;
     let mut open_history_job: Option<tokio::task::AbortHandle> = None;
     let mut chat_page_job: Option<tokio::task::AbortHandle> = None;
@@ -908,6 +923,11 @@ async fn run_supervisor(
                 if let Ok(Ok(Some(event))) = result
                     && events.send(event).await.is_err()
                 {
+                    break;
+                }
+            }
+            Some(result) = notification_settings_jobs.join_next(), if !notification_settings_jobs.is_empty() => {
+                if let Ok(Some(event)) = result && events.send(event).await.is_err() {
                     break;
                 }
             }
@@ -994,10 +1014,35 @@ async fn run_supervisor(
                     if let Some(id) = account_user_id {
                         let _ = events.send(BackendEvent::AccountIdentified(id)).await;
                     }
+                    if !notification_scopes_loaded {
+                        notification_scopes_loaded = true;
+                        for scope in crate::domain::NotificationScope::ALL {
+                            notification_settings_jobs.spawn(async move {
+                                let scope_settings = tdlib_rs::functions::get_scope_notification_settings(
+                                    mapping::td_notification_scope(scope), client_id,
+                                );
+                                let tdlib_rs::enums::ScopeNotificationSettings::ScopeNotificationSettings(settings) =
+                                    tokio::time::timeout(NOTIFICATION_LOOKUP_TIMEOUT, scope_settings)
+                                        .await.ok()?.ok()?;
+                                Some(BackendEvent::ScopeMuteChanged(scope, mapping::mute_until(settings.mute_for)))
+                            });
+                        }
+                    }
                     active_chat_list = query.list;
                     chat_page_job = Some(background_requests.spawn(
                         load_chat_page(query, client_id, account_user_id),
                     ));
+                }
+                Some(BackendCommand::MuteDeadline { deadline, mut cancel }) => {
+                    notification_settings_jobs.spawn(async move {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |time| time.as_secs() as i64);
+                        let remaining = deadline.saturating_sub(now).max(0) as u64;
+                        tokio::select! {
+                            _ = cancel.changed() => None,
+                            _ = tokio::time::sleep(Duration::from_secs(remaining)) => Some(BackendEvent::MuteDeadlineReached(deadline)),
+                        }
+                    });
                 }
                 Some(BackendCommand::LoadPinned { chat_id, request_id, from }) => {
                     background_requests.spawn(load_pinned(chat_id, request_id, from, client_id));
@@ -1353,9 +1398,11 @@ async fn run_supervisor(
                                 job.abort();
                             }
                             notification_lookups.abort_all();
+                            notification_settings_jobs.abort_all();
                             active_chat_list = ChatList::Main;
                             client_closed = true;
                             account_user_id = None;
+                            notification_scopes_loaded = false;
                             open_chat_id = None;
                             open_chat_type = None;
                             pending_message_ids.clear();
@@ -1539,13 +1586,15 @@ async fn run_supervisor(
                                     job.abort();
                                 }
                                 notification_lookups.abort_all();
+                                notification_settings_jobs.abort_all();
+                                notification_scopes_loaded = false;
                                 active_chat_list = ChatList::Main;
                                 client_closed = true;
                                 account_user_id = None;
                                 open_chat_id = None;
                                 open_chat_type = None;
                                 pending_message_ids.clear();
-                            draft_revisions.clear();
+                                draft_revisions.clear();
                                 staged_uploads.clear();
                                 pending_forward = None;
                             }
@@ -1640,6 +1689,17 @@ async fn perform_chat_action(
                 return Err("Telegram doesn't allow moving this chat to that list.");
             }
             tdlib_rs::functions::add_chat_to_list(chat_id, list, client_id)
+                .await
+                .map_err(|_| error)
+        }
+        ChatAction::Mute(action) => {
+            let error = "Telegram couldn't change notifications for this chat.";
+            let tdlib_rs::enums::Chat::Chat(chat) =
+                tdlib_rs::functions::get_chat(chat_id, client_id)
+                    .await
+                    .map_err(|_| error)?;
+            let settings = mapping::apply_mute(chat.notification_settings, action);
+            tdlib_rs::functions::set_chat_notification_settings(chat_id, settings, client_id)
                 .await
                 .map_err(|_| error)
         }

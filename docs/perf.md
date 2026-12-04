@@ -654,3 +654,14 @@ After adding reactions, the offscreen Linux tiny-skia test drew 250 synthetic
 history messages and 50 chat rows. Mean layout and draw time was 0.150 ms
 over 50 iterations and process RSS was 17,812 KiB. The fixture had no reaction
 chips. Test DC login, an authenticated chat, and the one-hour run are unmeasured.
+
+The final offscreen Linux tiny-skia run used the same 250-message,
+50-dialog fixture. Mean layout and draw was 0.252 ms over 50 iterations
+and process RSS was 17,724 KiB. These are individual samples from a run
+without active downloads or voice capture.
+
+The native X11 synthetic demo ran in a dedicated Xvfb display at 1024 × 768.
+Process RSS was 46,880 KiB after the fixture opened and 49,404 KiB after
+opening its group dialog. The smoke check opened the chat context menu
+and mute-duration submenu. The synthetic demo never authenticates,
+so no after-login or one-hour Test DC sample was taken.

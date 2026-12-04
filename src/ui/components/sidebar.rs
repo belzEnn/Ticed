@@ -491,6 +491,14 @@ fn chat_row<'a>(
         crate::domain::ChatKind::Channel => Some("▱"),
     };
     let mut heading = row![]
+        .extend(state.chat_is_muted(chat).then(|| {
+            tooltip(
+                text("♩̸").size(12),
+                text("Notifications muted").size(12),
+                tooltip::Position::Top,
+            )
+            .into()
+        }))
         .extend(chat.is_pinned.then(|| {
             tooltip(
                 text("📌").size(12),
@@ -666,6 +674,7 @@ mod tests {
                 position: 100 - id,
                 is_pinned: false,
                 is_archived: false,
+                notifications: Default::default(),
                 can_receive_forwards: true,
             })
             .collect::<Vec<_>>();

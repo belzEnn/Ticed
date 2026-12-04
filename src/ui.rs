@@ -180,7 +180,12 @@ fn workspace(state: &app::State) -> Element<'_, app::Message> {
                     .on_press(app::Message::CloseChatMenu)
                     .on_right_press(app::Message::CloseChatMenu),
             )
-            .push(overlay::chat_menu(menu, chat, state.chat_action_pending()));
+            .push(overlay::chat_menu(
+                menu,
+                chat,
+                state.chat_action_pending(),
+                state.chat_is_muted(chat),
+            ));
     } else if state.account_menu() {
         layers = layers
             .push(opaque(

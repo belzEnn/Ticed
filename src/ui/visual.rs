@@ -620,6 +620,7 @@ fn fixture_data() -> (Vec<ChatSummary>, Vec<ChatMessage>) {
         position: 10 - index as i64,
         is_pinned: false,
         is_archived: false,
+        notifications: Default::default(),
         can_receive_forwards: true,
     })
     .collect();

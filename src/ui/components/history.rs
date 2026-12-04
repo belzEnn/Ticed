@@ -1355,6 +1355,7 @@ mod tests {
             position: 1,
             is_pinned: false,
             is_archived: false,
+            notifications: Default::default(),
             can_receive_forwards: true,
         };
         let message = |id| ChatMessage {
@@ -1710,6 +1711,7 @@ mod tests {
             position: 1,
             is_pinned: false,
             is_archived: false,
+            notifications: Default::default(),
             can_receive_forwards: true,
         };
         let messages = [1, 2].map(|id| ChatMessage {

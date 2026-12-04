@@ -936,6 +936,7 @@ mod tests {
             position: 0,
             is_pinned: false,
             is_archived: false,
+            notifications: Default::default(),
             can_receive_forwards: true,
         };
         let message = ChatMessage {
