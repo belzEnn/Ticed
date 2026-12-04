@@ -193,12 +193,14 @@ pub(super) fn group_send_permissions(
         documents: allowed,
         photos: allowed,
         stickers: allowed,
+        voice: allowed,
     };
     let member = |permissions: &tdlib_rs::types::ChatPermissions| SendPermissions {
         text: permissions.can_send_basic_messages,
         documents: permissions.can_send_documents,
         photos: permissions.can_send_photos,
         stickers: permissions.can_send_other_messages,
+        voice: permissions.can_send_voice_notes,
     };
     match status {
         ChatMemberStatus::Creator(owner) => unrestricted(owner.is_member || is_channel),
@@ -339,6 +341,19 @@ pub(super) fn input_sticker(
         width: sticker.width,
         height: sticker.height,
         emoji: sticker.emoji.into(),
+    })
+}
+
+pub(super) fn input_voice(clip: &crate::domain::VoiceClip) -> tdlib_rs::enums::InputMessageContent {
+    use tdlib_rs::{enums, types};
+    enums::InputMessageContent::InputMessageVoiceNote(types::InputMessageVoiceNote {
+        voice_note: enums::InputFile::Local(types::InputFileLocal {
+            path: clip.file.path().into(),
+        }),
+        duration: clip.seconds as i32,
+        waveform: String::new(),
+        caption: None,
+        self_destruct_type: None,
     })
 }
 
