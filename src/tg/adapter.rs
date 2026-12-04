@@ -1629,6 +1629,20 @@ async fn perform_chat_action(
                 "Telegram couldn't change the chat pin."
             }
         }),
+        ChatAction::MoveTo(list) => {
+            let list = mapping::td_chat_list(list);
+            let error = "Telegram couldn't move this chat.";
+            let tdlib_rs::enums::ChatLists::ChatLists(available) =
+                tdlib_rs::functions::get_chat_lists_to_add_chat(chat_id, client_id)
+                    .await
+                    .map_err(|_| error)?;
+            if !available.chat_lists.contains(&list) {
+                return Err("Telegram doesn't allow moving this chat to that list.");
+            }
+            tdlib_rs::functions::add_chat_to_list(chat_id, list, client_id)
+                .await
+                .map_err(|_| error)
+        }
     }
 }
 

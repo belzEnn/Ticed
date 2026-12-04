@@ -356,6 +356,7 @@ impl Search {
 
 #[derive(Default)]
 struct ChatPages {
+    removed_during_page: HashSet<i64>,
     started: bool,
     first_offset: usize,
     next_offset: usize,
@@ -595,6 +596,7 @@ pub(crate) enum Message {
     OpenChatMenu(i64, Point),
     CloseChatMenu,
     ToggleChatPin,
+    ToggleChatArchive,
     ChatActionUnavailable {
         chat_id: i64,
         request_id: u64,
@@ -1559,7 +1561,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::BackendEvent(BackendEvent::ChatFoldersUpdated(folders)) => {
             state.folders = folders;
-            if state.chat_list != ChatList::Main
+            if matches!(state.chat_list, ChatList::Folder(_))
                 && !state
                     .folders
                     .iter()
@@ -1569,11 +1571,14 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::SelectChatList(list) => {
-            if list == ChatList::Main || state.folders.iter().any(|folder| folder.list == list) {
+            if matches!(list, ChatList::Main | ChatList::Archive)
+                || state.folders.iter().any(|folder| folder.list == list)
+            {
                 return switch_chat_list(state, list);
             }
         }
         Message::BackendEvent(BackendEvent::ChatUpdated(list, chat)) if state.chat_list == list => {
+            state.chat_pages.removed_during_page.remove(&chat.id);
             update_pinned_chat(state, &chat);
             if let Some(existing) = state
                 .chats
@@ -1597,7 +1602,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             next_offset,
             next_after,
             has_more,
-            chats,
+            mut chats,
         }) => {
             if let Some((_, kind)) = state
                 .chat_pages
@@ -1605,6 +1610,11 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 .filter(|(query, _)| query.request_id == request_id)
             {
                 state.chat_pages.pending = None;
+                let removed = std::mem::take(&mut state.chat_pages.removed_during_page);
+                if !removed.is_empty() {
+                    chats.retain(|chat| !removed.contains(&chat.id));
+                    state.chat_pages.refresh_required = true;
+                }
                 state.chat_pages.retry_on_failure = false;
                 state.chat_pages.error = None;
                 state.chat_pages.retry = None;
@@ -1760,6 +1770,14 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::BackendEvent(BackendEvent::ChatRemoved(list, chat_id))
             if state.chat_list == list =>
         {
+            if state.chat_pages.pending.is_some()
+                && state.chat_pages.removed_during_page.len() < CHAT_CACHE_LIMIT
+            {
+                state.chat_pages.removed_during_page.insert(chat_id);
+            }
+            if state.chat_menu.is_some_and(|menu| menu.chat_id == chat_id) {
+                state.chat_menu = None;
+            }
             let before = state.chats.len();
             state.chats.retain(|chat| chat.id != chat_id);
             if state.chats.len() < before
@@ -1920,6 +1938,19 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                         pinned: !chat.is_pinned,
                     },
                 );
+            }
+        }
+        Message::ToggleChatArchive => {
+            if let Some(menu) = state.chat_menu
+                && let Some(chat) = state.chats.iter().find(|chat| chat.id == menu.chat_id)
+                && (!chat.is_saved_messages || chat.is_archived)
+            {
+                let target = if chat.is_archived {
+                    ChatList::Main
+                } else {
+                    ChatList::Archive
+                };
+                return start_chat_action(state, menu, ChatAction::MoveTo(target));
             }
         }
         Message::ChatActionUnavailable {
@@ -8036,6 +8067,58 @@ mod tests {
     }
 
     #[test]
+    fn archived_chat_cannot_reappear_from_an_in_flight_main_page() {
+        let original = unread_chat(10);
+        let mut state = visual_fixture(Default::default(), vec![original.clone()], Vec::new());
+        drop(request_chat_page(
+            &mut state,
+            0,
+            1,
+            None,
+            ChatPageKind::Next,
+        ));
+        let main_request = state.chat_pages.pending.unwrap().0.request_id;
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatRemoved(ChatList::Main, 10)),
+        ));
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatPageLoaded {
+                request_id: main_request,
+                offset: 0,
+                next_offset: 1,
+                next_after: Some(10),
+                has_more: false,
+                chats: vec![original.clone()],
+            }),
+        ));
+        assert!(state.chats.is_empty());
+        drop(update(
+            &mut state,
+            Message::SelectChatList(ChatList::Archive),
+        ));
+        let archive_request = state.chat_pages.pending.unwrap().0.request_id;
+        drop(update(
+            &mut state,
+            Message::BackendEvent(BackendEvent::ChatPageLoaded {
+                request_id: archive_request,
+                offset: 0,
+                next_offset: 1,
+                next_after: Some(10),
+                has_more: false,
+                chats: vec![ChatSummary {
+                    is_archived: true,
+                    ..original
+                }],
+            }),
+        ));
+        assert_eq!(state.chat_list, ChatList::Archive);
+        assert_eq!(state.chats[0].id, 10);
+        assert!(state.chats[0].is_archived);
+    }
+
+    #[test]
     fn jumping_to_an_unloaded_pin_locates_a_history_window() {
         let mut state = visual_fixture(Default::default(), vec![unread_chat(1)], vec![message(42)]);
         drop(update(&mut state, Message::JumpToPinned(7)));
@@ -8234,6 +8317,7 @@ mod tests {
             last_read_outbox_message_id: Some(0),
             position: 1,
             is_pinned: false,
+            is_archived: false,
             can_receive_forwards: true,
         }
     }

@@ -524,12 +524,29 @@ pub(in crate::ui) fn chat_menu(
     pending: bool,
 ) -> Element<'static, app::Message> {
     let pinned = chat.is_pinned;
+    let archived = chat.is_archived;
+    let can_move = !chat.is_saved_messages || archived;
     responsive(move |available| {
         let label = if pinned { "Unpin chat" } else { "Pin chat" };
-        let action = menu_button(label, (!pending).then_some(app::Message::ToggleChatPin));
-        let height = m::MENU_ITEM_HEIGHT + m::MENU_PADDING * 2.0;
+        let mut actions = column![menu_button(
+            label,
+            (!pending).then_some(app::Message::ToggleChatPin)
+        )]
+        .spacing(m::MENU_SPACING);
+        let mut height = m::MENU_ITEM_HEIGHT + m::MENU_PADDING * 2.0;
+        if can_move {
+            actions = actions.push(menu_button(
+                if archived {
+                    "Move out of archive"
+                } else {
+                    "Move to archive"
+                },
+                (!pending).then_some(app::Message::ToggleChatArchive),
+            ));
+            height += m::MENU_ITEM_HEIGHT + m::MENU_SPACING;
+        }
         pin(opaque(
-            container(action)
+            container(actions)
                 .width(m::MENU_WIDTH)
                 .height(height)
                 .padding(m::MENU_PADDING)
